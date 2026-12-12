@@ -15,6 +15,34 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], manifest = Config.NONE)
 class ReaderNarrationServiceTest {
+    @Test fun commuteAndCarResumeFlushTheLastReadLocatorBeforeStartingSpeech() = kotlinx.coroutines.runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val library = com.shadow.media.library.LibraryRepository(context)
+        val novel = com.shadow.media.library.NovelRepository(context, library)
+        val file = java.io.File(context.cacheDir, "resume-speech.txt").apply { writeText("星光照船。月光照岸。") }
+        val id = com.shadow.media.library.LibraryRepository.digest("resume-speech")
+        val item = library.importPrepared(id, "local", id, "远航", "txt", file)
+        val locator = NativeTextSource(library, novel).chapter(item, null, null).locator(5)
+        val session = com.shadow.media.library.ProgressWriter.begin(library, item)
+        com.shadow.media.library.ProgressWriter.save(library, session, "text", locator, .5)
+        val commands = mutableListOf<Intent>()
+        val recorder = object : android.content.ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): android.content.ComponentName? {
+                commands += service
+                return service.component
+            }
+        }
+        assertTrue(ReaderNarrationService.resumeBook(recorder, novel, id, 20))
+        assertTrue(ReaderNarrationService.resumeBook(recorder, novel, id))
+        assertFalse(ReaderNarrationService.resumeBook(recorder, novel, "missing"))
+        assertEquals(listOf(20, 0), commands.map { it.getIntExtra("commute_minutes", -1) })
+        commands.forEach {
+            assertEquals(ReaderNarrationService.PLAY, it.action)
+            assertEquals(id, it.getStringExtra("asset"))
+            assertEquals(locator.toString(), it.getStringExtra("locator"))
+        }
+    }
+
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     @Test fun comicCropsOnlyPaperMarginsAndKeepsBlankPagesIntact() {
         val bitmap = android.graphics.Bitmap.createBitmap(160, 160, android.graphics.Bitmap.Config.ARGB_8888)

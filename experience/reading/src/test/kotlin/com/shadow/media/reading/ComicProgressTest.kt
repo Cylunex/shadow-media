@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ComicProgressTest {
+    @Test fun stripRestoreYieldsToScrollingEvenBeforeImageDimensionsArrive() {
+        assertNull(comicStripRestoreOffset(false, false, null, 600, null, .5f))
+        assertNull(comicStripRestoreOffset(false, true, 900, 600, null, .5f))
+        assertEquals(0, comicStripRestoreOffset(true, true, 900, 600, null, .5f))
+        assertEquals(0, comicStripRestoreOffset(false, true, null, 600, 3f, .5f))
+        assertEquals(0, comicStripRestoreOffset(true, true, 1800, 600, 3f, .5f))
+    }
+
+    @Test fun stripRestoreUsesRealHeightAndStaysInsideTheSavedPage() {
+        assertNull(comicStripRestoreOffset(false, true, 900, 600, 3f, .5f))
+        assertEquals(900, comicStripRestoreOffset(false, true, 1800, 600, 3f, .5f))
+        assertEquals(1799, comicStripRestoreOffset(false, true, 1800, 600, 3f, 1f))
+    }
+
     @Test fun `single page and final page complete when visible`() {
         assertTrue(comicSpreadCompleted(0, 1, "LTR"))
         assertTrue(comicSpreadCompleted(9, 10, "RTL"))

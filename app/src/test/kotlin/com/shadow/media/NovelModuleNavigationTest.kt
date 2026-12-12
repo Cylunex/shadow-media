@@ -3,13 +3,11 @@ package com.shadow.media
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import com.shadow.media.library.*
 import com.shadow.media.ui.theme.ShadowMediaTheme
 import okhttp3.mockwebserver.*
@@ -26,7 +24,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 @Config(sdk = [28], qualifiers = "w393dp-h852dp-mdpi", application = Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NovelModuleNavigationTest {
-    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+    @get:Rule val compose = createMediaComposeRule()
     private val server = MockWebServer()
     private var shelfDelayMillis = 0L
     private val requests = CopyOnWriteArrayList<String>()

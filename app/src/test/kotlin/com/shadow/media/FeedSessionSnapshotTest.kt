@@ -15,6 +15,11 @@ class FeedSessionSnapshotTest {
         assertEquals("d", result.currentItemId)
         assertEquals(2, result.currentIndex)
     }
+    @Test fun `deep page deletion uses the local position within the saved page`() {
+        val result = original.copy(currentItemId = "a", currentIndex = 240, pageStart = 240).removing("a", 1)
+        assertEquals("b", result.currentItemId)
+        assertEquals(0, result.currentIndex)
+    }
     @Test fun `deleting final item leaves a valid empty feed`() {
         val result = original.copy(orderedItemIds = listOf("c"), currentIndex = 0).removing("c", 1)
         assertTrue(result.orderedItemIds.isEmpty())

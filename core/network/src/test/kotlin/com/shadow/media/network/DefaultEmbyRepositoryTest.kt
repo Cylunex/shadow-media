@@ -172,6 +172,22 @@ class DefaultEmbyRepositoryTest {
     }
 
     @Test
+    fun `complete video traversal follows offsets past the old two thousand boundary`() = runBlocking {
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val url = chain.request().url
+            val start = requireNotNull(url.queryParameter("StartIndex")).toInt()
+            val limit = requireNotNull(url.queryParameter("Limit")).toInt()
+            val items = (start until minOf(2_001, start + limit)).joinToString(",") {
+                """{"Id":"$it","Name":"Video $it"}"""
+            }
+            jsonResponse(chain, """{"Items":[$items],"TotalRecordCount":2001}""")
+        }.build()
+        val items = repositoryWith(client).recentVideos(SESSION, "library-1")
+        assertEquals(2_001, items.size)
+        assertEquals("2000", items.last().id)
+    }
+
+    @Test
     fun `deletes item through authenticated library endpoint`() = runBlocking {
         var method = ""
         var ids: String? = null

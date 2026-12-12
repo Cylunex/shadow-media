@@ -87,13 +87,17 @@ internal fun ExternalIsoPlayerScreen(
     entry: com.shadow.media.model.ExternalMediaEntry,
     viewModel: MainViewModel,
     container: AppContainer,
+    handoffToken: String?,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val runtime = remember(entry.id, entry.url, entry.startPositionMs, entry.playbackRevision) {
+    val runtime = remember(handoffToken, entry.sourceId, entry.id, entry.url, entry.startPositionMs, entry.playbackRevision) {
         MpvIsoPlaybackRuntime(context.applicationContext, entry, container.networkStorageRepository, onTerminalError = { position, _ -> viewModel.refreshExternalPlayback(position, true, automatic = true) })
     }
     val playbackState by runtime.state.collectAsStateWithLifecycle()
+    LaunchedEffect(runtime, playbackState.playbackStarted, playbackState.isPlaying, playbackState.isBuffering) {
+        if (playbackState.playbackStarted && playbackState.isPlaying && !playbackState.isBuffering) handoffToken?.let(container.deviceHandoff::started)
+    }
     val recovery by runtime.recovery.collectAsStateWithLifecycle()
     val diagnostics by runtime.diagnostics.collectAsStateWithLifecycle()
     val focusRequester = remember(runtime) { FocusRequester() }
@@ -275,7 +279,7 @@ internal fun IsoPlayer(
     val context = androidx.compose.ui.platform.LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val session = requireNotNull(state.session)
-    val runtime = remember(session, plan, state.playbackStartPositionMs) {
+    val runtime = remember(state.handoffPlaybackToken, session, plan, state.playbackStartPositionMs) {
         MpvIsoPlaybackRuntime(
             context = context,
             session = session,
@@ -287,6 +291,9 @@ internal fun IsoPlayer(
         )
     }
     val playbackState by runtime.state.collectAsStateWithLifecycle()
+    LaunchedEffect(runtime, playbackState.playbackStarted, playbackState.isPlaying, playbackState.isBuffering) {
+        if (playbackState.playbackStarted && playbackState.isPlaying && !playbackState.isBuffering) state.handoffPlaybackToken?.let(container.deviceHandoff::started)
+    }
     val recovery by runtime.recovery.collectAsStateWithLifecycle()
     val diagnostics by runtime.diagnostics.collectAsStateWithLifecycle()
     val pendingReports by container.playbackOutbox.pendingCount.collectAsStateWithLifecycle()

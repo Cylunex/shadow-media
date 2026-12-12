@@ -1,5 +1,20 @@
 package com.shadow.media.reading
 
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/** null waits for the target's measured height. Zero skips the second jump once the reader has scrolled. */
+internal fun comicStripRestoreOffset(
+    scrolling: Boolean, hasVisiblePages: Boolean, targetHeight: Int?,
+    viewportWidth: Int, aspectRatio: Float?, savedOffset: Float,
+): Int? {
+    if (scrolling || (hasVisiblePages && targetHeight == null)) return 0
+    if (targetHeight == null || targetHeight <= 0 || viewportWidth <= 0 || aspectRatio == null) return null
+    val expected = (viewportWidth * aspectRatio.coerceAtLeast(.05f)).roundToInt()
+    if (abs(targetHeight - expected) > 1) return null
+    return (targetHeight * savedOffset).toInt().coerceIn(0, targetHeight - 1)
+}
+
 internal fun comicSpreadCompleted(page: Int, count: Int, mode: String): Boolean =
     page in 0 until count && comicSpreadIndex(page, mode) == comicSpreadIndex(count - 1, mode)
 

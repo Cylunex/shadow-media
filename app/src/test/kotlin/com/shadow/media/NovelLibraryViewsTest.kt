@@ -3,7 +3,6 @@ package com.shadow.media
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -11,7 +10,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import com.shadow.media.library.NovelQuery
 import com.shadow.media.library.novelObjects
@@ -32,7 +30,7 @@ import java.io.File
 @Config(sdk = [28], qualifiers = "w360dp-h800dp-mdpi", application = Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NovelLibraryViewsTest {
-    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+    @get:Rule val compose = createMediaComposeRule()
     private fun book(id: String, title: String) = JSONObject().put("id", id).put("title", title).put("author", "行舟")
         .put("description", "沿着旧日留下的来信，寻找群山背后的灯火。").put("serial_status", "ongoing")
         .put("availability", JSONArray().put("online")).put("update_count", 8).put("progress", JSONObject().put("ratio", .42))

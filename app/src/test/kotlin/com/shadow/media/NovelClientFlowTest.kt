@@ -3,14 +3,12 @@ package com.shadow.media
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import com.shadow.media.library.*
 import com.shadow.media.ui.theme.ShadowMediaTheme
@@ -30,7 +28,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 @Config(sdk = [28], qualifiers = "w320dp-h640dp-mdpi", application = Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NovelClientFlowTest {
-    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+    @get:Rule val compose = createMediaComposeRule()
     private val server = MockWebServer()
     private val requests = CopyOnWriteArrayList<Pair<String, String>>()
     private var handler: (RecordedRequest) -> MockResponse = { MockResponse().setBody("{}") }

@@ -5,12 +5,23 @@ require 'open3'
 
 root = File.expand_path('..', __dir__)
 schemas = File.join(root, 'core/database/schemas/com.shadow.media.database.ShadowMediaDatabase')
+if ARGV.first == '--all'
+  latest = Dir.glob(File.join(schemas, '*.json')).map { |f| Integer(File.basename(f, '.json')) }.max
+  abort 'Missing library schemas' unless latest && latest > 3
+  (3...latest).each do |version|
+    exit 1 unless system(RbConfig.ruby, __FILE__, version.to_s)
+  end
+  exit
+end
+
 from_version = Integer(ARGV.fetch(0, '3'))
 to_version = from_version + 1
 before = JSON.parse(File.read(File.join(schemas, "#{from_version}.json"))).fetch('database')
 after = JSON.parse(File.read(File.join(schemas, "#{to_version}.json"))).fetch('database')
 source = File.read(File.join(root, 'core/database/src/main/kotlin/com/shadow/media/database/ShadowMediaDatabase.kt'))
-migration = source.split("val MIGRATION_#{from_version}_#{to_version} =", 2).last.split(/(?:private )?val MIGRATION_/, 2).first.scan(/db\.execSQL\("([^"]+)"\)/).flatten
+body = source.partition("val MIGRATION_#{from_version}_#{to_version} =").last.split(/(?:private )?val MIGRATION_/, 2).first.to_s
+migration = body.scan(/db\.execSQL\(\s*(?:"""(.*?)"""|"([^"]+)")\s*\)/m).map { |block, line| block || line }
+abort 'Unsupported SQL statement in migration' unless migration.size == body.scan(/db\.execSQL\(/).size
 abort 'No migration statements found' if migration.empty?
 
 def schema_sql(database)

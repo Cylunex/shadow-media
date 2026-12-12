@@ -1,5 +1,6 @@
 package com.shadow.media
 
+import androidx.core.content.edit
 import android.content.Context
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -43,6 +44,9 @@ internal fun CatalogConnection.handoffAccount() = accountScope("handoff", base()
 
 internal class DeviceHandoff(context: Context, private val container: AppContainer) {
     private val prefs = context.getSharedPreferences("media_device_handoff", Context.MODE_PRIVATE)
+    private val delivery = HandoffDelivery(prefs)
+    fun started(token: String) = delivery.started(token)
+    fun playerChanged(token: String?) = delivery.playerChanged(token)
     private val api = NovelApi(bearer = container.novel.oidc)
     var accountId by mutableStateOf(prefs.getString("account", null))
         private set
@@ -55,8 +59,9 @@ internal class DeviceHandoff(context: Context, private val container: AppContain
     fun select(connection: CatalogConnection?) {
         val id = connection?.handoffAccount()
         if (id == accountId) return
+        delivery.clear()
         latest = null; devices = emptyList(); message = null
-        prefs.edit().putString("account", id).apply()
+        prefs.edit { putString("account", id) }
         accountId = id
     }
 
@@ -72,10 +77,10 @@ internal class DeviceHandoff(context: Context, private val container: AppContain
     fun observe(source: String, item: String, title: String, position: Long) {
         if (accountId != null) latest = playback(source, item, title, position)
     }
-    suspend fun resume(row: DevicePlayback, vm: MainViewModel) {
+    suspend fun resume(row: DevicePlayback, vm: MainViewModel, attempt: HandoffAttempt = HandoffAttempt(vm.navigationVersion)) {
         val key = if (row.key.providerId.startsWith("mdc:") || row.key.providerId.startsWith("mdc-tvbox:"))
             vm.resolveMdcHandoff(row.key) else row.key
-        vm.resumeDevicePlayback(key, row.position)
+        vm.resumeDevicePlayback(key, row.position, attempt)
     }
     private fun account(id: String) = accounts().singleOrNull { it.handoffAccount() == id } ?: error("请重新选择已登录的统一账号")
     suspend fun send(device: MediaDevice, playing: DevicePlayback) {
@@ -84,7 +89,7 @@ internal class DeviceHandoff(context: Context, private val container: AppContain
         api.json(c, listOf("media-devices", device.id, "handoff"), method = "POST",
             body = JSONObject().put("request_id", UUID.randomUUID().toString()).put("playback", playing.json()))
     }
-    suspend fun sync(id: String, vm: MainViewModel) {
+    suspend fun sync(id: String, vm: MainViewModel) = coroutineScope {
         var published: DevicePlayback? = null
         var capable = false
         val identity = container.clientIdentity
@@ -98,23 +103,18 @@ internal class DeviceHandoff(context: Context, private val container: AppContain
                 val now = latest
                 val body = JSONObject().put("name", identity.deviceName.take(80))
                 if (now != null && now != published) body.put("playback", now.json())
-                prefs.getString("handled:" + id, null)?.let { body.put("ack", it) }
+                delivery.acknowledgement(id)?.let { body.put("ack", it) }
                 val result = api.json(c, listOf("media-devices", identity.deviceId, "sync"), method = "POST", body = body)
                 currentCoroutineContext().ensureActive()
-                if (accountId != id) return
+                if (accountId != id) return@coroutineScope
                 published = now
                 devices = result.novelObjects("devices").map { MediaDevice(it.getString("id"), it.getString("name"),
                     it.getBoolean("online"), it.optJSONObject("playback")?.let(DevicePlayback::parse)) }
                 message = null
-                result.optJSONObject("pending")?.let { incoming ->
-                    val command = incoming.getString("id")
-                    if (prefs.getString("handled:" + id, null) != command) {
-                        try { resume(DevicePlayback.parse(incoming.getJSONObject("playback")), vm) }
-                        catch (e: CancellationException) { throw e }
-                        catch (e: Exception) { vm.deviceHandoffFailed(e) }
-                        currentCoroutineContext().ensureActive()
-                        prefs.edit().putString("handled:" + id, command).commit()
-                    }
+                val incoming = result.optJSONObject("pending")
+                delivery.poll(this, id, incoming?.getString("id"), { vm.navigationVersion }, vm::deviceHandoffFailed) { attempt ->
+                    val row = DevicePlayback.parse(requireNotNull(incoming).getJSONObject("playback"))
+                    resume(row, vm, attempt)
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { devices = emptyList(); message = e.message ?: "设备同步失败" }
@@ -123,9 +123,28 @@ internal class DeviceHandoff(context: Context, private val container: AppContain
     }
 }
 
+@Composable internal fun ConfirmHandoffWhenPlaying(
+    handoff: DeviceHandoff, token: String?, player: androidx.media3.common.Player,
+) {
+    if (token == null) return
+    DisposableEffect(player, token) {
+        val listener = object : androidx.media3.common.Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying) handoff.started(token)
+            }
+        }
+        player.addListener(listener)
+        if (player.isPlaying) handoff.started(token)
+        onDispose { player.removeListener(listener) }
+    }
+}
+
 @Composable internal fun ObserveDeviceHandoff(handoff: DeviceHandoff, vm: MainViewModel) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val id = handoff.accountId
+    LaunchedEffect(handoff, vm) {
+        vm.state.collect { handoff.playerChanged(it.handoffPlaybackToken) }
+    }
     LaunchedEffect(id, lifecycle) {
         if (id != null) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { handoff.sync(id, vm) }
     }

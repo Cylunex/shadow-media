@@ -1,5 +1,7 @@
 # 参考实现与取舍
 
+十二月对照 Jellyfin Android TV、Mihon、KOReader、Readium、NewPipe 和 Navidrome 做的调整见[播放与续读改进](PLAYBACK_AND_RESUME_2026_12_12.md)。
+
 十一月新增 FnReader、yyx-library、Registrum、Bookshelf、Lumi Books 与 LocalReader 的取舍、
 简繁检索字表声明和书源面板修复见[阅读检索与书源面板改进](READING_RESEARCH_2026_11_10.md)。
 

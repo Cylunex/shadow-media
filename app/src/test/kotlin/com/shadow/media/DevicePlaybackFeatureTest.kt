@@ -50,6 +50,27 @@ class DevicePlaybackFeatureTest {
         assertEquals(MediaHandoff(legacy, 0), legacy.toHandoffUri().toMediaHandoffOrNull())
     }
 
+    @Test fun pagingWritesOnlyCursorUntilQueueChangesAndRestoresDeepItem() {
+        val app = RuntimeEnvironment.getApplication()
+        val store = FeedSessionStore(app)
+        val owner = EmbySession("https://example.com", "demo", "owner", "", "", false)
+        fun item(id: String) = MediaItem(id, id, "Movie", null, null, null, null, 0L, false, false)
+        store.reconcile(owner, "deep", listOf(item("a"), item("b")))
+        store.markCurrent(owner, "deep", "c", 2, FeedPageKey(240)) { listOf("c", "d") }
+        val queues = app.getSharedPreferences("feed_sessions", 0)
+        val before = queues.all
+        store.markCurrent(owner, "deep", "d", 3, FeedPageKey(240)) { error("same page") }
+        assertEquals(before, queues.all)
+        val restored = FeedSessionStore(app)
+        val previous = requireNotNull(restored.lastFor(owner))
+        assertEquals(listOf("c", "d"), previous.orderedItemIds)
+        assertEquals("d", previous.currentItemId)
+        assertEquals(240, previous.pageStart)
+        val samePage = restored.reconcile(owner, "deep", listOf(item("c"), item("d")), previous.pageStart)
+        assertEquals(1, samePage.currentIndex)
+        assertEquals("d", samePage.currentItemId)
+    }
+
     @Test fun feedModesKeepTheirOwnQueuesAndSeenIsScopedToTheAccountAndLibrary() {
         val store = FeedSessionStore(RuntimeEnvironment.getApplication())
         val owner = EmbySession("https://example.com", "demo", "owner", "", "", false)

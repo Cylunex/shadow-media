@@ -1,0 +1,122 @@
+package com.shadow.media
+
+import com.shadow.media.model.*
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.IOException
+
+class FeedPaginationTest {
+    private fun video(index: Int) = MediaItem(index.toString(), "第 $index 集", "Episode", "剧集", 1, index,
+        null, 0L, played = false, favorite = true)
+
+    @Test fun firstBatchStartsImmediatelyAndPagingCrossesTwoThousand() = runTest {
+        val starts = mutableListOf<Int>()
+        val pager = FeedPagination("library", FeedFilter(), emptySet(), 0) { request ->
+            starts += request.startIndex
+            val end = minOf(2_001, request.startIndex + request.limit)
+            MediaPage((request.startIndex until end).map(::video), request.startIndex, 2_001)
+        }
+        val items = pager.next().toMutableList()
+        assertEquals(listOf(0), starts)
+        assertEquals(120, items.size)
+        while (pager.hasMore) items += pager.next()
+        assertEquals((0..2_000).map { it.toString() }, items.map { it.id })
+        assertEquals(1_920, pager.pageOf("2000").start)
+        assertTrue(pager.next().isEmpty())
+        assertEquals(17, starts.size)
+    }
+
+    @Test fun resumeLoadsSavedPageFirstAndWrapsOnce() = runTest {
+        val starts = mutableListOf<Int>()
+        val pager = FeedPagination("library", FeedFilter(), emptySet(), 240) { request ->
+            starts += request.startIndex
+            val end = minOf(265, request.startIndex + request.limit)
+            MediaPage((request.startIndex until end).map(::video), request.startIndex, 265, cached = true)
+        }
+        val all = pager.next().toMutableList()
+        assertEquals(listOf(240), starts)
+        assertEquals("240", all.first().id)
+        while (pager.hasMore) all += pager.next()
+        assertEquals(listOf(240, 0, 120), starts)
+        assertEquals(265, all.map { it.id }.distinct().size)
+        assertEquals(265, all.size)
+    }
+
+    @Test fun skippedRowsAdvanceSourceOffsetAndAFailedAppendCanRetry() = runTest {
+        val starts = mutableListOf<Int>()
+        val pager = FeedPagination("library", FeedFilter(FeedOrder.FAVORITES, hideSeen = true), setOf("0"), 0) { request ->
+            assertEquals(MediaFilter.FAVORITES, request.filter)
+            starts += request.startIndex
+            when (request.startIndex) {
+                0 -> MediaPage(listOf(video(0), video(1).copy(favorite = false)), 0, 6)
+                2 -> MediaPage(listOf(video(2), video(3)), 2, 6)
+                else -> {
+                    if (starts.size == 3) throw IOException("offline")
+                    MediaPage(listOf(video(3), video(4)), 4, 6, cached = true)
+                }
+            }
+        }
+        assertEquals(listOf("2", "3"), pager.next().map { it.id })
+        try { pager.next(); fail("expected temporary failure") } catch (_: IOException) { }
+        assertTrue(pager.hasMore)
+        assertEquals(listOf("4"), pager.next().map { it.id })
+        assertEquals(listOf(0, 2, 4, 4), starts)
+        assertFalse(pager.hasMore)
+    }
+
+    @Test fun randomSampleThenStableScanDoesNotSkipOrRepeatItems() = runTest {
+        val sorts = mutableListOf<MediaSort>()
+        val pager = FeedPagination("library", FeedFilter(FeedOrder.RANDOM), emptySet(), 0) { request ->
+            sorts += request.sort
+            val page = when {
+                request.sort == MediaSort.RANDOM -> listOf(video(3), video(0))
+                request.startIndex == 0 -> listOf(video(0), video(1))
+                else -> listOf(video(2), video(3))
+            }
+            MediaPage(page, request.startIndex, 4)
+        }
+        val all = mutableListOf<MediaItem>()
+        while (pager.hasMore) all += pager.next()
+        assertEquals(listOf(MediaSort.RANDOM, MediaSort.DATE_ADDED, MediaSort.DATE_ADDED), sorts)
+        assertEquals(listOf("0", "1", "2", "3"), all.map { it.id }.sorted())
+        assertTrue(pager.pageOf("3").randomSample)
+        assertFalse(pager.pageOf("1").randomSample)
+        assertEquals(listOf("1"), pager.pageOrder(all, all.indexOfFirst { it.id == "1" }))
+        val resumed = FeedPagination("library", FeedFilter(FeedOrder.RANDOM), emptySet(), 0, resumeSample = false) {
+            assertEquals(MediaSort.DATE_ADDED, it.sort)
+            MediaPage(listOf(video(1).copy(overview = "large")), 0, 1)
+        }
+        assertNull(resumed.next().single().overview)
+    }
+
+    @Test fun repeatedServerPageTerminatesEvenIfEveryItemIsHidden() = runTest {
+        var requests = 0
+        val pager = FeedPagination("library", FeedFilter(hideSeen = true), setOf("1"), 0) { request ->
+            requests++
+            MediaPage(listOf(video(1)), request.startIndex, 10_000)
+        }
+        assertTrue(pager.next().isEmpty())
+        assertFalse(pager.hasMore)
+        assertEquals(2, requests)
+    }
+
+    @Test fun detailAdvancesOnlyForCurrentPlanAndNeverWrapsOrInterruptsFeed() {
+        val items = (1..3).map(::video)
+        val plan = PlaybackPlan("2", "s", "p", listOf(PlaybackCandidate("https://example.com/video",
+            PlayMethod.DIRECT_PLAY, emptyMap())), "mp4", null, null, null, null)
+        val state = MainUiState(screen = Screen.PLAYER, playerReturnScreen = Screen.DETAIL,
+            selectedSeries = video(0).copy(type = "Series"), items = items, currentIndex = 1,
+            selectedItem = items[1], playbackPlan = plan)
+        assertTrue(state.detailQueue)
+        assertEquals(2, state.nextDetailIndex(plan, 1))
+        assertNull(state.nextDetailIndex(plan.copy(), 1))
+        assertNull(state.nextDetailIndex(plan, 0))
+        assertNull(state.copy(pendingDeleteItem = items[1]).nextDetailIndex(plan, 1))
+        assertNull(state.copy(items = items.take(2)).nextDetailIndex(plan, 1))
+        assertNull(state.copy(feedMode = true).nextDetailIndex(plan, 1))
+        assertFalse(state.copy(feedMode = true).detailQueue)
+        assertFalse(state.copy(handoffPlaybackToken = "one-movie").detailQueue)
+        assertFalse(state.copy(playerReturnScreen = Screen.HOME).detailQueue)
+    }
+}

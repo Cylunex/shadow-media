@@ -581,9 +581,14 @@ object AudiobookController {
             controller.play()
             return
         }
+        playAt(controller, ids, ids.indexOf(selected))
+    }
+    /** An asset may appear repeatedly in a playlist. Preserve the caller's selected occurrence. */
+    fun playAt(controller: MediaController, ids: List<String>, startIndex: Int) {
+        require(startIndex in ids.indices && ids.size <= 2000)
         // No suspension between the user's request and play: a later pause stays later in the
         // MediaSession command order, even while its onSetMediaItems reads local progress.
-        controller.setMediaItems(ids.map { MediaItem.Builder().setMediaId(it).build() }, ids.indexOf(selected), C.TIME_UNSET)
+        controller.setMediaItems(ids.map { MediaItem.Builder().setMediaId(it).build() }, startIndex, C.TIME_UNSET)
         controller.prepare(); controller.play()
     }
     fun restoreMode(controller: MediaController, mode: AudioMode) {

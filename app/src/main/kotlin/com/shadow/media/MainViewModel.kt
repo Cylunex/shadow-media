@@ -102,6 +102,7 @@ data class MainUiState(
     val playerReturnScreen: Screen = Screen.ITEMS,
     val feedMode: Boolean = false,
     val feedFilter: FeedFilter = FeedFilter(),
+    val feedAppendFailed: Boolean = false,
     val externalSources: List<ExternalSourceSummary> = emptyList(),
     val externalSourceReadError: String? = null,
     val sourceUrl: String = "",
@@ -123,6 +124,7 @@ data class MainUiState(
     val loadingSearchPages: Set<String> = emptySet(),
     val selectedUnifiedDetail: MediaDetail? = null,
     val handoffDetailKey: MediaKey? = null,
+    val handoffPlaybackToken: String? = null,
     val pendingPublication: UnifiedMediaItem? = null,
     val providerDetailBackStack: List<MediaDetail> = emptyList(),
     val providerDetailReturnScreen: Screen = Screen.DISCOVER,
@@ -144,6 +146,16 @@ data class MainUiState(
     val isLoading: Boolean = false,
     val errorMessage: String? = null,
 )
+
+internal val MainUiState.detailQueue: Boolean
+    get() = !feedMode && handoffPlaybackToken == null && playerReturnScreen == Screen.DETAIL && selectedSeries != null
+
+internal fun MainUiState.nextDetailIndex(ended: PlaybackPlan, page: Int): Int? {
+    if (!detailQueue || screen != Screen.PLAYER || playbackPlan !== ended || currentIndex != page ||
+        selectedItem?.id != ended.itemId || items.getOrNull(page)?.id != ended.itemId ||
+        pendingDeleteItem != null || isDeleting) return null
+    return (page + 1).takeIf { it in items.indices }
+}
 
 class MainViewModel(
     private val repository: EmbyRepository,
@@ -189,12 +201,16 @@ class MainViewModel(
         update { copy(playbackPlayWhenReady = playing) }
         resolutionRecovery.setPlayWhenReady(playing)
     }
+    internal var navigationVersion = 0L
+        private set
     private var playbackRequest: Job? = null
     private var mdcPlayback: MdcPlaybackContext? = null
     private var contentRequest: Job? = null
     private var unifiedPageRequest = 0L
     private var favoriteObservation: Job? = null
     private val wallPagination = WallPagination()
+    private var feedPagination: FeedPagination? = null
+    private var feedAppend: Job? = null
     private val playbackOwnership = PlaybackOwnership()
     private var deleteRequest: Job? = null
     internal val liveGuide = LiveGuideController(viewModelScope, localMediaState, liveGuideRepository)
@@ -415,18 +431,66 @@ class MainViewModel(
         key.localMdcKey(knownMdcConnections().connections) ?: key.localMdcKey(discoverMdcConnections().connections)
         ?: error("此设备尚未连接相同的 MDC 片库，或存在多个相同连接")
 
-    internal suspend fun resumeDevicePlayback(key: MediaKey, position: Long) {
+    private suspend fun acceptHandoff(attempt: HandoffAttempt, session: EmbySession? = null) {
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        check(attempt.navigation == navigationVersion) { "已切换播放内容" }
+        val current = state.value
+        check(!current.isDeleting && current.pendingDeleteItem == null && current.pendingRemoveSession == null) {
+            "请先完成当前删除操作"
+        }
+        if (session != null) require(sessionStore.select(session)) { "此 Emby 账号已移除，请重新连接" }
+        cancelContentRequests()
+    }
+
+    internal suspend fun resumeDevicePlayback(key: MediaKey, position: Long, attempt: HandoffAttempt) {
         syncProviders()
         val provider = requireNotNull(providerRegistry.provider(key.providerId)) { "请在此设备连接相同来源" }
-        if (provider is MdcMediaProvider && key.itemId.contains(":version:")) {
+        if (provider is MdcMediaProvider) {
             val work = key.copy(itemId = key.itemId.substringBefore(":version:"))
-            val plan = provider.plan(work, online = true)
-            val source = requireNotNull(selectMdcRecoverySource(plan, key.itemId.substringAfter(":version:"), "")) { "原版本已不可用" }
-            playMdc(provider, work, plan, source, position)
-        } else {
-            val item = provider.detail(key).item.copy(progressMs = position)
-            playUnifiedOnline(item, useSavedPosition = false)
+            val version = key.itemId.substringAfter(":version:", "")
+            val plan = provider.plan(work, online = version.isNotBlank())
+            val source = if (version.isBlank()) null else requireNotNull(selectMdcRecoverySource(plan, version, "")) {
+                "原版本已不可用"
+            }
+            playMdc(provider, work, plan, source, position, attempt)
+            return
         }
+        val item = provider.detail(key).item.copy(progressMs = position)
+        require(item.key == key && com.shadow.media.model.contentKind(item.type) in setOf(
+            com.shadow.media.model.ContentKind.MOVIE, com.shadow.media.model.ContentKind.EPISODE,
+            com.shadow.media.model.ContentKind.LIVE_CHANNEL,
+        )) { "接力需要具体的可播放条目" }
+        if (provider is EmbyMediaProvider) {
+            val media = provider.mediaItem(key) ?: item.toEmbyMediaItem()
+            resumeEmbyHandoff(provider.session, media, position, attempt)
+        } else {
+            val entry = resolveExternalEntry(provider, item, null, true, false)
+            acceptHandoff(attempt)
+            openExternalVideo(entry, attempt.token)
+        }
+    }
+
+    private suspend fun resumeEmbyHandoff(session: EmbySession, item: MediaItem, position: Long, attempt: HandoffAttempt) {
+        val cached = offlineVideo(MediaKey(session.providerId, item.id))
+        val plan = if (cached == null) repository.playbackPlan(session, item.id) else null
+        acceptHandoff(attempt, session.takeIf { cached == null })
+        if (cached != null) {
+            showOfflineVideo(cached, position, attempt.token)
+            return
+        }
+        if (state.value.session != session) restoreSession(session, sessionStore.loadAll())
+        update {
+            copy(
+                selectedExternalEntry = null,
+                items = listOf(item), feedMode = false,
+                playerReturnScreen = when (screen) {
+                    Screen.PLAYER -> playerReturnScreen
+                    Screen.EXTERNAL_PLAYER -> externalPlayerReturnScreen
+                    else -> screen
+                },
+            )
+        }
+        resolvePlayback(session, item, 0, position, 0, handoffPlan = requireNotNull(plan), handoffToken = attempt.token)
     }
 
     internal fun knownMdcConnections() = readMdcConnections(mdcConnections, sharedMdcConnections)
@@ -443,6 +507,7 @@ class MainViewModel(
     internal suspend fun playMdc(
         provider: MdcMediaProvider, key: MediaKey, preparedPlan: org.json.JSONObject? = null,
         chosenSource: org.json.JSONObject? = null, resumePosition: Long? = null,
+        handoff: HandoffAttempt? = null,
     ) {
         val plan = preparedPlan ?: provider.plan(key)
         val target = plan.optJSONObject("emby")
@@ -457,16 +522,18 @@ class MainViewModel(
             val playbackId = key.itemId + ":version:" + sourceId
             val history = localMediaState.history(externalHistoryKey(key.providerId, playbackId).stableId)
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val url = source.getString("url")
+            if (handoff != null) acceptHandoff(handoff) else navigationVersion++
             mdcPlayback = MdcPlaybackContext(provider, key, playbackId, sourceId,
                 source.optString("source_id"))
             update { copy(
                 screen = Screen.EXTERNAL_PLAYER,
-                externalPlayerReturnScreen = Screen.MDC,
+                externalPlayerReturnScreen = Screen.MDC, handoffPlaybackToken = handoff?.token, errorMessage = null,
                 selectedExternalEntry = ExternalMediaEntry(
                     id = playbackId,
                     startPositionMs = resumePosition ?: history?.takeUnless { it.completed }?.positionMs ?: 0,
                     sourceId = key.providerId, title = item.title, subtitles = subtitles,
-                    url = source.getString("url"), group = provider.descriptor.name,
+                    url = url, group = provider.descriptor.name,
                     mimeType = source.optString("mime_type").takeUnless { it.isBlank() || it == "null" },
                 ),
                 isLoading = false,
@@ -479,6 +546,7 @@ class MainViewModel(
         val session = accounts.singleOrNull() ?: accounts.singleOrNull { it == state.value.session }
             ?: error(if (accounts.isEmpty()) "请先在 Media 连接此 Emby 服务器" else "请先在 Emby 媒体服务中选择播放账号")
         val item = repository.item(session, itemId)
+        if (handoff != null) return resumeEmbyHandoff(session, item, requireNotNull(resumePosition), handoff)
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
         check(sessionStore.select(session)) { "此 Emby 账号已移除，请重新连接" }
         playbackRequest?.cancel()
@@ -821,65 +889,68 @@ class MainViewModel(
         }
         contentRequest = viewModelScope.launch {
             update { copy(isLoading = true, errorMessage = null) }
-            val resolveStarted = android.os.SystemClock.elapsedRealtime()
-            var episode: ResolvedEpisode? = null
-            runCatching {
-                val request = UnifiedPlaybackRequest(item.key, item.progressMs)
-                if (provider is MdcTvBoxProvider) {
-                    val line = provider.resolveEpisode(request, emptySet(), autoSwitchLines())
-                    episode = line
-                    listOf(line.candidate)
-                } else provider.resolve(request)
+            try {
+                val entry = resolveExternalEntry(provider, item, queueEntryId, playWhenReady, useSavedPosition)
+                ensureActive()
+                openExternalVideo(entry)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                ensureActive()
+                if (provider is MdcTvBoxProvider) localMediaState.recordSiteResult(item.key.providerId, item.key.itemId.substringBefore(':'), false, null)
+                showError(e)
             }
-                .onSuccess { candidates ->
-                    ensureActive()
-                    val candidate = candidates.firstOrNull()
-                    if (provider is MdcTvBoxProvider && candidate != null) lineHealth?.recordResolve(
-                        item.key.providerId, item.key.itemId.substringBefore(':'), android.os.SystemClock.elapsedRealtime() - resolveStarted)
-                    if (candidate == null) {
-                        update { copy(isLoading = false, errorMessage = "这个 Provider 没有返回可播放线路") }
-                    } else {
-                        val position = if (useSavedPosition && (provider is MdcTvBoxProvider || item.key.providerId.startsWith("tvbox:")) && item.progressMs == 0L) {
-                            localMediaState.history(externalHistoryKey(item.key.providerId, item.key.itemId).stableId)
-                                ?.takeUnless { it.completed }?.positionMs ?: 0L
-                        } else item.progressMs
-                        ensureActive()
-                        update {
-                            copy(
-                                screen = Screen.EXTERNAL_PLAYER,
-                                externalPlayerReturnScreen = if (screen == Screen.EXTERNAL_PLAYER) externalPlayerReturnScreen else screen,
-                                selectedExternalEntry = ExternalMediaEntry(
-                                    queueEntryId = queueEntryId, playWhenReady = playWhenReady,
-                                    id = item.key.itemId,
-                                    playbackItemId = episode?.key?.itemId,
-                                    failedPlaybackItems = episode?.failed.orEmpty(),
-                                    sourceId = item.key.providerId,
-                                    title = item.title,
-                                    url = candidate.url,
-                                    group = provider.descriptor.name,
-                                    logoUrl = item.posterUrl,
-                                    requestHeaders = candidate.requiredHeaders,
-                                    subtitles = candidate.subtitles,
-                                    credentialOrigin = candidate.credentialOrigin,
-                                    startPositionMs = position,
-                                    mimeType = candidate.mimeType,
-                                    isDiscImage = candidate.isDiscImage || item.key.itemId.substringBefore('|')
-                                        .substringBefore('?').substringAfterLast('.', "")
-                                        .equals("iso", ignoreCase = true) ||
-                                        candidate.url.substringBefore('|').substringBefore('?')
-                                            .substringAfterLast('.', "").equals("iso", ignoreCase = true),
-                                ),
-                                isLoading = false,
-                            )
-                        }
-                    }
-                }
-                .onFailure {
-                    ensureActive()
-                    if (provider is MdcTvBoxProvider) localMediaState.recordSiteResult(item.key.providerId, item.key.itemId.substringBefore(':'), false, null)
-                    showError(it)
-                }
         }
+    }
+
+    private suspend fun resolveExternalEntry(
+        provider: com.shadow.media.provider.MediaProvider,
+        item: UnifiedMediaItem, queueEntryId: String?, playWhenReady: Boolean, useSavedPosition: Boolean,
+    ): ExternalMediaEntry {
+        val resolveStarted = android.os.SystemClock.elapsedRealtime()
+        val request = UnifiedPlaybackRequest(item.key, item.progressMs)
+        val episode = (provider as? MdcTvBoxProvider)?.resolveEpisode(request, emptySet(), autoSwitchLines())
+        val candidate = episode?.candidate ?: requireNotNull(provider.resolve(request).firstOrNull()) { "这个 Provider 没有返回可播放线路" }
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        if (provider is MdcTvBoxProvider) lineHealth?.recordResolve(
+            item.key.providerId, item.key.itemId.substringBefore(':'), android.os.SystemClock.elapsedRealtime() - resolveStarted)
+        val position = if (useSavedPosition && (provider is MdcTvBoxProvider || item.key.providerId.startsWith("tvbox:")) && item.progressMs == 0L) {
+            localMediaState.history(externalHistoryKey(item.key.providerId, item.key.itemId).stableId)
+                ?.takeUnless { it.completed }?.positionMs ?: 0L
+        } else item.progressMs
+        return ExternalMediaEntry(
+            queueEntryId = queueEntryId, playWhenReady = playWhenReady,
+            id = item.key.itemId,
+            playbackItemId = episode?.key?.itemId,
+            failedPlaybackItems = episode?.failed.orEmpty(),
+            sourceId = item.key.providerId,
+            title = item.title,
+            url = candidate.url,
+            group = provider.descriptor.name,
+            logoUrl = item.posterUrl,
+            requestHeaders = candidate.requiredHeaders,
+            subtitles = candidate.subtitles,
+            credentialOrigin = candidate.credentialOrigin,
+            startPositionMs = position,
+            mimeType = candidate.mimeType,
+            isDiscImage = candidate.isDiscImage || item.key.itemId.substringBefore('|')
+                .substringBefore('?').substringAfterLast('.', "")
+                .equals("iso", ignoreCase = true) ||
+                candidate.url.substringBefore('|').substringBefore('?')
+                .substringAfterLast('.', "").equals("iso", ignoreCase = true),
+        )
+    }
+
+    private fun openExternalVideo(entry: ExternalMediaEntry, token: String? = null) = update {
+        copy(
+            screen = Screen.EXTERNAL_PLAYER,
+            externalPlayerReturnScreen = when (screen) {
+                Screen.PLAYER -> playerReturnScreen
+                Screen.EXTERNAL_PLAYER -> externalPlayerReturnScreen
+                else -> screen
+            },
+            selectedExternalEntry = entry, handoffPlaybackToken = token,
+            isLoading = false, errorMessage = null,
+        )
     }
 
     fun setFeatureEnabled(feature: FeatureId, enabled: Boolean) {
@@ -918,8 +989,9 @@ class MainViewModel(
         val snapshot = state.value
         val session = snapshot.session ?: return
         val library = snapshot.selectedLibrary ?: return
+        if (snapshot.feedMode && snapshot.isLoading) cancelContentRequests()
         feedSessionStore.setFilter(session, library.id, filter)
-        update { copy(feedFilter = filter) }
+        update { copy(feedFilter = filter, feedMode = false) }
     }
     fun startLibraryFeed() {
         val library = state.value.selectedLibrary ?: return
@@ -938,15 +1010,20 @@ class MainViewModel(
                     items = emptyList(),
                     screen = Screen.ITEMS,
                     feedMode = true,
+                    feedAppendFailed = false,
+                    playerReturnScreen = Screen.ITEMS,
                     isLoading = true,
                     errorMessage = null,
                 )
             }
-            runCatching { feedSessionStore.candidates(repository, session, library.id, filter) }
+            val pager = feedSessionStore.pager(repository, session, library.id, filter)
+            feedPagination = pager
+            runCatching { pager.next() }
                 .onSuccess { loadedItems ->
                     ensureActive()
-                    if (state.value.session != session) return@onSuccess
-                    val feed = feedSessionStore.reconcile(session, library.id, loadedItems)
+                    if (state.value.session != session || feedPagination !== pager) return@onSuccess
+                    val page = loadedItems.firstOrNull()?.let { pager.pageOf(it.id) } ?: FeedPageKey(0)
+                    val feed = feedSessionStore.reconcile(session, library.id, loadedItems, page.start, page.randomSample)
                     val byId = loadedItems.associateBy(MediaItem::id)
                     val orderedItems = feed.orderedItemIds.mapNotNull(byId::get)
                     update {
@@ -961,6 +1038,32 @@ class MainViewModel(
                     if (autoPlay && orderedItems.isNotEmpty()) playAt(feed.currentIndex)
                 }
                 .onFailure { ensureActive(); showError(it) }
+        }
+    }
+
+    /** Keep metadata pagination independent of the current PlaybackInfo request. */
+    internal fun loadMoreFeed() {
+        val snapshot = state.value
+        val pager = feedPagination ?: return
+        val session = snapshot.session ?: return
+        val library = snapshot.selectedLibrary ?: return
+        if (!snapshot.feedMode || snapshot.screen != Screen.PLAYER || !pager.hasMore || feedAppend?.isActive == true) return
+        feedAppend = viewModelScope.launch {
+            update { copy(feedAppendFailed = false, isLoadingMore = true) }
+            try {
+                val next = pager.next()
+                ensureActive()
+                val current = state.value
+                if (feedPagination !== pager || current.session != session || !current.feedMode ||
+                    current.screen != Screen.PLAYER || current.selectedLibrary?.id != library.id) return@launch
+                if (next.isNotEmpty()) update { copy(items = items + next) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (feedPagination === pager) update { copy(feedAppendFailed = true) }
+            } finally {
+                if (feedPagination === pager) update { copy(isLoadingMore = false) }
+            }
         }
     }
 
@@ -1107,7 +1210,12 @@ class MainViewModel(
             (snapshot.playbackPlan?.itemId == item.id || snapshot.isLoading)
         ) return
         if (snapshot.feedMode) {
-            snapshot.selectedLibrary?.let { feedSessionStore.markCurrent(session, it.id, item.id, index) }
+            snapshot.selectedLibrary?.let {
+                val pager = feedPagination ?: return@let
+                feedSessionStore.markCurrent(session, it.id, item.id, index, pager.pageOf(item.id)) {
+                    pager.pageOrder(snapshot.items, index)
+                }
+            }
         }
         resolvePlayback(
             session,
@@ -1200,7 +1308,10 @@ class MainViewModel(
         refreshAttempts: Int,
         playWhenReady: Boolean = true,
         resolutionRetrying: Boolean = false,
+        handoffPlan: PlaybackPlan? = null,
+        handoffToken: String? = null,
     ) {
+        if (!resolutionRetrying && refreshAttempts == 0) navigationVersion++
         if (!resolutionRetrying) {
             resolutionRecovery.manualRetry()
             resolutionRetry = {
@@ -1214,6 +1325,9 @@ class MainViewModel(
         update {
             copy(
                 screen = Screen.PLAYER,
+                handoffPlaybackToken = handoffToken ?: handoffPlaybackToken?.takeIf {
+                    screen == Screen.PLAYER && selectedItem?.id == item.id && this.session == session
+                },
                 selectedItem = item,
                 currentIndex = index,
                 playbackPlan = null,
@@ -1229,6 +1343,12 @@ class MainViewModel(
             val providerId = session.providerId
             val segments = localMediaState.segments(providerId, item.id).first()
             if (state.value.session == session && state.value.screen == Screen.PLAYER && state.value.selectedItem?.id == item.id) update { copy(mediaSegments = segments) }
+        }
+        if (handoffPlan != null) {
+            resolutionRecovery.ready()
+            playbackOwnership.remember(handoffPlan, session)
+            update { copy(playbackPlan = handoffPlan, isLoading = false, errorMessage = null) }
+            return
         }
         playbackRequest = viewModelScope.launch {
             try {
@@ -1419,9 +1539,12 @@ class MainViewModel(
         }
     }
 
+    private suspend fun offlineVideo(key: MediaKey) = library?.dao?.assetForKey(key.providerId, key.itemId)?.takeIf {
+        it.kind in setOf("MOVIE", "EPISODE") && com.shadow.media.library.LibraryResources.hasOfflineMedia?.invoke(it) == true
+    }
+
     private suspend fun tryOfflineVideo(key: MediaKey, positionMs: Long): Boolean {
-        val asset = library?.dao?.assetForKey(key.providerId, key.itemId)?.takeIf { it.kind in setOf("MOVIE", "EPISODE") } ?: return false
-        if (com.shadow.media.library.LibraryResources.hasOfflineMedia?.invoke(asset) != true) return false
+        val asset = offlineVideo(key) ?: return false
         showOfflineVideo(asset, positionMs)
         return true
     }
@@ -1452,8 +1575,8 @@ class MainViewModel(
             showOfflineVideo(asset, history?.takeUnless { it.completed }?.positionMs ?: 0)
         }
     }
-    private fun showOfflineVideo(asset: com.shadow.media.database.LibraryAssetEntity, positionMs: Long) = update {
-        copy(screen = Screen.EXTERNAL_PLAYER, externalPlayerReturnScreen = when (screen) { Screen.PLAYER -> playerReturnScreen; Screen.EXTERNAL_PLAYER -> externalPlayerReturnScreen; else -> screen },
+    private fun showOfflineVideo(asset: com.shadow.media.database.LibraryAssetEntity, positionMs: Long, token: String? = null) = update {
+        copy(screen = Screen.EXTERNAL_PLAYER, handoffPlaybackToken = token, externalPlayerReturnScreen = when (screen) { Screen.PLAYER -> playerReturnScreen; Screen.EXTERNAL_PLAYER -> externalPlayerReturnScreen; else -> screen },
             selectedExternalEntry = ExternalMediaEntry(id = asset.itemId, sourceId = asset.providerId, title = asset.title,
                 startPositionMs = positionMs, url = "shadow-cached://${asset.id}/resource.${asset.format}"), isLoading = false, errorMessage = null)
     }
@@ -1665,6 +1788,8 @@ class MainViewModel(
             Screen.PLAYER -> update {
                 copy(
                     screen = playerReturnScreen,
+                    items = if (feedMode) emptyList() else items,
+                    feedMode = false,
                     playbackPlan = null,
                     selectedItem = null,
                     isLoading = false,
@@ -1772,7 +1897,10 @@ class MainViewModel(
     private suspend fun loadLibraries(session: EmbySession) {
         repository.cachedLibraries(session)?.let { libraries ->
             val sections = repository.cachedHome(session, libraries.map(MediaLibrary::id)).orEmpty()
-            if (state.value.session == session) update { copy(libraries = libraries, homeSections = sections.withRecommendations(), isLoading = false) }
+            if (state.value.session == session) update {
+                copy(libraries = libraries, homeSections = sections.withRecommendations(),
+                    isLoading = if (screen in setOf(Screen.HOME, Screen.LIBRARIES)) false else isLoading)
+            }
         }
         runCatching { repository.libraries(session) }
             .onSuccess { libraries ->
@@ -1800,12 +1928,15 @@ class MainViewModel(
     private fun update(transform: MainUiState.() -> MainUiState) = mutableState.update(transform)
 
     private fun cancelContentRequests() {
+        navigationVersion++
         resolutionRecovery.ready(); resolutionRetry = null
+        feedPagination = null
+        feedAppend?.cancel()
         unifiedPageRequest++
         contentRequest?.cancel()
         playbackRequest?.cancel()
         liveGuide.cancel()
-        update { copy(isLoading = false, isLoadingMore = false) }
+        update { copy(isLoading = false, isLoadingMore = false, handoffPlaybackToken = null) }
     }
 
     private fun navigate(transform: MainUiState.() -> MainUiState) {

@@ -35,10 +35,7 @@ jobs:
           :core:database:compileDebugAndroidTestKotlin :experience:reading:compileDebugAndroidTestKotlin
           :app:writeRuntimeInventory --stacktrace
       - name: Verify additive library migrations
-        run: |
-          for version in 3 4 5 6 7 8; do
-            ruby scripts/verify-library-migration.rb "$version" || exit 1
-          done
+        run: ruby scripts/verify-library-migration.rb --all
       - name: Verify runtime notices, native hashes and fixtures
         run: python3 scripts/verify-release.py
       - name: Build APK only when explicitly requested

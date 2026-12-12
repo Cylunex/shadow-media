@@ -27,6 +27,7 @@ class NovelReadingCacheTest {
         val badXml = mutableSetOf<Int>()
         val requests = CopyOnWriteArrayList<String>()
         val progressBodies = CopyOnWriteArrayList<String>()
+        @Volatile var remotePosition: JSONObject? = null
         var canonical = "work"
         var detail = "work"
         var badVersion = false
@@ -62,13 +63,22 @@ class NovelReadingCacheTest {
                         }
                         path == "me/progress/work" && request.method == "PUT" -> {
                             progressBodies += request.body.clone().readUtf8()
-                            json(JSONObject().put("work_id", canonical).put("revision", 14))
+                            val remote = remotePosition
+                            if (remote != null && JSONObject(progressBodies.last()).getLong("expected_revision") != remote.getLong("revision")) {
+                                json(JSONObject().put("detail", JSONObject().put("code", "progress_conflict").put("current", remote))).setResponseCode(409)
+                            } else json(JSONObject().put("work_id", canonical).put("revision", 14))
                         }
                         request.method != "GET" -> MockResponse().setResponseCode(400)
                         path == "works/work" -> json(JSONObject().put("id", detail))
-                        path.endsWith("/open") -> json(JSONObject().put("version_id", version).put("quality", "exact").put("revision", 0)
-                            .put("first_chapter_id", "c0").put("position", JSONObject.NULL)
-                            .put("chapters", if (sparse) JSONArray() else JSONArray((0 until total).map(::chapter))))
+                        path.endsWith("/open") -> {
+                            val remote = remotePosition
+                            val selected = url.queryParameter("chapter_id") ?: remote?.getString("chapter_id")
+                            val opening = JSONObject().put("version_id", version).put("quality", "exact").put("revision", remote?.getLong("revision") ?: 0)
+                                .put("first_chapter_id", "c0").put("position", remote ?: JSONObject.NULL)
+                                .put("chapters", if (sparse || remote != null) JSONArray() else JSONArray((0 until total).map(::chapter)))
+                            if (remote != null) opening.put("chapter_offset", requireNotNull(selected).removePrefix("c").toInt())
+                            json(opening)
+                        }
                         path.endsWith("/contents") && sparse -> {
                             val row = requireNotNull(url.queryParameter("anchor_id")).removePrefix("c").toInt()
                             json(JSONObject().put("version_id", version).put("offset", row)
@@ -122,6 +132,70 @@ class NovelReadingCacheTest {
     }
     private fun repository(service: Service): NovelRepository = NovelRepository(RuntimeEnvironment.getApplication(), api = NovelApi(), connectionLoader = { listOf(service.c) })
 
+    private fun remote(row: Int, revision: Int) = JSONObject().put("version_id", "v1").put("chapter_id", "c$row")
+        .put("ratio", .5).put("revision", revision).put("anchor", JSONObject())
+
+    @Test fun cachedAndUncachedChapterTurnsPreserveTheRevisionUntilRemoteProgressIsAccepted() = runBlocking {
+        for (cached in listOf(false, true)) {
+            Service(total = 60).use { service ->
+                val repo = repository(service)
+                val scope = novelScope(service.c)
+                val id = NovelRepository.stateId(scope, "work")
+                service.remotePosition = remote(9, 7)
+                val first = repo.prepare(service.c, "work")
+                assertEquals("chapters/c9.xhtml", JSONObject(first.locator!!).getString("href"))
+                val original = requireNotNull(repo.dao.state(id))
+                assertEquals(7L, original.revision)
+                if (cached) repo.cache.window(service.c, "work", "v1", 10, 1)
+                service.remotePosition = remote(49, 8)
+                val next = repo.cachedChapter(scope, "work", "v1", "c10")
+                    ?: repo.prepare(service.c, "work", "v1", "c10")
+                val locator = JSONObject(next.locator!!)
+                assertEquals("chapters/c10.xhtml", locator.getString("href"))
+                assertEquals(original, repo.dao.state(id))
+                val library = LibraryRepository(RuntimeEnvironment.getApplication())
+                val session = ProgressWriter.begin(library, next.asset)
+                ProgressWriter.save(library, session, "text", locator, 10.0 / 60)
+                ProgressWriter.flush()
+                assertTrue(repo.sync())
+                val sent = JSONObject(service.progressBodies.single())
+                assertEquals("c10", sent.getString("chapter_id"))
+                assertEquals(7L, sent.getLong("expected_revision"))
+                val conflict = requireNotNull(repo.dao.state(id))
+                assertTrue(conflict.pending)
+                assertEquals("c49", JSONObject(conflict.conflictJson).getJSONObject("current").getString("chapter_id"))
+                val accepted = repo.useRemote(scope, "work")
+                assertEquals("chapters/c49.xhtml", JSONObject(accepted.locator!!).getString("href"))
+                val resolved = requireNotNull(repo.dao.state(id))
+                assertEquals(8L, resolved.revision)
+                assertFalse(resolved.pending)
+            }
+        }
+    }
+
+    @Test fun onlineResumeUsesDownloadedWindowAndStillAppliesNewCloudLocator() = runBlocking {
+        Service(total = 20).use { service ->
+            val repo = repository(service)
+            val scope = novelScope(service.c)
+            val task = NovelDownloadTask(scope, "work", "v1", "示例")
+            assertEquals(20, downloadNovelContents(repo, service.c, task) {}.completed)
+            val local = requireNotNull(repo.cachedChapter(scope, "work", "v1", "c7"))
+            service.remotePosition = remote(7, 8)
+            service.requests.clear()
+            val resume = repo.prepare(service.c, "work")
+            assertEquals(local.asset.id, resume.asset.id)
+            val locator = JSONObject(resume.locator!!)
+            assertEquals("chapters/c7.xhtml", locator.getString("href"))
+            assertEquals(.5, locator.getJSONObject("locations").getDouble("progression"), 1e-6)
+            service.remotePosition = remote(13, 9)
+            val later = repo.prepare(service.c, "work")
+            assertEquals(local.asset.id, later.asset.id)
+            assertEquals("chapters/c13.xhtml", JSONObject(later.locator!!).getString("href"))
+            assertEquals(9L, requireNotNull(repo.dao.state(NovelRepository.stateId(scope, "work"))).revision)
+            assertEquals(listOf("GET works/work/open", "GET works/work/open"), service.requests.toList())
+        }
+    }
+
     @Test fun sparseOrdinalsOpenUsingOldServiceAnchorAndCrossVolumeHeading() = runBlocking {
         Service(volumes = setOf(2), sparse = true).use { service ->
             val repository = repository(service)
@@ -146,10 +220,18 @@ class NovelReadingCacheTest {
             val resumed = repository.resumeCached(first.publication)!!
             assertEquals(latest.asset.id, resumed.asset.id)
             assertEquals("chapters/c4.xhtml", JSONObject(resumed.locator!!).getString("href"))
+            val before = service.requests.size
+            val narration = requireNotNull(repository.localBookTarget(first.asset.id))
+            assertEquals(latest.asset.id, narration.asset.id)
+            assertEquals("chapters/c4.xhtml", JSONObject(narration.locator!!).getString("href"))
+            assertEquals(.6, JSONObject(narration.locator!!).getJSONObject("locations").getDouble("progression"), 1e-6)
+            assertEquals(before, service.requests.size)
             val library = LibraryRepository(RuntimeEnvironment.getApplication())
             val windows = setOf(first.asset.id, latest.asset.id)
             assertEquals(1, library.dao.searchPage("BOOK", "%缓存测试%", 0, 1000).count { it.id in windows })
             assertEquals(2, repository.dao.publications(novelScope(service.c)).size)
+            assertTrue(library.localFile(latest.asset).delete())
+            assertNull("Do not narrate an older package when the saved position is unavailable", repository.localBookTarget(first.asset.id))
         }
     }
 

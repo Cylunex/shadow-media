@@ -46,6 +46,7 @@ data class MpvIsoPlaybackState(
     val positionMs: Long = 0,
     val durationMs: Long = 0,
     val isPlaying: Boolean = false,
+    val playbackStarted: Boolean = false,
     val isBuffering: Boolean = true,
     val isSeekable: Boolean = false,
     val bufferPercent: Int = 0,
@@ -325,7 +326,7 @@ class MpvIsoPlaybackRuntime private constructor(
             }
             MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
                 scope.launch { recoveryController.ready() }
-                stateFlow.update { it.copy(isBuffering = false, isPlaying = !nativeBoolean("pause", false)) }
+                stateFlow.update { it.copy(playbackStarted = true, isBuffering = false, isPlaying = !nativeBoolean("pause", false)) }
                 refreshNativeState()
                 if (!started) {
                     started = true

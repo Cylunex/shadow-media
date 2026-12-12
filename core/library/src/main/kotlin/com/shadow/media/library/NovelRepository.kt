@@ -184,11 +184,27 @@ class NovelRepository(private val context: Context, private val library: Library
         return target.copy(locator = locator)
     }
 
-    /** A logical shelf card can point at an older window; resume the work's newest local locator. */
-    suspend fun resumeCached(publication: NovelPublicationEntity): Prepared? {
-        val position = dao.state(stateId(publication.scope, publication.workId))?.localPosition
+    private suspend fun savedPosition(publication: NovelPublicationEntity) =
+        dao.state(stateId(publication.scope, publication.workId))?.localPosition
             ?.takeIf(String::isNotBlank)?.let { runCatching { JSONObject(it) }.getOrNull() }
-        return resumeCached(publication.scope, publication.workId, null, null, position)
+
+    /** A logical shelf card can point at an older window; resume the work's newest local locator. */
+    suspend fun resumeCached(publication: NovelPublicationEntity): Prepared? =
+        resumeCached(publication.scope, publication.workId, null, null, savedPosition(publication))
+
+    /** A shelf id identifies the work. Its last read chapter can be in a different local package or source. */
+    suspend fun localBookTarget(assetId: String): Prepared? {
+        ProgressWriter.flush()
+        val item = library.dao.asset(assetId)?.takeIf { it.kind == "BOOK" } ?: return null
+        if (!item.providerId.startsWith("novel:")) {
+            if (item.localUri.isBlank()) return null
+            return Prepared(item, library.dao.progress(item.id)?.locatorJson)
+        }
+        val publication = dao.publication(item.id)?.takeIf { it.scope == item.providerId } ?: return null
+        // Speech immediately writes progress. Never start another chapter when the saved one is unavailable.
+        val saved = savedPosition(publication)
+        return if (saved != null) cachedPosition(publication.scope, publication.workId, saved)
+            else resumeCached(publication.scope, publication.workId, null, null, null)
     }
 
     private suspend fun resumeCached(scope: String, work: String, version: String?, chapter: String?, position: JSONObject?): Prepared? {
@@ -252,25 +268,26 @@ class NovelRepository(private val context: Context, private val library: Library
         val remote = open.optJSONObject("position")
         if (chapterId == null && open.optString("quality") != "exact" && !open.optBoolean("offset_preserved")) throw NovelVersionSelectionRequired(workId, selectedVersion)
         val chosen = chapterId ?: remote?.optString("chapter_id")?.takeIf(String::isNotBlank) ?: open.getString("first_chapter_id")
-        val offset = open.optInt("chapter_offset", -1).takeIf { it >= 0 }
-            ?: chapterOffset(c, workId, selectedVersion, chosen, open.novelObjects("chapters"))
-        val cached = try { cache.window(c, workId, selectedVersion, offset, 1, chosen) }
-        catch (e: NovelCachedChapterUnreadable) {
-            if (e.chapterId == chosen) throw e
-            cache.window(c, workId, selectedVersion, offset, 1, chosen)
-        }
-        val asset = cached.asset
-        val mapping = cached.mapping
         val position = (if (chapterId == null) remote else null) ?: JSONObject().put("version_id", selectedVersion).put("chapter_id", chosen).put("ratio", 0)
-        val initialPosition = JSONObject(position.toString()).put("asset_id", asset.id)
-        val initialLocator = mapping.locator(position)?.toString()
+        require(position.optString("version_id") == selectedVersion && position.optString("chapter_id") == chosen) { "续读位置与所选版本或章节不一致" }
+        // Resolve by chapter identity before asking for a new one-chapter EPUB. Full downloads use larger windows.
+        val prepared = cachedPosition(scope, workId, position) ?: run {
+            val offset = open.optInt("chapter_offset", -1).takeIf { it >= 0 }
+                ?: chapterOffset(c, workId, selectedVersion, chosen, open.novelObjects("chapters"))
+            val window = cache.window(c, workId, selectedVersion, offset, 1, chosen)
+            Prepared(window.asset, window.mapping.locator(position)?.toString())
+        }
+        val initialPosition = JSONObject(position.toString()).put("asset_id", prepared.asset.id)
         database.withTransaction {
             val latest = dao.state(stateId(scope, workId))
             if (latest == null) dao.putState(NovelReadingStateEntity(stateId(scope, workId), scope, workId, UUID.randomUUID().toString(), revision = open.optLong("revision"), localPosition = initialPosition.toString()))
-            else if (!latest.pending && latest.conflictJson.isBlank()) dao.putState(latest.copy(revision = open.optLong("revision"), localPosition = initialPosition.toString()))
-            if (initialLocator != null) library.dao.seedProgress(ContentProgressEntity(asset.id, locatorType = "text", locatorJson = initialLocator, updatedAt = System.currentTimeMillis()))
+            // An explicit chapter turn did not adopt the server's position. Keep its original compare-and-write base.
+            else if (chapterId == null && latest == state && !latest.pending && latest.conflictJson.isBlank()) {
+                dao.putState(latest.copy(revision = open.optLong("revision"), localPosition = initialPosition.toString()))
+            }
+            prepared.locator?.let { library.dao.seedProgress(ContentProgressEntity(prepared.asset.id, locatorType = "text", locatorJson = it, updatedAt = System.currentTimeMillis())) }
         }
-        Prepared(asset, initialLocator)
+        prepared
     }
 
     /** A downloaded book becomes a reading session only when the reader intentionally opens it. */

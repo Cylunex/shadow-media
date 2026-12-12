@@ -22,8 +22,20 @@ data class MusicPlaylistEntryEntity(@PrimaryKey val entryId: String, val playlis
 
 data class MusicRow(@Embedded val asset: LibraryAssetEntity,
     val album: String, val albumKey: String, val artist: String, val artistKey: String,
-    val albumArtist: String, val disc: Int, val track: Int, val durationMs: Long, val folder: String, val lyrics: String)
+    val albumArtist: String, val disc: Int, val track: Int, val durationMs: Long, val folder: String, val lyrics: String,
+    val playlistEntryId: String? = null)
 data class MusicGroup(val key: String, val title: String, val count: Int)
+
+// The same membership, search and order drive the visible rows and the playback queue.
+// A song can occur more than once. Each occurrence has its own stable entryId.
+private const val PLAYLIST_ROWS = """
+    FROM music_playlist_entries e
+    JOIN library_assets a ON a.id = e.assetId
+    JOIN music_tracks t ON t.assetId = e.assetId
+    WHERE e.playlistId = :playlist AND a.kind = 'MUSIC'
+      AND (a.title LIKE :query ESCAPE '\' OR t.artist LIKE :query ESCAPE '\' OR t.album LIKE :query ESCAPE '\')
+    ORDER BY e.ordinal, e.entryId
+"""
 
 @Dao
 interface MusicDao {
@@ -33,8 +45,13 @@ interface MusicDao {
     @Upsert suspend fun putTrack(track: MusicTrackEntity)
     @Query("SELECT * FROM music_tracks WHERE assetId = :id") suspend fun track(id: String): MusicTrackEntity?
     @Query("UPDATE music_tracks SET lyrics = :text WHERE assetId = :id AND lyrics = ''") suspend fun fillLyrics(id: String, text: String)
-    @Query("SELECT a.*, t.album, t.albumKey, t.artist, t.artistKey, t.albumArtist, t.disc, t.track, t.durationMs, t.folder, t.lyrics FROM library_assets a JOIN music_tracks t ON t.assetId = a.id LEFT JOIN music_listening s ON s.assetId = a.id WHERE a.kind = 'MUSIC' AND (NOT EXISTS(SELECT 1 FROM catalog_entries c WHERE c.assetId = a.id) OR EXISTS(SELECT 1 FROM catalog_entries c WHERE c.assetId = a.id AND c.present = 1) OR a.favorite = 1 OR EXISTS(SELECT 1 FROM music_playlist_entries e WHERE e.assetId = a.id)) AND (a.title LIKE :query ESCAPE '\\' OR t.artist LIKE :query ESCAPE '\\' OR t.album LIKE :query ESCAPE '\\') AND (:album = '' OR t.albumKey = :album) AND (:artist = '' OR t.artistKey = :artist) AND (:folder = '' OR t.folder = :folder) AND (:favorite = 0 OR a.favorite = 1) AND (:recent = 0 OR s.lastPlayedAt > 0) AND (:playlist = '' OR EXISTS(SELECT 1 FROM music_playlist_entries e WHERE e.playlistId = :playlist AND e.assetId = a.id)) ORDER BY CASE WHEN :playlist != '' THEN (SELECT MIN(ordinal) FROM music_playlist_entries e WHERE e.playlistId = :playlist AND e.assetId = a.id) END, CASE WHEN :recent THEN s.lastPlayedAt END DESC, CASE WHEN :album != '' THEN t.disc END, CASE WHEN :album != '' THEN t.track END, a.title COLLATE NOCASE, a.id")
-    fun page(query: String, album: String, artist: String, folder: String, favorite: Boolean, recent: Boolean, playlist: String): PagingSource<Int, MusicRow>
+    @Query("SELECT a.*, t.album, t.albumKey, t.artist, t.artistKey, t.albumArtist, t.disc, t.track, t.durationMs, t.folder, t.lyrics, NULL AS playlistEntryId FROM library_assets a JOIN music_tracks t ON t.assetId = a.id LEFT JOIN music_listening s ON s.assetId = a.id WHERE a.kind = 'MUSIC' AND (NOT EXISTS(SELECT 1 FROM catalog_entries c WHERE c.assetId = a.id) OR EXISTS(SELECT 1 FROM catalog_entries c WHERE c.assetId = a.id AND c.present = 1) OR a.favorite = 1 OR EXISTS(SELECT 1 FROM music_playlist_entries e WHERE e.assetId = a.id)) AND (a.title LIKE :query ESCAPE '\\' OR t.artist LIKE :query ESCAPE '\\' OR t.album LIKE :query ESCAPE '\\') AND (:album = '' OR t.albumKey = :album) AND (:artist = '' OR t.artistKey = :artist) AND (:folder = '' OR t.folder = :folder) AND (:favorite = 0 OR a.favorite = 1) AND (:recent = 0 OR s.lastPlayedAt > 0) ORDER BY CASE WHEN :recent THEN s.lastPlayedAt END DESC, CASE WHEN :album != '' THEN t.disc END, CASE WHEN :album != '' THEN t.track END, a.title COLLATE NOCASE, a.id")
+    fun page(query: String, album: String, artist: String, folder: String, favorite: Boolean, recent: Boolean): PagingSource<Int, MusicRow>
+    @Query("""SELECT a.*, t.album, t.albumKey, t.artist, t.artistKey, t.albumArtist, t.disc, t.track, t.durationMs,
+        t.folder, t.lyrics, e.entryId AS playlistEntryId """ + PLAYLIST_ROWS)
+    fun playlistPage(playlist: String, query: String): PagingSource<Int, MusicRow>
+    @Query("SELECT e.* " + PLAYLIST_ROWS + " LIMIT :limit OFFSET :offset")
+    suspend fun playlistQueue(playlist: String, query: String, limit: Int, offset: Int): List<MusicPlaylistEntryEntity>
     @Query("SELECT albumKey AS `key`, album AS title, COUNT(*) AS count FROM music_tracks t JOIN library_assets a ON a.id = t.assetId WHERE a.kind = 'MUSIC' AND (NOT EXISTS(SELECT 1 FROM catalog_entries c WHERE c.assetId = a.id) OR EXISTS(SELECT 1 FROM catalog_entries c WHERE c.assetId = a.id AND c.present = 1) OR a.favorite = 1 OR EXISTS(SELECT 1 FROM music_playlist_entries e WHERE e.assetId = a.id)) GROUP BY albumKey ORDER BY album COLLATE NOCASE")
     fun albums(): PagingSource<Int, MusicGroup>
     @Query("SELECT albumKey AS `key`, album AS title, COUNT(*) AS count FROM music_tracks t JOIN library_assets a ON a.id = t.assetId WHERE a.kind = 'MUSIC' AND (NOT EXISTS(SELECT 1 FROM catalog_entries c WHERE c.assetId = a.id) OR EXISTS(SELECT 1 FROM catalog_entries c WHERE c.assetId = a.id AND c.present = 1) OR a.favorite = 1 OR EXISTS(SELECT 1 FROM music_playlist_entries e WHERE e.assetId = a.id)) AND albumKey = :key GROUP BY albumKey ORDER BY album COLLATE NOCASE")

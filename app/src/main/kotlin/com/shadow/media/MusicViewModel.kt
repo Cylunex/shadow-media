@@ -14,7 +14,26 @@ import com.shadow.media.provider.ProviderBrowseRequest
 import java.util.UUID
 
 data class MusicFilter(val query: String = "", val album: String = "", val artist: String = "", val folder: String = "",
-    val favorite: Boolean = false, val recent: Boolean = false, val playlist: String = "")
+    val favorite: Boolean = false, val recent: Boolean = false, val playlist: String = "") {
+    private val pattern get() = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    internal fun page(dao: MusicDao) = if (playlist.isNotBlank()) dao.playlistPage(playlist, pattern)
+        else dao.page(pattern, album, artist, folder, favorite, recent)
+
+    internal suspend fun playlistSelection(dao: MusicDao, selectedEntry: String?): MusicQueue? {
+        // A tap beyond the first service-sized window should still start at that exact occurrence.
+        var offset = 0
+        while (true) {
+            val rows = dao.playlistQueue(playlist, pattern, MUSIC_QUEUE_LIMIT, offset)
+            if (rows.isEmpty()) return null
+            val index = if (selectedEntry == null) 0 else rows.indexOfFirst { it.entryId == selectedEntry }
+            if (index >= 0) return MusicQueue(rows.map { it.assetId }, index)
+            if (rows.size < MUSIC_QUEUE_LIMIT) return null
+            offset += rows.size
+        }
+    }
+}
+private const val MUSIC_QUEUE_LIMIT = 2000
+internal data class MusicQueue(val ids: List<String>, val startIndex: Int = 0)
 data class MusicSource(val providerId: String, val parentId: String, val title: String)
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -26,9 +45,7 @@ class MusicViewModel(private val container: AppContainer) : ViewModel() {
     private var job: Job? = null
     val snapshotState = container.music.snapshots.scopes().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val dao = container.music.dao
-    val tracks = filter.flatMapLatest { f -> Pager(PagingConfig(60, enablePlaceholders = false)) {
-        dao.page("%" + f.query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%", f.album, f.artist, f.folder, f.favorite, f.recent, f.playlist)
-    }.flow }.cachedIn(viewModelScope)
+    val tracks = filter.flatMapLatest { f -> Pager(PagingConfig(60, enablePlaceholders = false)) { f.page(dao) }.flow }.cachedIn(viewModelScope)
     val albums = Pager(PagingConfig(40)) { dao.albums() }.flow.cachedIn(viewModelScope)
     val artists = Pager(PagingConfig(40)) { dao.artists() }.flow.cachedIn(viewModelScope)
     val folders = Pager(PagingConfig(40)) { dao.folders() }.flow.cachedIn(viewModelScope)
@@ -43,21 +60,24 @@ class MusicViewModel(private val container: AppContainer) : ViewModel() {
             finally { working.value = false }
         }
     }
-    suspend fun queueIds(): List<String> {
-        val f = filter.value
-        if (f.playlist.isNotBlank()) return playlistItems(f.playlist).mapNotNull { it.second?.takeIf { a -> a.kind == "MUSIC" }?.id }.take(2000)
-        val source = dao.page("%" + f.query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%", f.album, f.artist, f.folder, f.favorite, f.recent, "")
+    internal suspend fun queue(f: MusicFilter, selected: MusicRow?): MusicQueue? {
+        if (f.playlist.isNotBlank()) {
+            if (selected != null && selected.playlistEntryId == null) return null
+            return f.playlistSelection(dao, selected?.playlistEntryId)
+        }
+        if (selected != null) return MusicQueue(listOf(selected.asset.id))
+        val source = f.page(dao)
         return try {
             val result = mutableListOf<String>()
             var offset: Int? = 0
-            while (offset != null && result.size < 2000) {
-                when (val page = source.load(PagingSource.LoadParams.Refresh(offset, minOf(200, 2000 - result.size), false))) {
+            while (offset != null && result.size < MUSIC_QUEUE_LIMIT) {
+                when (val page = source.load(PagingSource.LoadParams.Refresh(offset, minOf(200, MUSIC_QUEUE_LIMIT - result.size), false))) {
                     is PagingSource.LoadResult.Page -> { result += page.data.map { it.asset.id }; offset = page.nextKey }
                     is PagingSource.LoadResult.Error -> throw page.throwable
-                    else -> break
+                    else -> return null
                 }
             }
-            result
+            result.takeIf { it.isNotEmpty() }?.let { MusicQueue(it) }
         } finally { source.invalidate() }
     }
     fun cancel() { job?.cancel() }

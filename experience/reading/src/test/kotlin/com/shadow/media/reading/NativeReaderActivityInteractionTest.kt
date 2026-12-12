@@ -6,10 +6,13 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.core.view.descendants
 import com.shadow.media.library.LibraryRepository
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -23,30 +26,28 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [28], qualifiers = "w360dp-h640dp-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NativeReaderActivityInteractionTest {
-    @Test fun openingAndClosingTheMenuPreservesViewportAnchorAndBackClosesItFirst() = runBlocking {
+    @get:Rule val compose = createEmptyComposeRule()
+
+    @Test fun openingAndClosingTheMenuPreservesViewportAnchorAndBackClosesItFirst() {
         val context = RuntimeEnvironment.getApplication()
         val file = File(context.cacheDir, "native-interaction.txt").apply { writeText("第一章 山海来信\n" + "山间的雾气渐渐散去，少年提灯前行。\n".repeat(80)) }
         val id = LibraryRepository.digest("native-interaction-book")
-        val item = LibraryRepository(context).importPrepared(id, "local", id, "山海来信", "txt", file)
+        val item = runBlocking { LibraryRepository(context).importPrepared(id, "local", id, "山海来信", "txt", file) }
         val controller = Robolectric.buildActivity(NativeTextReaderActivity::class.java, Intent(context, NativeTextReaderActivity::class.java).putExtra("assetId", item.id)).setup().visible()
         try {
             val activity = controller.get()
-            fun find(view: View): NativeTextView? {
-                if (view is NativeTextView) return view
-                if (view is ViewGroup) for (i in 0 until view.childCount) find(view.getChildAt(i))?.let { return it }
-                return null
+            // Pagination and the Compose AndroidView update finish on different frames.
+            fun reader() = (activity.window.decorView as ViewGroup).descendants
+                .filterIsInstance<NativeTextView>().firstOrNull()
+            compose.waitUntil(10_000) {
+                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(16))
+                val current = reader()
+                current?.document != null && current.isEnabled && current.gesturesEnabled
             }
-            var reader: NativeTextView? = null
-            val until = System.nanoTime() + 10_000_000_000
-            while (reader?.document == null && System.nanoTime() < until) {
-                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(16)); Thread.sleep(10)
-                reader = find(activity.window.decorView)
-            }
-            val view = requireNotNull(reader)
-            repeat(300) { if (!view.isEnabled || !view.gesturesEnabled) { shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(16)); Thread.sleep(10) } }
+            compose.waitForIdle()
+            val view = requireNotNull(reader())
             assertTrue(view.isEnabled && view.gesturesEnabled)
             assertNotNull(view.document)
-            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100))
             val document = view.document
             val anchor = view.readingOffset
             val fullScreen = activity.window.decorView.systemUiVisibility and View.SYSTEM_UI_FLAG_FULLSCREEN
@@ -59,6 +60,8 @@ class NativeReaderActivityInteractionTest {
                 MotionEvent.obtain(now, now + delay, action, view.width / 2f, view.height / 2f, 0).also { view.onTouchEvent(it); it.recycle() }
             }
             shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(300))
+            compose.waitForIdle()
+            assertFalse(view.gesturesEnabled)
             assertEquals(fullScreen, activity.window.decorView.systemUiVisibility and View.SYSTEM_UI_FLAG_FULLSCREEN)
             assertSame(document, view.document); assertEquals(anchor, view.readingOffset)
             System.getenv("NATIVE_READER_SCREENSHOTS")?.let { folder ->
@@ -70,7 +73,8 @@ class NativeReaderActivityInteractionTest {
                 bitmap.recycle()
             }
             activity.onBackPressedDispatcher.onBackPressed()
-            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(200))
+            compose.waitForIdle()
+            assertTrue(view.gesturesEnabled)
             assertFalse(activity.isFinishing)
             assertSame(document, view.document); assertEquals(anchor, view.readingOffset)
             activity.onBackPressedDispatcher.onBackPressed()

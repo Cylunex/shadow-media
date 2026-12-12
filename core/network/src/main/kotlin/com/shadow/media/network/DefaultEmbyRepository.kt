@@ -63,35 +63,6 @@ class DefaultEmbyRepository(
         return result.items.map { MediaLibrary(it.id, it.name, it.collectionType) }
     }
 
-    override suspend fun recentVideos(
-        session: EmbySession,
-        libraryId: String,
-    ): List<MediaItem> {
-        val allItems = mutableListOf<BaseItemDto>()
-        var startIndex = 0
-        var totalRecordCount: Int
-        var pageItemCount: Int
-        do {
-            val url = EmbyEndpoints.endpoint(session.serverUrl, "Users", session.userId, "Items")
-                .newBuilder()
-                .addQueryParameter("ParentId", libraryId)
-                .addQueryParameter("Recursive", "true")
-                .addQueryParameter("IncludeItemTypes", "Movie,Episode,Video")
-                .addQueryParameter("SortBy", "DateCreated")
-                .addQueryParameter("SortOrder", "Descending")
-                .addQueryParameter("StartIndex", startIndex.toString())
-                .addQueryParameter("Limit", ITEMS_PAGE_SIZE.toString())
-                .build()
-            val page: QueryResultDto = executeJson(authenticatedRequest(session, url).get().build())
-            allItems += page.items
-            pageItemCount = page.items.size
-            startIndex += pageItemCount
-            totalRecordCount = page.totalRecordCount
-        } while (pageItemCount > 0 && startIndex < totalRecordCount && startIndex < 2000)
-
-        return allItems.distinctBy(BaseItemDto::id).map { it.toModel() }
-    }
-
     override suspend fun nextUp(session: EmbySession): List<MediaItem> {
         val url = EmbyEndpoints.endpoint(session.serverUrl, "Shows", "NextUp").newBuilder()
             .addQueryParameter("UserId", session.userId).addQueryParameter("Limit", "40")
@@ -492,7 +463,6 @@ class DefaultEmbyRepository(
     }
 
     companion object {
-        private const val ITEMS_PAGE_SIZE = 200
         private const val MAX_BROWSE_PAGE_SIZE = 200
         private const val HOME_SECTION_LIMIT = 24
         private const val HOME_ITEMS_PER_LIBRARY = 10

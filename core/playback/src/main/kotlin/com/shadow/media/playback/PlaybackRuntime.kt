@@ -78,6 +78,7 @@ class PlaybackRuntime(
     private val telemetrySink: PlaybackTelemetrySink = PlaybackTelemetrySink.NONE,
     private val onTerminalError: (positionMs: Long, message: String) -> Unit = { _, _ -> },
     private val feedPreload: FeedPreloadPool? = null,
+    repeatCurrent: Boolean = true,
 ) : Closeable {
     private val preferences = VideoPreferenceStore.get(context)
     private val preferenceKey = "${session.providerId}:${plan.itemId}"
@@ -136,7 +137,7 @@ class PlaybackRuntime(
         setAudioAttributes(AudioAttributes.DEFAULT, true)
         setHandleAudioBecomingNoisy(true)
         setWakeMode(C.WAKE_MODE_LOCAL)
-        repeatMode = Player.REPEAT_MODE_ONE
+        repeatMode = if (repeatCurrent) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
     }
     val player: Player = exoPlayer
     private val audible = com.shadow.media.model.PlaybackCoordinator.process.participant { exoPlayer.pause() }
@@ -455,7 +456,12 @@ class PlaybackRuntime(
             } else if (playbackState != Player.STATE_BUFFERING) {
                 finishBuffering()
             }
-            if (playbackState == Player.STATE_READY && !started) {
+            if (playbackState == Player.STATE_ENDED && started) {
+                progressJob?.cancel()
+                reportCurrent(PlaybackEvent.STOPPED)
+                started = false
+            }
+            if (playbackState == Player.STATE_READY && !started && !remoteReporting && !released) {
                 started = true
                 reportCurrent(PlaybackEvent.STARTED)
                 startProgressLoop()

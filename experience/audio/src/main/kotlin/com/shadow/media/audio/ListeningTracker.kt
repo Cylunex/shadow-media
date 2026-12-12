@@ -8,7 +8,11 @@ import com.shadow.media.database.MusicDao
 import com.shadow.media.model.AudioMode
 
 /** Count audible elapsed time, never seek distance or buffered time. Writes survive service disposal. */
-internal class ListeningTracker(private val dao: MusicDao) {
+internal class ListeningTracker(private val record: (String, Long, Boolean) -> Unit) {
+    constructor(dao: MusicDao) : this({ id, elapsed, count ->
+        val heardAt = System.currentTimeMillis()
+        writes.trySend { dao.recordListening(id, elapsed, count, heardAt) }
+    })
     private var entry: String? = null
     private var asset: String? = null
     private var last = 0L
@@ -26,9 +30,10 @@ internal class ListeningTracker(private val dao: MusicDao) {
         val current = player.currentMediaItem
         val changed = transition || entry != current?.entryId()
         val count = !counted && heard >= threshold
-        if (asset != null && (pending >= 5000 || changed || !player.isPlaying || count)) {
+        // Pausing flushes the final audible interval once. Idle ticks and restored queues add none.
+        if (asset != null && pending > 0 && (pending >= 5000 || changed || !player.isPlaying || count)) {
             val id = asset!!; val elapsed = pending; pending = 0; counted = counted || count
-            writes.trySend { dao.recordListening(id, elapsed, count, System.currentTimeMillis()) }
+            record(id, elapsed, count)
         }
         if (changed) { entry = current?.entryId(); asset = current?.takeIf { it.audioMode() == AudioMode.MUSIC }?.mediaId; heard = 0; pending = 0; counted = false }
         threshold = minOf(30_000L, (player.duration.takeIf { it > 0 } ?: 60_000L) / 2).coerceAtLeast(1000)

@@ -16,6 +16,7 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import okhttp3.mockwebserver.*
 import org.json.JSONObject
 import org.junit.*
@@ -32,7 +33,9 @@ class NovelReaderToolsUiTest {
     private fun RecordedRequest.route(): String? = path?.let {
         if (requestUrl!!.encodedPath.startsWith("/api/v1/jobs/")) it.substringBefore('?') else it
     }
-    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+    // Room callbacks can resume an unconfined recomposition on a thread without an Android Looper.
+    @OptIn(ExperimentalTestApi::class)
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>(effectContext = StandardTestDispatcher())
     private val server = MockWebServer()
     private val requests = CopyOnWriteArrayList<Pair<String, String>>()
     private lateinit var c: CatalogConnection

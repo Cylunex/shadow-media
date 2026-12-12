@@ -19,7 +19,9 @@ class DatabaseMigrationTest {
         ShadowMediaDatabase.MIGRATION_3_4, ShadowMediaDatabase.MIGRATION_4_5, ShadowMediaDatabase.MIGRATION_5_6, ShadowMediaDatabase.MIGRATION_6_7, ShadowMediaDatabase.MIGRATION_7_8, ShadowMediaDatabase.MIGRATION_8_9, ShadowMediaDatabase.MIGRATION_9_10, ShadowMediaDatabase.MIGRATION_10_11, ShadowMediaDatabase.MIGRATION_11_12)
 
     @Test fun everyHistoricalSchemaPreservesAllLegacyColumnsAndReopens() {
-        val latest = 10
+        val latest = requireNotNull(instrumentation.context.assets.list(ShadowMediaDatabase::class.java.name))
+            .mapNotNull { it.removeSuffix(".json").toIntOrNull() }.max()
+        assertEquals("Missing migration to the current schema", latest, migrations.maxOf { it.endVersion })
         for (version in 1 until latest) {
             val name = "migration-from-$version"
             val schema = instrumentation.context.assets.open("${ShadowMediaDatabase::class.java.name}/$version.json").bufferedReader().use { JSONObject(it.readText()) }

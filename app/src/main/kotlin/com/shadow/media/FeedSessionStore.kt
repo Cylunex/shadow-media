@@ -1,11 +1,12 @@
 package com.shadow.media
 
+import androidx.core.content.edit
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
-import com.shadow.media.model.BrowseRequest
-import com.shadow.media.model.MediaFilter
+import com.shadow.media.model.MediaPage
 import com.shadow.media.model.MediaSort
+import kotlinx.coroutines.CancellationException
 import com.shadow.media.network.EmbyRepository
 import com.shadow.media.model.EmbySession
 import com.shadow.media.model.MediaItem
@@ -16,12 +17,15 @@ data class FeedSessionSnapshot(
     val currentItemId: String?,
     val currentIndex: Int,
     val updatedAtEpochMs: Long,
+    val pageStart: Int = 0,
+    val randomSample: Boolean = false,
 )
 
 internal fun FeedSessionSnapshot.removing(itemId: String, nowMs: Long): FeedSessionSnapshot {
     val ordered = orderedItemIds.filterNot { it == itemId }
     val retained = ordered.indexOf(currentItemId)
-    val index = if (retained >= 0) retained else currentIndex.coerceIn(0, ordered.lastIndex.coerceAtLeast(0))
+    val previous = orderedItemIds.indexOf(currentItemId).takeIf { it >= 0 } ?: currentIndex
+    val index = if (retained >= 0) retained else previous.coerceIn(0, ordered.lastIndex.coerceAtLeast(0))
     return copy(orderedItemIds = ordered, currentItemId = ordered.getOrNull(index), currentIndex = index, updatedAtEpochMs = nowMs)
 }
 
@@ -31,6 +35,9 @@ data class FeedFilter(val order: FeedOrder = FeedOrder.RECENT, val hideSeen: Boo
 class FeedSessionStore(context: Context) {
     private val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
 
+    // Keep frequent cursor/seen writes out of the file holding the ordered ID arrays.
+    private val positions = context.getSharedPreferences("feed_positions", Context.MODE_PRIVATE)
+
     fun filter(session: EmbySession, library: String): FeedFilter {
         val key = feedKey(session, library)
         return FeedFilter(runCatching { FeedOrder.valueOf(preferences.getString("order:" + key, "RECENT")!!) }.getOrDefault(FeedOrder.RECENT),
@@ -38,34 +45,45 @@ class FeedSessionStore(context: Context) {
     }
     fun setFilter(session: EmbySession, library: String, filter: FeedFilter) {
         val key = feedKey(session, library)
-        preferences.edit().putString("order:" + key, filter.order.name).putBoolean("hide:" + key, filter.hideSeen).apply()
+        preferences.edit {
+            putString("order:" + key, filter.order.name)
+            putBoolean("hide:" + key, filter.hideSeen)
+        }
     }
-    fun seen(session: EmbySession, library: String): Set<String> = preferences.getStringSet("seen:" + feedKey(session, library), emptySet()).orEmpty()
+    fun seen(session: EmbySession, library: String): Set<String> {
+        val key = "seen:" + feedKey(session, library)
+        return positions.getStringSet(key, null) ?: preferences.getStringSet(key, emptySet()).orEmpty()
+    }
     private fun queueKey(session: EmbySession, library: String): String {
         val filter = filter(session, library)
         val base = feedKey(session, library)
         return if (filter == FeedFilter()) base else "$base:${filter.order}:${filter.hideSeen}"
     }
-    internal suspend fun candidates(repository: EmbyRepository, session: EmbySession, library: String, filter: FeedFilter): List<MediaItem> {
-        if (filter == FeedFilter()) return repository.recentVideos(session, library)
-        val type = when (filter.order) {
-            FeedOrder.UNWATCHED -> MediaFilter.UNPLAYED
-            FeedOrder.FAVORITES -> MediaFilter.FAVORITES
-            else -> MediaFilter.ALL
+    internal fun pager(repository: EmbyRepository, session: EmbySession, library: String, filter: FeedFilter): FeedPagination {
+        val key = queueKey(session, library)
+        val legacy = if (positions.contains("page:$key")) null else read(session, library)
+        val pageStart = positions.getInt("page:$key", legacy?.pageStart ?: 0)
+        val currentId = positions.getString("item:$key", legacy?.currentItemId)
+        val sample = positions.getBoolean("sample:$key", true)
+        return FeedPagination(library, filter, if (filter.hideSeen) seen(session, library) else emptySet(), pageStart, sample) { request ->
+            // A fresh random draw need not include the previous item. Resume the cached
+            // sample when possible; the stable scan in next() still covers the entire library.
+            if (request.sort == MediaSort.RANDOM && currentId != null) {
+                repository.cachedBrowse(session, request)?.takeIf { page ->
+                    page.items.any { it.id == currentId }
+                }?.let { return@FeedPagination it }
+            }
+            try {
+                repository.browse(session, request)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Earlier releases cached the default feed as one snapshot instead of browse pages.
+                val cached = if (filter == FeedFilter()) repository.cachedRecentVideos(session, library) else null
+                if (cached == null || request.startIndex >= cached.size) throw e
+                MediaPage(cached.drop(request.startIndex).take(request.limit), request.startIndex, cached.size, cached = true)
+            }
         }
-        val seen = if (filter.hideSeen) seen(session, library) else emptySet()
-        val result = linkedMapOf<String, MediaItem>()
-        var offset = 0
-        // Random ordering is safe for a single sample. Ordered paging can scan past a whole page of seen items.
-        val random = filter.order == FeedOrder.RANDOM && !filter.hideSeen
-        do {
-            val page = repository.browse(session, BrowseRequest(parentId = library, includeItemTypes = setOf("Movie", "Episode", "Video"),
-                filter = type, sort = if (random) MediaSort.RANDOM else MediaSort.DATE_ADDED, startIndex = offset, limit = 120))
-            val previousCount = result.size
-            page.items.forEach { result[it.id] = it }
-            offset += page.items.size
-        } while (!random && page.hasMore && result.size > previousCount && result.keys.count { it !in seen } < 120)
-        return result.values.toList()
     }
 
     @Synchronized
@@ -73,18 +91,15 @@ class FeedSessionStore(context: Context) {
         session: EmbySession,
         libraryId: String,
         items: List<MediaItem>,
+        pageStart: Int = 0,
+        randomSample: Boolean = false,
     ): FeedSessionSnapshot {
         val previous = read(session, libraryId)
         val filter = filter(session, libraryId)
         val seen = if (filter.hideSeen) seen(session, libraryId) else emptySet()
-        val eligible = items.filter { it.id !in seen && when (filter.order) {
-            FeedOrder.UNWATCHED -> !it.played
-            FeedOrder.FAVORITES -> it.favorite
-            else -> true
-        } }
+        val eligible = items.filter { filter.includes(it, seen) }
         val available = eligible.mapTo(linkedSetOf(), MediaItem::id)
-        val incoming = if (filter.order == FeedOrder.RANDOM) available.shuffled() else available
-        val ordered = (previous?.orderedItemIds.orEmpty().filterTo(linkedSetOf()) { it in available } + incoming).toList()
+        val ordered = (previous?.orderedItemIds.orEmpty().filterTo(linkedSetOf()) { it in available } + available).toList()
         val currentId = previous?.currentItemId?.takeIf { it in available }
         val currentIndex = currentId?.let(ordered::indexOf)?.coerceAtLeast(0) ?: 0
         return FeedSessionSnapshot(
@@ -93,22 +108,35 @@ class FeedSessionStore(context: Context) {
             currentItemId = currentId ?: ordered.firstOrNull(),
             currentIndex = currentIndex,
             updatedAtEpochMs = System.currentTimeMillis(),
+            pageStart = pageStart,
+            randomSample = randomSample,
         ).also { write(session, it) }
     }
 
     @Synchronized
-    fun markCurrent(session: EmbySession, libraryId: String, itemId: String, index: Int) {
-        val previous = read(session, libraryId) ?: return
+    internal fun markCurrent(
+        session: EmbySession, libraryId: String, itemId: String, index: Int,
+        page: FeedPageKey = FeedPageKey(0), pageOrder: () -> List<String> = { listOf(itemId) },
+    ) {
+        val key = queueKey(session, libraryId)
         val seenKey = "seen:" + feedKey(session, libraryId)
-        preferences.edit().putStringSet(seenKey, seen(session, libraryId) + itemId).apply()
-        write(
-            session,
-            previous.copy(
-                currentItemId = itemId,
-                currentIndex = index.coerceIn(0, (previous.orderedItemIds.size - 1).coerceAtLeast(0)),
-                updatedAtEpochMs = System.currentTimeMillis(),
-            ),
-        )
+        val seen = seen(session, libraryId)
+        // Only the current page is needed on resume. Crossing a page boundary writes at most
+        // PAGE_SIZE ids, even when the current session has visited thousands of videos.
+        if (positions.getInt("page:$key", 0) != page.start ||
+            positions.getBoolean("sample:$key", false) != page.randomSample) {
+            val ids = pageOrder()
+            writeOrder(session, FeedSessionSnapshot(libraryId, ids, itemId, ids.indexOf(itemId),
+                System.currentTimeMillis(), page.start, page.randomSample))
+        }
+        positions.edit {
+            if (itemId !in seen) putStringSet(seenKey, seen + itemId)
+            putString("item:$key", itemId)
+            putInt("index:$key", index)
+            putInt("page:$key", page.start)
+            putBoolean("sample:$key", page.randomSample)
+            putLong("time:$key", System.currentTimeMillis())
+        }
     }
 
     @Synchronized
@@ -124,30 +152,44 @@ class FeedSessionStore(context: Context) {
     }
 
     private fun read(session: EmbySession, libraryId: String): FeedSessionSnapshot? = runCatching {
-        val raw = preferences.getString(queueKey(session, libraryId), null) ?: return null
+        val key = queueKey(session, libraryId)
+        val raw = preferences.getString(key, null) ?: return null
         val objectValue = JSONObject(raw)
         val ids = objectValue.getJSONArray("orderedItemIds")
         FeedSessionSnapshot(
             libraryId = libraryId,
             orderedItemIds = List(ids.length()) { ids.getString(it) },
-            currentItemId = objectValue.optString("currentItemId").ifBlank { null },
-            currentIndex = objectValue.optInt("currentIndex", 0),
-            updatedAtEpochMs = objectValue.optLong("updatedAtEpochMs", 0L),
+            currentItemId = positions.getString("item:$key", null) ?: objectValue.optString("currentItemId").ifBlank { null },
+            currentIndex = positions.getInt("index:$key", objectValue.optInt("currentIndex", 0)),
+            updatedAtEpochMs = positions.getLong("time:$key", objectValue.optLong("updatedAtEpochMs", 0L)),
+            pageStart = positions.getInt("page:$key", objectValue.optInt("currentIndex", 0) / FeedPagination.PAGE_SIZE * FeedPagination.PAGE_SIZE),
+            randomSample = positions.getBoolean("sample:$key", false),
         )
     }.getOrNull()
 
-    private fun write(session: EmbySession, snapshot: FeedSessionSnapshot) {
+    private fun writeOrder(session: EmbySession, snapshot: FeedSessionSnapshot) {
         val objectValue = JSONObject()
             .put("orderedItemIds", JSONArray(snapshot.orderedItemIds))
             .put("currentItemId", snapshot.currentItemId ?: "")
             .put("currentIndex", snapshot.currentIndex)
             .put("updatedAtEpochMs", snapshot.updatedAtEpochMs)
-        check(
-            preferences.edit()
-                .putString(queueKey(session, snapshot.libraryId), objectValue.toString())
-                .putString(lastKey(session), snapshot.libraryId)
-                .commit()
-        ) { "无法保存刷片位置" }
+        val key = queueKey(session, snapshot.libraryId)
+        preferences.edit {
+            putString(key, objectValue.toString())
+            putString(lastKey(session), snapshot.libraryId)
+        }
+    }
+
+    private fun write(session: EmbySession, snapshot: FeedSessionSnapshot) {
+        writeOrder(session, snapshot)
+        val key = queueKey(session, snapshot.libraryId)
+        positions.edit {
+            putString("item:$key", snapshot.currentItemId)
+            putInt("index:$key", snapshot.currentIndex)
+            putInt("page:$key", snapshot.pageStart)
+            putBoolean("sample:$key", snapshot.randomSample)
+            putLong("time:$key", snapshot.updatedAtEpochMs)
+        }
     }
 
     private fun feedKey(session: EmbySession, libraryId: String) =

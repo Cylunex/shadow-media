@@ -42,7 +42,7 @@ internal class AudioLibraryTree(private val db: ShadowMediaDatabase, private val
         if (parent !in setOf("songs", "favorites", "recent") && !parent.startsWith("album:") && !parent.startsWith("artist:")) return emptyList()
         val pattern = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         return dao.page(pattern, if (parent.startsWith("album:")) Uri.decode(parent.removePrefix("album:")) else "",
-            if (parent.startsWith("artist:")) Uri.decode(parent.removePrefix("artist:")) else "", "", parent == "favorites", parent == "recent", "")
+            if (parent.startsWith("artist:")) Uri.decode(parent.removePrefix("artist:")) else "", "", parent == "favorites", parent == "recent")
             .read(offset, pageSize).map { resolve(it.asset) }
     }
     private suspend fun <T : Any> PagingSource<Int, T>.read(offset: Int, size: Int): List<T> = try {

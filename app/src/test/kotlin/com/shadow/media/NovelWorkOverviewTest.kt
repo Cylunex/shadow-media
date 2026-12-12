@@ -3,7 +3,6 @@ package com.shadow.media
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -11,7 +10,6 @@ import androidx.compose.material3.*
 import com.shadow.media.ui.theme.ShadowMediaTheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
@@ -28,7 +26,7 @@ import java.io.File
 @Config(sdk = [28], qualifiers = "w360dp-h640dp-mdpi", application = Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NovelWorkOverviewTest {
-    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+    @get:Rule val compose = createMediaComposeRule()
     @Test fun primaryReadActionStaysAboveLongDescriptionAndIntroductionCanExpand() {
         val work = JSONObject().put("id", "work").put("title", "山海来信").put("author", "行舟")
             .put("category", "奇幻").put("serial_status", "ongoing").put("availability", JSONArray().put("readable"))

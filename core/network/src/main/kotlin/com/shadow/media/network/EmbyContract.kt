@@ -92,10 +92,20 @@ interface EmbyRepository {
     suspend fun cachedRecentVideos(session: EmbySession, libraryId: String): List<MediaItem>? = null
     suspend fun login(request: LoginRequest): EmbySession
     suspend fun libraries(session: EmbySession): List<MediaLibrary>
-    suspend fun recentVideos(
-        session: EmbySession,
-        libraryId: String,
-    ): List<MediaItem>
+    // Kept for callers that explicitly need a complete list. The player requests one browse
+    // page at a time and never waits for this full traversal.
+    suspend fun recentVideos(session: EmbySession, libraryId: String): List<MediaItem> {
+        val items = linkedMapOf<String, MediaItem>()
+        var start = 0
+        do {
+            val page = browse(session, BrowseRequest(libraryId, setOf("Movie", "Episode", "Video"),
+                startIndex = start, limit = 200))
+            val before = items.size
+            page.items.forEach { items[it.id] = it }
+            start += page.items.size
+        } while (page.hasMore && items.size > before)
+        return items.values.toList()
+    }
 
     suspend fun nextUp(session: EmbySession): List<MediaItem> = emptyList()
     suspend fun home(session: EmbySession, libraryIds: List<String>): List<MediaSection>

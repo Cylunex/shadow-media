@@ -32,6 +32,8 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemKey
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import com.shadow.media.audio.*
 import com.shadow.media.database.*
@@ -79,9 +81,24 @@ import com.shadow.media.model.AudioMode
     val directory = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         uri?.let { context.contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION); model.importFolder(it) }
     }
-    fun play(ids: List<String>, selected: String) {
+    var queueJob by remember { mutableStateOf<Job?>(null) }
+    fun play(row: MusicRow? = null) {
         val control = controller ?: run { model.message.value = "音频服务正在连接"; return }
-        AudiobookController.play(control, ids, selected, AudioMode.MUSIC); onPlaying()
+        val requested = filter
+        queueJob?.cancel()
+        queueJob = scope.launch {
+            try {
+                val queue = model.queue(requested, row)
+                if (model.filter.value != requested) return@launch
+                if (queue == null) {
+                    model.message.value = "歌曲列表已变化，请重新选择"
+                    return@launch
+                }
+                AudiobookController.playAt(control, queue.ids, queue.startIndex)
+                onPlaying()
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { model.message.value = "无法加载播放列表，请重试" }
+        }
     }
     Column(Modifier.fillMaxSize().semantics { testTagsAsResourceId = true }) {
         Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -109,12 +126,7 @@ import com.shadow.media.model.AudioMode
         if (section !in setOf("专辑", "艺人", "目录", "歌单")) {
             OutlinedTextField(filter.query, onValueChange = { model.filter.value = filter.copy(query = it) }, label = { Text("搜索歌曲、专辑或艺人") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(16.dp))
             Row(Modifier.padding(horizontal = 16.dp)) {
-                TextButton(enabled = tracks.itemCount > 0, onClick = {
-                    scope.launch {
-                        val ids = model.queueIds()
-                        if (ids.isNotEmpty()) play(ids, ids.first())
-                    }
-                }) { Text("播放当前列表") }
+                TextButton(enabled = tracks.itemCount > 0, onClick = { play() }) { Text("播放当前列表") }
                 Text("${tracks.itemCount} 首已加载", Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
             }
         }
@@ -133,10 +145,10 @@ import com.shadow.media.model.AudioMode
                 }
                 else -> {
                     if (tracks.itemCount == 0) item { Text("这里还没有歌曲。导入文件、选择音乐目录或索引已连接的音乐库。", Modifier.padding(20.dp)) }
-                    items(tracks.itemCount, key = tracks.itemKey { it.asset.id }, contentType = { "song" }) { index -> tracks[index]?.let { row ->
+                    items(tracks.itemCount, key = tracks.itemKey { it.playlistEntryId ?: it.asset.id }, contentType = { "song" }) { index -> tracks[index]?.let { row ->
                         ListItem(headlineContent = { Text(row.asset.title, maxLines = 2, overflow = TextOverflow.Ellipsis) }, supportingContent = { Column { Text(listOf(row.artist, row.album).filter { it.isNotBlank() }.joinToString(" · "), maxLines = 2); AssetAvailabilityLabel(row.asset.providerId, row.asset.itemId) } },
                             leadingContent = { Icon(if (row.asset.favorite) Icons.Rounded.Favorite else Icons.Rounded.MusicNote, null) }, trailingContent = { IconButton(onClick = { selected = row }) { Icon(Icons.Rounded.MoreVert, "歌曲操作") } },
-                            modifier = Modifier.clickable { play(listOf(row.asset.id), row.asset.id) })
+                            modifier = Modifier.clickable { play(row) })
                     } }
                 }
             }
@@ -151,7 +163,7 @@ import com.shadow.media.model.AudioMode
                 if (playlists.isEmpty()) Text("请先在歌单页新建歌单")
                 playlists.forEach { playlist -> TextButton(onClick = { model.addToPlaylist(playlist.id, row.asset.id); selected = null; addPlaylist = false }) { Text(playlist.title) } }
             } else {
-                TextButton(onClick = { play(listOf(row.asset.id), row.asset.id); selected = null }) { Text("播放") }
+                TextButton(onClick = { play(row); selected = null }) { Text("播放") }
                 listOf(true to "下一首播放", false to "加入队列").forEach { (next, title) -> TextButton(enabled = controller != null && (controller.mediaItemCount == 0 || controller.currentMediaItem?.audioMode() == AudioMode.MUSIC), onClick = { controller?.let { AudiobookController.enqueue(it, listOf(row.asset.id), next) }; selected = null }) { Text(title) } }
                 TextButton(onClick = { model.favorite(row); selected = null }) { Text(if (row.asset.favorite) "取消收藏" else "收藏") }
                 TextButton(onClick = { scope.launch {

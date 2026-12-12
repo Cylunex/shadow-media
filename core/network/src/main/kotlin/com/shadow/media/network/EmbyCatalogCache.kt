@@ -100,6 +100,7 @@ class CachedEmbyRepository(private val remote: EmbyRepository, private val cache
     override suspend fun cachedChildren(session: EmbySession, parentId: String) = cache.read(cache.key(session, "children", parentId))?.items?.map(BaseItemDto::toModel)?.let { userState.overlay(session, it) }
     override suspend fun children(session: EmbySession, parentId: String) = cache.fetch(cache.key(session, "children", parentId)) { EmbyCatalogSnapshot(remote.children(session, parentId).map(MediaItem::snapshotDto)) }.first.items.map(BaseItemDto::toModel).let { userState.overlay(session, it) }
     override suspend fun item(session: EmbySession, itemId: String) = cache.fetch(cache.key(session, "item", itemId)) { EmbyCatalogSnapshot(listOf(remote.item(session, itemId).snapshotDto())) }.first.items.map(BaseItemDto::toModel).let { userState.overlay(session, it) }.single()
-    override suspend fun recentVideos(session: EmbySession, libraryId: String) = cache.fetch(cache.key(session, "feed", libraryId)) { EmbyCatalogSnapshot(remote.recentVideos(session, libraryId).take(2000).map(MediaItem::snapshotDto)) }.first.items.map(BaseItemDto::toModel).let { userState.overlay(session, it) }
+    override suspend fun recentVideos(session: EmbySession, libraryId: String) =
+        super<EmbyRepository>.recentVideos(session, libraryId)
     override suspend fun cachedRecentVideos(session: EmbySession, libraryId: String) = cache.read(cache.key(session, "feed", libraryId))?.items?.map(BaseItemDto::toModel)?.let { userState.overlay(session, it) }
 }

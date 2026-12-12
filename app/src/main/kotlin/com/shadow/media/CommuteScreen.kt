@@ -17,6 +17,7 @@ import com.shadow.media.audio.MediaOfflineStore
 import com.shadow.media.audio.localAudioUri
 import com.shadow.media.database.CommuteAudioRow
 import com.shadow.media.database.LibraryAssetEntity
+import com.shadow.media.reading.ReaderNarrationService
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import org.json.JSONObject
@@ -75,12 +76,15 @@ internal suspend fun commuteChoices(rows: List<CommuteAudioRow>, minutes: Int, a
         Row { listOf(10, 20, 30, 60).forEach { m -> TextButton(onClick = { onMinutes(m) }) { Text("${m} 分") } } }
         val reading by container.library.dao.continuing(listOf("BOOK")).collectAsStateWithLifecycle(null)
         val speechScope = rememberCoroutineScope()
-        reading?.asset?.takeIf { it.format in setOf("epub", "txt") && it.localUri.isNotBlank() }?.let { book ->
-            TextButton(onClick = { speechScope.launch {
-                com.shadow.media.library.ProgressWriter.flush()
-                val locator = container.library.dao.progress(book.id)?.locatorJson
-                com.shadow.media.reading.ReaderNarrationService.startBook(context, book.id, locator, minutes)
+        reading?.asset?.takeIf { it.format in setOf("epub", "txt") && (it.localUri.isNotBlank() || it.providerId.startsWith("novel:")) }?.let { book ->
+            var resolving by remember(book.id) { mutableStateOf(false) }
+            var unavailable by remember(book.id) { mutableStateOf(false) }
+            TextButton(enabled = !resolving, onClick = { speechScope.launch {
+                resolving = true
+                try { unavailable = !ReaderNarrationService.resumeBook(context, container.novel, book.id, minutes) }
+                finally { resolving = false }
             } }) { Text("继续朗读「" + book.title + "」") }
+            if (unavailable) Text("本机找不到可朗读的章节，请检查下载", color = MaterialTheme.colorScheme.error)
         }
         key(providers, minutes) {
             var error by remember { mutableStateOf(false) }

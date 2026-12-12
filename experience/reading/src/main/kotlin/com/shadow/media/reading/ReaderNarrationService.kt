@@ -72,10 +72,10 @@ class ReaderNarrationService : Service() {
                 override fun onPlayFromMediaId(mediaId: String?, extras: android.os.Bundle?) {
                     if (mediaId == null || mediaId.length > 256) return
                     scope.launch {
-                        val item = library.dao.asset(mediaId)?.takeIf { it.narratable() } ?: return@launch
-                        ProgressWriter.flush()
-                        val locator = library.dao.progress(item.id)?.locatorJson
-                        command(this@ReaderNarrationService, PLAY, item.id, locator)
+                        if (!resumeBook(this@ReaderNarrationService, novel, mediaId)) {
+                            media.setPlaybackState(PlaybackState.Builder().setState(PlaybackState.STATE_ERROR, 0, 0f)
+                                .setErrorMessage("本机找不到可朗读的章节，请检查下载").build())
+                        }
                     }
                 }
                 override fun onPause() { pause() }
@@ -375,8 +375,13 @@ class ReaderNarrationService : Service() {
             private set
         private val snapshot = MutableStateFlow(NarrationState())
         internal val state = snapshot.asStateFlow()
-        fun startBook(context: Context, assetId: String, locator: String?, minutes: Int = 0) {
-            command(context, PLAY, assetId, locator) { putExtra("commute_minutes", minutes.coerceIn(0, 240)) }
+        suspend fun resumeBook(context: Context, novel: NovelRepository, assetId: String, minutes: Int = 0): Boolean {
+            return try {
+                val target = novel.localBookTarget(assetId)?.takeIf { it.asset.narratable() } ?: return false
+                command(context, PLAY, target.asset.id, target.locator) { putExtra("commute_minutes", minutes.coerceIn(0, 240)) }
+                true
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { false }
         }
         internal fun command(context: Context, action: String, asset: String? = null, locator: String? = null, options: Intent.() -> Unit = {}) {
             val intent = Intent(context, ReaderNarrationService::class.java).setAction(action).apply {

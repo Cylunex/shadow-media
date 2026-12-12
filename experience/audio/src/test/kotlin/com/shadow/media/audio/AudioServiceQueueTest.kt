@@ -132,6 +132,46 @@ class AudioServiceQueueTest {
         assertEquals(0L, AudioSleep.remainingMs.value)
     }
 
+    @Test fun `playlist playback starts at the requested duplicate occurrence`() {
+        AudiobookController.playAt(controller, listOf("song", "song"), 1)
+        pumpUntil { player.mediaItemCount == 2 }
+        assertEquals(1, player.currentMediaItemIndex)
+        assertNotEquals(player.getMediaItemAt(0).entryId(), player.currentMediaItem?.entryId())
+    }
+
+    @Test fun `restoring a paused queue and sampling idle ticks do not update recently played`() {
+        select("song")
+        select("book")
+        switchMode("MUSIC")
+        assertFalse(player.isPlaying)
+        val writes = mutableListOf<Triple<String, Long, Boolean>>()
+        val tracker = ListeningTracker { id, ms, counted -> writes += Triple(id, ms, counted) }
+        var audible = false
+        val samplePlayer = object : Player by player {
+            override fun isPlaying() = audible
+            override fun getDuration() = 60_000L
+        }
+        fun tick(ms: Long) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+            tracker.sample(samplePlayer)
+        }
+        tracker.sample(samplePlayer, transition = true)
+        tick(1_000)
+        assertTrue(writes.isEmpty())
+        audible = true
+        tick(0)
+        repeat(6) { tick(5_000) }
+        audible = false
+        tick(700)
+        assertEquals(30_700L, writes.sumOf { it.second })
+        assertEquals(1, writes.count { it.third })
+        assertEquals(Triple("song", 700L, false), writes.last())
+        val atPause = writes.toList()
+        tick(60_000)
+        tracker.sample(samplePlayer, transition = true)
+        assertEquals(atPause, writes)
+    }
+
     @Test fun `invalid or unavailable sleep request preserves existing timer`() {
         select("book")
         assertEquals(SessionResult.RESULT_SUCCESS, sleep(30).resultCode)

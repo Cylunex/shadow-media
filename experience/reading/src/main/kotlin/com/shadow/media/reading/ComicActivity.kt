@@ -20,8 +20,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
-import kotlin.math.abs
-import kotlin.math.roundToInt
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -255,23 +253,21 @@ class ComicActivity : ComponentActivity() {
         val list = androidx.compose.foundation.lazy.rememberLazyListState(initialFirstVisibleItemIndex = initialPage)
         val ratios = remember(asset?.revision) { mutableStateMapOf<Int, Float>() }
         var viewportWidth by remember { mutableIntStateOf(0) }
-        var restored by remember(restoreEpoch) { mutableStateOf(false) }
         LaunchedEffect(restoreEpoch, pages) {
             if (pages.isEmpty()) return@LaunchedEffect
-            restored = false
             stripReachedEnd = null
             val target = initialPage.coerceIn(pages.indices)
-            list.scrollToItem(target)
-            val size = snapshotFlow {
-                val ratio = ratios[target]
-                val actual = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == target }?.size
-                actual?.takeIf { ratio != null && viewportWidth > 0 && abs(it - (viewportWidth * ratio.coerceAtLeast(.05f)).roundToInt()) <= 1 }
-            }.first { it != null }!!
-            list.scrollToItem(target, (size * initialOffset).toInt().coerceAtMost(size - 1))
-            restored = true
-        }
-        LaunchedEffect(list, restored) {
-            if (!restored) return@LaunchedEffect
+            val savedOffset = initialOffset
+            // A drag may also cancel scrollToItem itself. Only the restore job should be interrupted.
+            launch {
+                list.scrollToItem(target)
+                val shift = snapshotFlow {
+                    val visible = list.layoutInfo.visibleItemsInfo
+                    comicStripRestoreOffset(list.isScrollInProgress, visible.isNotEmpty(),
+                        visible.firstOrNull { it.index == target }?.size, viewportWidth, ratios[target], savedOffset)
+                }.first { it != null }!!
+                if (shift > 0 && !list.isScrollInProgress) list.scrollToItem(target, shift)
+            }.join()
             snapshotFlow {
                 val visible = list.layoutInfo.visibleItemsInfo
                 val first = visible.firstOrNull() ?: return@snapshotFlow null
