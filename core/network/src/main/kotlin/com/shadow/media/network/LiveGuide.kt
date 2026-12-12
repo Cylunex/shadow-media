@@ -14,11 +14,6 @@ import java.time.format.ResolverStyle
 import java.util.Locale
 import java.util.zip.GZIPInputStream
 import javax.xml.parsers.SAXParserFactory
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.awaitCancellation
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -40,7 +35,7 @@ class DefaultLiveGuideRepository(
         url: String,
         allowInsecureHttp: Boolean,
         channelIds: Set<String>?,
-    ): List<LiveProgram> = withContext(Dispatchers.IO) {
+    ): List<LiveProgram> {
         val address = url.trim().toHttpUrlOrNull() ?: throw IllegalArgumentException("节目单地址格式无效")
         require(address.username.isEmpty() && address.password.isEmpty()) { "节目单地址不能包含账号密码" }
         require(address.scheme == "https" || address.scheme == "http") { "节目单仅支持 HTTP 或 HTTPS" }
@@ -51,11 +46,7 @@ class DefaultLiveGuideRepository(
             .url(address)
             .header("Accept", "application/xml, text/xml, application/gzip;q=0.9")
             .build()
-        val call = client.newCall(request)
-        val cancellation = launch(start = CoroutineStart.UNDISPATCHED) {
-            try { awaitCancellation() } finally { call.cancel() }
-        }
-        try { call.execute().use { response ->
+        return client.readCancellable(request) { response ->
             if (!response.isSuccessful) throw IOException("节目单读取失败（HTTP ${response.code}）")
             if (address.scheme == "https" && response.request.url.scheme != "https") {
                 throw IOException("已拒绝节目单从 HTTPS 降级到 HTTP")
@@ -65,7 +56,7 @@ class DefaultLiveGuideRepository(
             decodeGuide(body.byteStream(), MAX_COMPRESSED_EPG_BYTES, MAX_EXPANDED_EPG_BYTES).use {
                 XmlTvParser.parse(sourceId, it, channelIds)
             }
-        } } finally { cancellation.cancel() }
+        }
     }
 
     private fun String.isLoopbackHost(): Boolean =

@@ -58,16 +58,15 @@ class WebDavVideoSubtitlesTest {
             assertEquals(server.url("/dav/Film.mkv").toString(), candidate.url)
             assertEquals(setOf("Film.zh.srt", "Film.ass", "Film.en.vtt"), candidate.subtitles.map { it.label }.toSet())
             assertEquals(setOf("application/x-subrip", "text/x-ssa", "text/vtt"), candidate.subtitles.map { it.mimeType }.toSet())
+            assertEquals(1, server.requestCount)
             assertTrue(candidate.requiredHeaders["Authorization"].orEmpty().startsWith("Basic "))
             assertTrue(candidate.subtitles.all { it.uri.startsWith(server.url("/dav/").toString()) })
         } finally { server.shutdown() }
     }
     @Test fun `failed subtitle listing still returns the playable video`() = runBlocking {
         val server = MockWebServer()
-        var requests = 0
         server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest) = if (++requests == 1) MockResponse().setResponseCode(207).setBody(listing)
-                else MockResponse().setResponseCode(503)
+            override fun dispatch(request: RecordedRequest) = MockResponse().setResponseCode(503)
         }
         try {
             val connection = NetworkStorageConnection("subtitle-failure", "DAV", NetworkStorageKind.WEBDAV,
@@ -76,6 +75,7 @@ class WebDavVideoSubtitlesTest {
             val candidate = provider.resolve(UnifiedPlaybackRequest(MediaKey("storage:${connection.id}", "/Film.mkv"))).single()
             assertEquals(server.url("/dav/Film.mkv").toString(), candidate.url)
             assertTrue(candidate.subtitles.isEmpty())
+            assertEquals(1, server.requestCount)
         } finally { server.shutdown() }
     }
 }

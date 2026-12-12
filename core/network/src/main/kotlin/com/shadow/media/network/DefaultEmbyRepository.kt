@@ -2,9 +2,6 @@ package com.shadow.media.network
 
 import java.io.IOException
 import kotlinx.coroutines.*
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl
@@ -424,7 +421,7 @@ class DefaultEmbyRepository(
             .header("X-Emby-Authorization", clientIdentity.authorizationHeader(session))
             .header("X-Emby-Token", session.accessToken)
 
-    private suspend inline fun <reified T> executeJson(request: Request): T = execute(request) { response ->
+    private suspend inline fun <reified T> executeJson(request: Request): T = apiClient.readCancellable(request) { response ->
         if (!response.isSuccessful) throw response.toApiException()
         val source = response.body.source()
         if (source.request(8L * 1024 * 1024 + 1)) throw EmbyApiException("目录响应超过容量")
@@ -433,18 +430,8 @@ class DefaultEmbyRepository(
         json.decodeFromString<T>(payload)
     }
 
-    private suspend fun executeEmpty(request: Request) = execute(request) { response ->
+    private suspend fun executeEmpty(request: Request) = apiClient.readCancellable(request) { response ->
         if (!response.isSuccessful) throw response.toApiException()
-    }
-
-    private suspend inline fun <T> execute(request: Request, crossinline read: (okhttp3.Response) -> T): T = coroutineScope {
-        val call = apiClient.newCall(request)
-        val cancellation = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
-            try { awaitCancellation() } finally { call.cancel() }
-        }
-        try { withContext(Dispatchers.IO) { call.execute().use { read(it) } } }
-        catch (e: Exception) { currentCoroutineContext().ensureActive(); throw e }
-        finally { cancellation.cancel() }
     }
 
     private fun okhttp3.Response.toApiException(): EmbyApiException {

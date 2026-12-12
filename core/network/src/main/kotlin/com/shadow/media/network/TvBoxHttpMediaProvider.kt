@@ -1,21 +1,16 @@
 package com.shadow.media.network
 
+import androidx.collection.LruCache
 import java.io.IOException
-import java.io.ByteArrayOutputStream
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -55,8 +50,25 @@ class TvBoxHttpMediaProvider(
         ),
     )
 
-    private val itemCache = ConcurrentHashMap<String, VodRecord>()
-    private val candidateCache = ConcurrentHashMap<String, List<PlaybackCandidate>>()
+    // Bound each site's retained payload. Replacing a title also drops its removed episodes.
+    private abstract class CatalogCache<V : Any> : LruCache<String, V>(CACHE_CHARS) {
+        fun store(key: String, value: V) {
+            if (sizeOf(key, value) > CACHE_CHARS) remove(key) else put(key, value)
+        }
+    }
+
+    private val itemCache = object : CatalogCache<VodRecord>() {
+        override fun sizeOf(key: String, value: VodRecord) = with(value) {
+            512 + id.length + title.length + type.length + remark.orEmpty().length + poster.orEmpty().length +
+                overview.orEmpty().length + actor.length + director.length + genre.length + playFrom.length + playUrl.length
+        }
+    }
+    private val candidateCache = object : CatalogCache<Map<String, PlaybackCandidate>>() {
+        override fun sizeOf(key: String, value: Map<String, PlaybackCandidate>) = 128 + key.length +
+            value.entries.sumOf { (id, candidate) ->
+                256 + id.length + candidate.url.length + candidate.requiredHeaders.values.sumOf { it.length }
+            }
+    }
 
     override suspend fun home(): List<ProviderSection> {
         val page = fetchPage(endpoint("ac" to "detail", "pg" to "1"))
@@ -81,17 +93,21 @@ class TvBoxHttpMediaProvider(
         )
     )
 
-    override suspend fun detail(key: MediaKey): MediaDetail {
+    override suspend fun detail(key: MediaKey): MediaDetail = loadDetail(key).first
+
+    private suspend fun loadDetail(key: MediaKey): Pair<MediaDetail, Map<String, PlaybackCandidate>> = withContext(Dispatchers.Default) {
         require(key.providerId == descriptor.id) { "媒体不属于这个 Provider" }
-        val parentId = EPISODE_KEY.matchEntire(key.itemId)?.groupValues?.get(1) ?: key.itemId
-        val record = fetchRecords(endpoint("ac" to "detail", "ids" to parentId)).firstOrNull { it.id == parentId }
+        val parentId = parentId(key)
+        val record = records(fetch(endpoint("ac" to "detail", "ids" to parentId))).firstOrNull { it.id == parentId }
+            ?.also { itemCache.store(it.id, it) }
             ?: itemCache[parentId]
             ?: throw IOException("站点没有返回详情")
-        val children = record.episodes()
-        if (parentId != key.itemId) {
-            return MediaDetail(children.firstOrNull { it.key == key } ?: throw IOException("分集或线路已变更"))
-        }
-        return MediaDetail(
+        val candidates = linkedMapOf<String, PlaybackCandidate>()
+        val children = record.episodes(candidates)
+        candidateCache.store(parentId, candidates)
+        val detail = if (parentId != key.itemId) {
+            MediaDetail(children.firstOrNull { it.key == key } ?: throw IOException("分集或线路已变更"))
+        } else MediaDetail(
             item = record.toItem(),
             children = children,
             genres = record.genre.split(',', '/', ' ').filter(String::isNotBlank).distinct(),
@@ -99,70 +115,59 @@ class TvBoxHttpMediaProvider(
                 value.split(',', '/', ' ').filter(String::isNotBlank)
             }.distinct(),
         )
+        detail to candidates
     }
+
+    private fun parentId(key: MediaKey) = EPISODE_KEY.matchEntire(key.itemId)?.groupValues?.get(1) ?: key.itemId
 
     override suspend fun resolve(request: UnifiedPlaybackRequest): List<PlaybackCandidate> {
-        require(request.key.providerId == descriptor.id) { "媒体不属于这个 Provider" }
-        if (!request.refresh) candidateCache[request.key.itemId]?.let { return it }
-        val detail = detail(request.key)
-        if (detail.item.type == "Episode") return candidateCache[request.key.itemId]
-            ?: throw IOException("分集或线路已变更")
-        val firstChild = detail.children.firstOrNull()
-            ?: throw IOException("这个条目没有可播放分集")
-        return candidateCache[firstChild.key.itemId]
-            ?: throw IOException("站点没有返回可播放地址")
+        val key = request.key
+        require(key.providerId == descriptor.id) { "媒体不属于这个 Provider" }
+        val parent = parentId(key)
+        if (request.refresh) {
+            candidateCache.remove(parent)
+            itemCache.remove(parent)
+        } else candidateCache[parent]?.get(key.itemId)?.let { return listOf(it) }
+        // Even a very large series that cannot stay cached must resolve from this response.
+        val candidates = loadDetail(key).second
+        val candidate = if (parent == key.itemId) candidates.values.firstOrNull() else candidates[key.itemId]
+        return listOf(candidate ?: throw IOException("这个条目没有可播放分集"))
     }
 
-    private suspend fun fetchPage(url: HttpUrl): UnifiedMediaPage {
+    private suspend fun fetchPage(url: HttpUrl): UnifiedMediaPage = withContext(Dispatchers.Default) {
         val root = fetch(url)
         val records = records(root)
-        records.forEach { itemCache[it.id] = it }
+        records.forEach { itemCache.store(it.id, it) }
         val page = root.string("page")?.toIntOrNull() ?: 1
         val pageCount = root.string("pagecount")?.toIntOrNull()
-        return UnifiedMediaPage(
+        UnifiedMediaPage(
             items = records.map { it.toItem() },
             nextPageToken = if (pageCount != null && page < pageCount) (page + 1).toString() else null,
             totalCount = root.string("total")?.toIntOrNull(),
         )
     }
 
-    private suspend fun fetchRecords(url: HttpUrl): List<VodRecord> = records(fetch(url)).also { records ->
-        records.forEach { itemCache[it.id] = it }
-    }
-
-    private suspend fun fetch(url: HttpUrl): JsonObject = withContext(Dispatchers.IO) {
+    private suspend fun fetch(url: HttpUrl): JsonObject {
         val request = Request.Builder()
             .url(url)
             .header("Accept", "application/json, text/plain;q=0.8")
             .build()
-        client.newCall(request).execute().use { response ->
+        return client.readCancellable(request) { response ->
             if (!response.isSuccessful) throw IOException("${site.name} 请求失败（HTTP ${response.code}）")
             val finalUrl = response.request.url
             if (finalUrl.host.isLoopbackHost()) throw IOException("站点重定向到了本机地址")
             if (url.scheme == "https" && finalUrl.scheme != "https") throw IOException("已拒绝 HTTPS 降级重定向")
             val body = response.body
             if (body.contentLength() > MAX_RESPONSE_BYTES) throw IOException("站点响应超过安全上限")
-            val text = body.byteStream().use { input ->
-                val output = ByteArrayOutputStream(8 * 1024)
-                val buffer = ByteArray(8 * 1024)
-                var total = 0
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    total += read
-                    if (total > MAX_RESPONSE_BYTES) throw IOException("站点响应超过安全上限")
-                    output.write(buffer, 0, read)
-                }
-                output.toByteArray()
-            }
-            if (text.size > MAX_RESPONSE_BYTES) throw IOException("站点响应超过安全上限")
-            val decoded = text.decodeToString().removePrefix("\uFEFF").trim()
+            val source = body.source()
+            if (source.request(MAX_RESPONSE_BYTES + 1L)) throw IOException("站点响应超过安全上限")
+            val decoded = source.readUtf8().removePrefix("\uFEFF").trim()
             json.parseToJsonElement(decoded) as? JsonObject ?: throw IOException("站点返回格式无效")
         }
     }
 
     private fun records(root: JsonObject): List<VodRecord> = (root["list"] as? JsonArray)
-        .orEmpty()
+        .orEmpty().asSequence()
         .mapNotNull { element ->
             val item = element as? JsonObject ?: return@mapNotNull null
             val id = item.string("vod_id", "id")?.takeIf(String::isNotBlank) ?: return@mapNotNull null
@@ -173,7 +178,7 @@ class TvBoxHttpMediaProvider(
                 type = item.string("type_name", "vod_class").orEmpty(),
                 remark = item.string("vod_remarks", "remarks"),
                 poster = item.string("vod_pic", "pic"),
-                overview = item.string("vod_content", "content")?.replace(Regex("<[^>]+>"), "")?.trim(),
+                overview = item.string("vod_content", "content")?.replace(HTML_TAG, "")?.trim(),
                 year = item.string("vod_year", "year")?.toIntOrNull(),
                 rating = item.string("vod_score", "score")?.toDoubleOrNull(),
                 actor = item.string("vod_actor", "actor").orEmpty(),
@@ -183,7 +188,7 @@ class TvBoxHttpMediaProvider(
                 playUrl = item.string("vod_play_url").orEmpty(),
             )
         }
-        .take(MAX_PAGE_ITEMS)
+        .take(MAX_PAGE_ITEMS).toList()
 
     private fun VodRecord.toItem() = UnifiedMediaItem(
         key = MediaKey(descriptor.id, id),
@@ -196,7 +201,8 @@ class TvBoxHttpMediaProvider(
         rating = rating,
     )
 
-    private fun VodRecord.episodes(): List<UnifiedMediaItem> {
+    private fun VodRecord.episodes(candidates: MutableMap<String, PlaybackCandidate>): List<UnifiedMediaItem> {
+        val artwork = poster?.validatedAssetUrl()
         val sourceNames = playFrom.split("\$\$\$")
         return playUrl.split("\$\$\$").flatMapIndexed { sourceIndex, sourcePayload ->
             sourcePayload.split('#').mapIndexedNotNull { episodeIndex, raw ->
@@ -205,16 +211,16 @@ class TvBoxHttpMediaProvider(
                 val title = raw.substring(0, separator).trim().ifEmpty { "第 ${episodeIndex + 1} 集" }
                 val candidate = raw.substring(separator + 1).trim().toCandidate() ?: return@mapIndexedNotNull null
                 val childId = "$id::$sourceIndex::$episodeIndex"
-                candidateCache[childId] = listOf(candidate)
+                candidates[childId] = candidate
                 UnifiedMediaItem(
                     key = MediaKey(descriptor.id, childId),
                     title = title,
                     type = "Episode",
                     subtitle = sourceNames.getOrNull(sourceIndex)?.takeIf(String::isNotBlank) ?: site.name,
-                    posterUrl = poster?.validatedAssetUrl(),
+                    posterUrl = artwork,
                 )
             }
-        }.distinctBy { it.key.itemId }
+        }
     }
 
     private fun String.toCandidate(): PlaybackCandidate? {
@@ -255,8 +261,7 @@ class TvBoxHttpMediaProvider(
     }.build()
 
     private fun JsonObject.string(vararg names: String): String? = names.firstNotNullOfOrNull { name ->
-        val primitive = this[name] as? JsonPrimitive ?: return@firstNotNullOfOrNull null
-        primitive.contentOrNull ?: primitive.intOrNull?.toString() ?: primitive.doubleOrNull?.toString()
+        (this[name] as? JsonPrimitive)?.contentOrNull
     }
 
     private fun String.isLoopbackHost() = equals("localhost", true) || this == "127.0.0.1" || this == "::1"
@@ -279,6 +284,8 @@ class TvBoxHttpMediaProvider(
 
     private companion object {
         private val EPISODE_KEY = Regex("""(.+)::[0-9]+::[0-9]+""")
+        private val HTML_TAG = Regex("<[^>]+>")
+        const val CACHE_CHARS = 512 * 1024
         const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024
         const val MAX_PAGE_ITEMS = 120
     }

@@ -21,6 +21,17 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
+internal suspend fun <T> Semaphore.requestSite(block: suspend () -> T): T? = withPermit {
+    try {
+        withTimeoutOrNull(12_000) { block() }
+    } catch (e: CancellationException) {
+        currentCoroutineContext().ensureActive()
+        null
+    } catch (_: Exception) {
+        null
+    }
+}
+
 internal data class ResolvedEpisode(val key: MediaKey, val candidate: PlaybackCandidate, val failed: Set<String>)
 internal data class MdcTvBoxChoice(val id: String, val name: String)
 internal data class MdcTvBoxGroup(val id: String, val name: String, val sites: List<String>)
@@ -86,19 +97,20 @@ internal class MdcTvBoxProvider(val mdc: MdcMediaProvider) : MediaProvider {
         val limit = Semaphore(4)
         val completed = Channel<Pair<MdcTvBoxChoice, UnifiedMediaPage?>>(Channel.UNLIMITED)
         sites.forEach { site -> launch {
-            val result = try { limit.withPermit { withTimeoutOrNull(12000) { items(site.id, "", page, query) } } }
-            catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+            val result = limit.requestSite { items(site.id, "", page, query) }
             completed.send(site to result)
         } }
         val hits = linkedMapOf<MediaKey, UnifiedMediaItem>()
-        val failed = mutableListOf<String>()
+        val failed = linkedSetOf<String>()
+        val currentPage = page.toIntOrNull() ?: 1
         var next: Int? = null
         fun snapshot() = UnifiedMediaPage(hits.values.toList(), next?.toString(), failedSources = failed.toList())
         repeat(sites.size) {
             val (site, result) = completed.receive()
             if (result == null) failed += site.name else {
                 result.items.forEach { hits[it.key] = it }
-                result.nextPageToken?.toIntOrNull()?.let { next = minOf(next ?: it, it) }
+                failed += result.failedSources
+                result.nextPageToken?.toIntOrNull()?.takeIf { it > currentPage }?.let { next = minOf(next ?: it, it) }
             }
             onPartial(snapshot())
         }

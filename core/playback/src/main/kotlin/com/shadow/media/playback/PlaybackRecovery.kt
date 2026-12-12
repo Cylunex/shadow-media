@@ -83,6 +83,14 @@ class PlaybackRecovery(
         mutableState.value = PlaybackRecoveryState(attempt = attempts)
     }
 
+    /** A long pause can leave a stale connection. A queued or running recovery already reopens it. */
+    internal fun refreshIfIdle(): Boolean {
+        if (closed || !foreground || !playWhenReady || !networkAvailable ||
+            mutableState.value.phase != PlaybackRecoveryPhase.NONE || !networkAllowed()) return false
+        retry()
+        return true
+    }
+
     fun manualRetry(): Boolean {
         if (closed) return false
         cancelPending()

@@ -108,6 +108,32 @@ class MdcTvBoxProviderTest {
         }
     }
 
+    @Test fun siteTimeoutReleasesPermitAndParentCancellationStillPropagates() = runTest {
+        val limit = kotlinx.coroutines.sync.Semaphore(1)
+        val failed = limit.requestSite<Unit> {
+            kotlinx.coroutines.withTimeout(100) { kotlinx.coroutines.awaitCancellation() }
+        }
+        assertEquals(null, failed)
+        assertEquals("下一站", limit.requestSite { "下一站" })
+        val cancelled = kotlinx.coroutines.withTimeoutOrNull(50) {
+            limit.requestSite<Unit> { kotlinx.coroutines.awaitCancellation() }
+            "不应执行"
+        }
+        assertEquals(null, cancelled)
+    }
+
+    @Test fun siteSearchKeepsPartialFailuresAndIgnoresNonAdvancingCursors() = kotlinx.coroutines.runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"items":[{"site_id":"a","id":"1","title":"Demo"}],"failures":["slow"],"next_page":1}"""))
+            val c = CatalogConnection(name = "MDC", kind = CatalogKind.OPDS, url = server.url("/").toString(), allowHttp = true)
+            val provider = MdcTvBoxProvider(MdcMediaProvider(c, OkHttpClient()))
+            val page = provider.searchSites(listOf(MdcTvBoxChoice("a", "甲")), "Demo", "2") {}
+            assertEquals(listOf("slow"), page.failedSources)
+            assertEquals("Demo", page.items.single().title)
+            assertEquals(null, page.nextPageToken)
+        }
+    }
+
     @Test fun paginationKeepsPreviousHitsAndStopsOnRepeatedCursors() {
         fun item(id: String) = UnifiedMediaItem(MediaKey("site", id), id, "Series")
         val pages = TvBoxPages()

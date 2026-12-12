@@ -45,12 +45,13 @@ data class AudioProgressSnapshot(val assetId: String, val positionMs: Long, val 
 /** No preflight probes; one bounded GET. Credentials are reapplied only at their original origin. */
 class ResourceDownloader(private val client: OkHttpClient = OkHttpClient.Builder().addInterceptor(com.shadow.media.network.OfflineModeInterceptor()).build()) {
     suspend fun download(candidate: PlaybackCandidate, destination: File, maxBytes: Long = 1024L * 1024 * 1024, onProgress: (Long, Long?) -> Unit = { _, _ -> }) = withContext(Dispatchers.IO) {
+        val space = DownloadSpaceGuard(requireNotNull(destination.absoluteFile.parentFile))
         var written = 0L
         fun write(buffer: ByteArray, size: Int, output: java.io.OutputStream, total: Long?) {
             check(!LibraryResources.offlineOnly) { "仅离线模式已开启" }
             ensureActive(); written += size
             require(written <= maxBytes) { "文件超过允许大小" }
-            require(destination.parentFile!!.usableSpace > 32L * 1024 * 1024) { "可用存储空间不足" }
+            require(space.allowsWrite(size)) { "可用存储空间不足" }
             output.write(buffer, 0, size); onProgress(written, total)
         }
         try {

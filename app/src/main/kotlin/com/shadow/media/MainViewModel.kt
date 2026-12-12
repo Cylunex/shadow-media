@@ -4,11 +4,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.SharingStarted
@@ -118,6 +121,7 @@ data class MainUiState(
     val discoverResults: List<UnifiedMediaItem> = emptyList(),
     val providerSearchFailures: List<ProviderSearchFailure> = emptyList(),
     val providerSearchNext: Map<String, String> = emptyMap(),
+    val visitedSearchPages: Map<String, List<String>> = emptyMap(),
     val loadingSearchPages: Set<String> = emptySet(),
     val selectedUnifiedDetail: MediaDetail? = null,
     val handoffDetailKey: MediaKey? = null,
@@ -239,7 +243,6 @@ class MainViewModel(
     private var providerSearchRequest: Job? = null
     private val searchPageJobs = mutableMapOf<String, Job>()
     private var searchGeneration = 0L
-    private var submittedQuery = ""
     val state: StateFlow<MainUiState> = mutableState.asStateFlow()
     val featureFlags: StateFlow<Map<FeatureId, Boolean>> = localMediaState.featureFlags()
         .stateIn(
@@ -262,10 +265,10 @@ class MainViewModel(
         val saved = sessionStore.loadAll()
         val active = sessionStore.load()
         if (active != null) restoreSession(active, saved) else {
-            mutableState.value = MainUiState(
+            resetSessionState(MainUiState(
                 screen = Screen.HOME,
                 savedSessions = saved,
-            )
+            ))
         }
         syncProviders()
         }
@@ -321,15 +324,15 @@ class MainViewModel(
         playbackRequest?.cancel()
         deleteRequest?.cancel()
         val saved = sessionStore.loadAll()
-        mutableState.value = MainUiState(
+        resetSessionState(MainUiState(
             screen = if (saved.isEmpty()) Screen.LOGIN else Screen.SERVERS,
             savedSessions = saved,
-        )
+        ))
     }
 
     fun addServer() {
         cancelContentRequests()
-        mutableState.value = MainUiState(screen = Screen.LOGIN, savedSessions = sessionStore.loadAll())
+        resetSessionState(MainUiState(screen = Screen.LOGIN, savedSessions = sessionStore.loadAll()))
     }
 
     fun selectServer(session: EmbySession) {
@@ -352,10 +355,10 @@ class MainViewModel(
         try { sessionStore.remove(session) }
         catch (e: Exception) { showError(e); return }
         val remaining = sessionStore.loadAll()
-        mutableState.value = MainUiState(
+        resetSessionState(MainUiState(
             screen = if (remaining.isEmpty()) Screen.LOGIN else Screen.SERVERS,
             savedSessions = remaining,
-        )
+        ))
         syncProviders()
         viewModelScope.launch {
             playbackOutbox.discard(session)
@@ -381,14 +384,14 @@ class MainViewModel(
             }.onSuccess { session ->
                 ensureActive()
                 sessionStore.save(session)
-                mutableState.value = MainUiState(
+                resetSessionState(MainUiState(
                     session = session,
                     savedSessions = sessionStore.loadAll(),
                     serverUrl = session.serverUrl,
                     userName = session.userName,
                     screen = Screen.HOME,
                     isLoading = true,
-                )
+                ))
                 syncProviders()
                 viewModelScope.launch {
                     try { playbackOutbox.flush(session) }
@@ -716,29 +719,42 @@ class MainViewModel(
         update { copy(screen = Screen.DISCOVER, errorMessage = null) }
     }
 
+    // Opening a detail must not discard providers still answering the current search.
+    private fun resetSessionState(next: MainUiState) {
+        cancelProviderSearch()
+        mutableState.value = next
+    }
+
+    private fun cancelProviderSearch() {
+        searchGeneration++
+        providerSearchRequest?.cancel()
+        providerSearchRequest = null
+        searchPageJobs.values.forEach { it.cancel() }
+        searchPageJobs.clear()
+    }
+
     fun updateDiscoverQuery(value: String) {
-        providerSearchRequest?.cancel(); searchPageJobs.values.forEach { it.cancel() }; searchPageJobs.clear(); searchGeneration++
-        update { copy(discoverQuery = value, errorMessage = null, isSearchingProviders = false, providerSearchNext = emptyMap(), loadingSearchPages = emptySet(), providerSearchFailures = emptyList(), discoverResults = emptyList()) }
+        if (value == state.value.discoverQuery) return
+        cancelProviderSearch()
+        update { resetSearch(value) }
     }
 
     fun searchProviders() {
         val query = state.value.discoverQuery.trim()
-        if (query.isEmpty()) return
-        providerSearchRequest?.cancel()
-        searchPageJobs.values.forEach { it.cancel() }; searchPageJobs.clear()
-        val generation = ++searchGeneration
-        submittedQuery = query
+        if (query.isEmpty() || state.value.isSearchingProviders) return
+        cancelProviderSearch()
+        val generation = searchGeneration
+        update { resetSearch(discoverQuery, searching = true) }
         providerSearchRequest = viewModelScope.launch {
-            update {
-                copy(
-                    isSearchingProviders = true,
-                    discoverResults = emptyList(),
-                    providerSearchFailures = emptyList(),
-                    providerSearchNext = emptyMap(), loadingSearchPages = emptySet(),
-                    errorMessage = null,
-                )
+            launch {
+                try {
+                    localMediaState.addSearch(query)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    if (generation == searchGeneration && state.value.screen == Screen.DISCOVER) update { copy(errorMessage = "搜索历史保存失败") }
+                }
             }
-            localMediaState.addSearch(query)
             try {
                 val health = sourceHealth.value.associateBy { it.sourceKey }
                 aggregateSearchEngine.searchSnapshots(
@@ -746,43 +762,64 @@ class MainViewModel(
                         (it is MdcMediaProvider && !it.connection.includeInSearch) ||
                             (it is MdcTvBoxProvider && !it.includeInSearch)
                     },
-                    ProviderSearchRequest(query = query, pageSize = 60),
+                    ProviderSearchRequest(query),
                     sourcePenalty = { item ->
-                        health[item.key.providerId + ":site:" + item.key.itemId.substringBefore(':')]?.consecutiveFailures ?: 0
+                        if (health.isEmpty()) 0 else
+                            health[item.key.providerId + ":site:" + item.key.itemId.substringBefore(':')]?.consecutiveFailures ?: 0
                     },
-                ).collect { result ->
-                    if (generation == searchGeneration) update { copy(discoverResults = result.items, providerSearchFailures = result.failures, providerSearchNext = result.nextPageTokens, isSearchingProviders = result.pendingProviderIds.isNotEmpty()) }
+                ).flowOn(Dispatchers.Default).conflate().collect { result ->
+                    if (generation == searchGeneration) update {
+                        copy(
+                            discoverResults = result.items,
+                            providerSearchFailures = result.failures,
+                            providerSearchNext = result.nextPageTokens,
+                            isSearchingProviders = result.pendingProviderIds.isNotEmpty(),
+                        )
+                    }
                 }
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) {
-                update { copy(isSearchingProviders = false) }
-                showError(e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (generation == searchGeneration) update {
+                    copy(isSearchingProviders = false, errorMessage = if (screen == Screen.DISCOVER) e.message ?: "搜索失败" else errorMessage)
+                }
             }
         }
     }
 
     fun loadSearchPage(providerId: String, retry: Boolean = false) {
-        if (state.value.isSearchingProviders || providerId in state.value.loadingSearchPages || submittedQuery.isBlank()) return
+        val snapshot = state.value
+        val query = snapshot.discoverQuery.trim()
+        if (snapshot.isSearchingProviders || providerId in snapshot.loadingSearchPages || query.isEmpty()) return
         val provider = providerRegistry.provider(providerId) ?: return
-        val token = if (retry) state.value.providerSearchFailures.firstOrNull { it.providerId == providerId }?.pageToken
-            else state.value.providerSearchNext[providerId] ?: return
-        val generation = searchGeneration; val query = submittedQuery
-        update { copy(loadingSearchPages = loadingSearchPages + providerId) }
+        val token = if (retry) {
+            val failure = snapshot.providerSearchFailures.firstOrNull { it.providerId == providerId } ?: return
+            failure.pageToken
+        } else snapshot.providerSearchNext[providerId] ?: return
+        val generation = searchGeneration
+        update { copy(loadingSearchPages = loadingSearchPages + providerId, errorMessage = null) }
         searchPageJobs[providerId] = viewModelScope.launch {
             try {
-                val page = kotlinx.coroutines.withTimeout(12_000) { provider.search(ProviderSearchRequest(query, pageToken = token)) }
-                if (generation == searchGeneration) update { copy(
-                    discoverResults = (discoverResults + page.items).distinctBy { it.key },
-                    providerSearchNext = (providerSearchNext - providerId) + (page.nextPageToken?.takeUnless { it == token }?.let { mapOf(providerId to it) } ?: emptyMap()),
-                    providerSearchFailures = providerSearchFailures.filterNot { it.providerId == providerId } +
-                        listOfNotNull(page.failedSources.takeIf { it.isNotEmpty() }?.let {
-                            ProviderSearchFailure(providerId, provider.descriptor.name, "未响应站点：" + it.joinToString("、"), token)
-                        })) }
+                val page = kotlinx.coroutines.withTimeout(12_000) {
+                    kotlinx.coroutines.withContext(Dispatchers.Default) {
+                        provider.search(ProviderSearchRequest(query, pageToken = token))
+                    }
+                }
+                if (generation == searchGeneration) update {
+                    withSearchPage(providerId, provider.descriptor.name, token, page)
+                }
             } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                if (generation == searchGeneration) update { copy(errorMessage = "${provider.descriptor.name} 加载超时，可重试") }
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: Exception) { if (generation == searchGeneration) update { copy(errorMessage = "${provider.descriptor.name} 加载失败，可重试") } }
-            finally { if (generation == searchGeneration) update { copy(loadingSearchPages = loadingSearchPages - providerId) } }
+                if (generation == searchGeneration && state.value.screen == Screen.DISCOVER) update { copy(errorMessage = "${provider.descriptor.name} 加载超时，可重试") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (generation == searchGeneration && state.value.screen == Screen.DISCOVER) update { copy(errorMessage = "${provider.descriptor.name} 加载失败，可重试") }
+            } finally {
+                if (generation == searchGeneration) {
+                    searchPageJobs.remove(providerId)
+                    update { copy(loadingSearchPages = loadingSearchPages - providerId) }
+                }
+            }
         }
     }
 
@@ -1757,7 +1794,7 @@ class MainViewModel(
             copy(
                 externalSources = subscriptions.getOrNull()?.map { it.summary } ?: externalSources,
                 externalSourceReadError = subscriptions.exceptionOrNull()?.message,
-                providerDescriptors = providers.map { it.descriptor },
+                providerDescriptors = providers.distinctBy { it.descriptor.id }.map { it.descriptor },
             )
         }
     }
@@ -1892,10 +1929,10 @@ class MainViewModel(
         try { sessionStore.remove(session) }
         catch (e: Exception) { showError(e); return }
         val remaining = sessionStore.loadAll()
-        mutableState.value = MainUiState(
+        resetSessionState(MainUiState(
             screen = if (remaining.isEmpty()) Screen.LOGIN else Screen.SERVERS,
             savedSessions = remaining,
-        )
+        ))
         syncProviders()
         viewModelScope.launch {
             playbackOutbox.discard(session)
@@ -1905,7 +1942,7 @@ class MainViewModel(
 
     private fun restoreSession(session: EmbySession, saved: List<EmbySession>) {
         cancelContentRequests()
-        mutableState.value = MainUiState(
+        resetSessionState(MainUiState(
             screen = Screen.HOME,
             serverUrl = session.serverUrl,
             userName = session.userName,
@@ -1913,7 +1950,7 @@ class MainViewModel(
             savedSessions = saved,
             session = session,
             isLoading = true,
-        )
+        ))
         viewModelScope.launch {
             try { playbackOutbox.flush(session) }
             catch (e: kotlinx.coroutines.CancellationException) { throw e }

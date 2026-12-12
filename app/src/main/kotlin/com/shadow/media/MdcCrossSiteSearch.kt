@@ -11,19 +11,8 @@ import androidx.compose.ui.unit.dp
 import com.shadow.media.model.UnifiedMediaItem
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 
 private enum class SearchAction { SEARCH, MORE, RETRY }
-
-private suspend fun <T> Semaphore.request(block: suspend () -> T): T? = withPermit {
-    try {
-        withTimeoutOrNull(12_000) { block() }
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Exception) {
-        null
-    }
-}
 
 @Composable internal fun MdcCrossSiteSearch(work: UnifiedMediaItem, vm: MainViewModel, onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
@@ -47,7 +36,7 @@ private suspend fun <T> Semaphore.request(block: suspend () -> T): T? = withPerm
         try {
             coroutineScope {
                 fun fetch(request: SitePage) = launch {
-                    val result = limit.request {
+                    val result = limit.requestSite {
                         val provider = requireNotNull(vm.artworkProvider(request.providerId))
                         MdcTvBoxProvider(provider).items(request.site, "", request.page.toString(), term)
                     }
@@ -67,7 +56,7 @@ private suspend fun <T> Semaphore.request(block: suspend () -> T): T? = withPerm
                     val id = provider.descriptor.id
                     if (id in discovered) return@forEach
                     launch {
-                        val sites = limit.request { if (provider.supported()) provider.sites() else emptyList() }
+                        val sites = limit.requestSite { if (provider.supported()) provider.sites() else emptyList() }
                         if (sites == null) {
                             unreachable += connection.name
                             return@launch

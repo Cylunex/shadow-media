@@ -1,6 +1,9 @@
 package com.shadow.media.provider
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.Flow
@@ -10,7 +13,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
-import com.shadow.media.model.ProviderCapability
+import com.shadow.media.model.MediaKey
 import com.shadow.media.model.UnifiedMediaItem
 
 data class ProviderSearchFailure(
@@ -46,40 +49,51 @@ class AggregateSearchEngine(private val timeoutMs: Long = 12_000, private val co
             it.descriptor.enabled && it.descriptor.facets.catalog.searchable
         }
         val pending = searchable.map { it.descriptor.id }.toMutableSet()
-        val pages = linkedMapOf<String, com.shadow.media.model.UnifiedMediaPage>()
+        val query = request.copy(query = normalizedQuery)
+        val seen = hashSetOf<MediaKey>()
+        val ranked = sortedSetOf(
+            compareByDescending<RankedItem> { it.relevance }
+                .thenBy { it.penalty }
+                .thenByDescending { it.item.rating ?: 0.0 }
+                .thenByDescending { it.item.year ?: 0 }
+                .thenBy { it.item.title }
+                .thenBy { it.item.key.providerId }
+                .thenBy { it.item.key.itemId }
+        )
+        var items = emptyList<UnifiedMediaItem>()
+        val next = linkedMapOf<String, String>()
         val failures = mutableListOf<ProviderSearchFailure>()
         val mutex = Mutex()
         val semaphore = Semaphore(concurrency)
         suspend fun publish() {
-            val items = pages.values.flatMap { it.items }
-            .distinctBy { it.key.stableId }
-            .sortedWith(
-                compareByDescending<UnifiedMediaItem> { relevance(it, normalizedQuery) }
-                    .thenBy(sourcePenalty)
-                    .thenByDescending { it.rating ?: 0.0 }
-                    .thenByDescending { it.year ?: 0 }
-                    .thenBy(UnifiedMediaItem::title)
-            )
-            send(AggregateSearchResult(items, failures.toList(), pending.toSet(), pages.mapNotNull { (id, page) ->
-                page.nextPageToken?.let { id to it }
-            }.toMap()))
+            send(AggregateSearchResult(items, failures.toList(), pending.toSet(), next.toMap()))
         }
         publish()
         searchable.forEach { provider ->
             launch {
                 val outcome = try {
                     val page = semaphore.withPermit {
-                        withTimeoutOrNull(timeoutMs) { provider.search(request.copy(query = normalizedQuery)) }
+                        withTimeoutOrNull(timeoutMs) { provider.search(query) }
                     }
                     page to if (page == null) "搜索超时" else page.failedSources.takeIf { it.isNotEmpty() }?.joinToString(prefix = "未响应站点：")
                 } catch (cancelled: CancellationException) {
-                    throw cancelled
+                    // A provider may have timed out its own child request. Only propagate caller cancellation.
+                    currentCoroutineContext().ensureActive()
+                    null to if (cancelled is TimeoutCancellationException) "搜索超时" else "来源请求已取消，可重试"
                 } catch (_: Exception) {
                     null to "来源暂不可用（offline），请重试"
                 }
                 mutex.withLock {
                     val id = provider.descriptor.id
-                    outcome.first?.let { pages[id] = it }
+                    outcome.first?.let { page ->
+                        page.items.forEach { item ->
+                            if (seen.add(item.key)) {
+                                ranked += RankedItem(item, relevance(item, normalizedQuery), sourcePenalty(item))
+                            }
+                        }
+                        if (ranked.size != items.size) items = ranked.map { it.item }
+                        page.nextPageToken?.takeIf { it.isNotBlank() && it != request.pageToken }?.let { next[id] = it }
+                    }
                     outcome.second?.let { failures += ProviderSearchFailure(id, provider.descriptor.name, it, request.pageToken) }
                     pending.remove(id)
                     publish()
@@ -87,6 +101,8 @@ class AggregateSearchEngine(private val timeoutMs: Long = 12_000, private val co
             }
         }
     }
+
+    private data class RankedItem(val item: UnifiedMediaItem, val relevance: Int, val penalty: Int)
 
     private fun relevance(item: UnifiedMediaItem, query: String): Int {
         val title = item.title.trim()

@@ -127,7 +127,13 @@ import coil3.compose.AsyncImage
 @Composable
 internal fun DiscoverScreen(state: MainUiState, viewModel: MainViewModel) {
     BackHandler(onBack = viewModel::back)
-    val loaders = state.discoverResults.map { it.key.providerId }.distinct().associateWith { id ->
+    val resultProviders = remember(state.discoverResults) {
+        state.discoverResults.mapTo(linkedSetOf()) { it.key.providerId }
+    }
+    val failedProviders = remember(state.providerSearchFailures) {
+        state.providerSearchFailures.distinctBy { it.providerId }
+    }
+    val loaders = resultProviders.associateWith { id ->
         androidx.compose.runtime.key(id) { rememberMdcImageLoader(viewModel.artworkProvider(id)) }
     }
     val providerNames = remember(state.providerDescriptors) {
@@ -187,7 +193,7 @@ internal fun DiscoverScreen(state: MainUiState, viewModel: MainViewModel) {
                 }
             }
         }
-        if (state.providerSearchFailures.isNotEmpty()) {
+        if (failedProviders.isNotEmpty()) {
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
@@ -199,14 +205,14 @@ internal fun DiscoverScreen(state: MainUiState, viewModel: MainViewModel) {
                     Row(Modifier.padding(14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Icon(Icons.Rounded.ErrorOutline, null, tint = MaterialTheme.colorScheme.error)
                         Text(
-                            "${state.providerSearchFailures.size} 个服务暂时不可用，其余结果不受影响",
+                            "${failedProviders.size} 个服务暂时不可用，其余结果不受影响",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                         )
                     }
                 }
             }
-            items(state.providerSearchFailures, key = { "retry:${it.providerId}" }) { failure ->
+            items(failedProviders, key = { "retry:${it.providerId}" }) { failure ->
                 TextButton(enabled = !state.isSearchingProviders && failure.providerId !in state.loadingSearchPages,
                     onClick = { viewModel.loadSearchPage(failure.providerId, retry = true) }, modifier = Modifier.padding(horizontal = 20.dp)) {
                     Text("重试 ${failure.providerName}")
@@ -222,7 +228,7 @@ internal fun DiscoverScreen(state: MainUiState, viewModel: MainViewModel) {
                 )
             }
         }
-        items(state.discoverResults, key = { it.key.stableId }) { item ->
+        items(state.discoverResults, key = { com.shadow.media.model.scopedContentId(it.key.providerId, it.key.itemId) }) { item ->
             UnifiedResultCard(
                 item = item,
                 providerName = providerNames[item.key.providerId].orEmpty(),

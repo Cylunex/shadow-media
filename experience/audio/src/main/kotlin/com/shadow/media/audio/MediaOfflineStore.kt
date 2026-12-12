@@ -8,6 +8,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.net.Uri
+import androidx.core.net.toUri
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.*
 import androidx.media3.datasource.cache.*
@@ -33,6 +34,7 @@ class MediaOfflineStore private constructor(private val context: Context) {
     internal val cache = SimpleCache(File(context.filesDir, "offline-media"), NoOpCacheEvictor(), databaseProvider)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writes = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    private var monitor: Job? = null
     internal val manager = DownloadManager(context, databaseProvider, cache, DataSource.Factory { OfflineLeaseDataSource(context, db) }, Executor { it.run() })
     init {
         scope.launch { for (write in writes) try { write() } catch (e: CancellationException) { throw e } catch (_: Exception) { AudioQueueStatus.message.value = "离线状态暂时无法保存" } }
@@ -42,35 +44,44 @@ class MediaOfflineStore private constructor(private val context: Context) {
         manager.addListener(object : DownloadManager.Listener {
             override fun onInitialized(downloadManager: DownloadManager) {
                 scope.launch {
-                    manager.downloadIndex.getDownloads().use { cursor -> while (cursor.moveToNext()) publish(cursor.download) }
-                    // Reconcile intent saved immediately before a process died or a service start failed.
+                    // Only pending intents need recovery. A completed index entry may have since failed cache validation.
                     db.resourceTaskDao().activeMedia().forEach { task ->
-                        if (manager.downloadIndex.getDownload(task.operationId) == null) {
-                            try { command(task, "enqueue") } catch (_: Exception) {
+                        val download = manager.downloadIndex.getDownload(task.operationId)
+                        if (download != null) publish(download)
+                        else {
+                            try { command(task, "enqueue") }
+                            catch (e: CancellationException) { throw e }
+                            catch (_: Exception) {
                                 db.resourceTaskDao().update(task.assetId, task.operationId, "OFFLINE_FAILED", task.bytes, task.totalBytes, "任务未能恢复，请重试", System.currentTimeMillis())
                             }
                         }
                     }
                 }
+                monitorActiveDownloads()
             }
             override fun onDownloadChanged(downloadManager: DownloadManager, download: Download, finalException: Exception?) {
                 publish(download)
+                monitorActiveDownloads()
             }
             override fun onDownloadRemoved(downloadManager: DownloadManager, download: Download) {
                 val id = download.request.uri.host ?: return
                 writes.trySend { db.resourceTaskDao().delete(id, download.request.id) }
             }
         })
-        scope.launch {
-            while (isActive) {
-                delay(1000)
+    }
+    private fun monitorActiveDownloads() {
+        if (monitor?.isActive == true) return
+        monitor = scope.launch(Dispatchers.Main.immediate) {
+            val progress = MediaProgressSampler()
+            while (manager.currentDownloads.needsMonitoring()) {
                 val tasks = db.resourceTaskDao().activeMedia()
-                val allowed = ResourceDevicePolicy.backgroundAllowed(context)
-                withContext(Dispatchers.Main.immediate) {
-                    applyRequirements(tasks)
-                    if (allowed) manager.resumeDownloads() else manager.pauseDownloads()
-                    manager.currentDownloads.forEach(::publish)
+                val allowed = withContext(Dispatchers.IO) { ResourceDevicePolicy.backgroundAllowed(context) }
+                applyRequirements(tasks)
+                if (allowed && !LibraryResources.offlineOnly) manager.resumeDownloads() else manager.pauseDownloads()
+                progress.changed(manager.currentDownloads)?.let { sample ->
+                    writes.trySend { db.resourceTaskDao().progress(sample.assetId, sample.operation, sample.bytes, sample.total) }
                 }
+                delay(1000)
             }
         }
     }
@@ -83,13 +94,14 @@ class MediaOfflineStore private constructor(private val context: Context) {
         if (manager.requirements != requirements) manager.requirements = requirements
     }
     fun installPlaybackRoute() { RoutingDataSource.offlineFactory = DataSource.Factory { OfflinePlaybackDataSource(context) } }
-    suspend fun available(asset: LibraryAssetEntity): Boolean = cached(asset)?.let { it.close(); true } ?: false
+    suspend fun available(asset: LibraryAssetEntity): Boolean = validatedCacheKey(asset) != null
     private fun publish(download: Download) {
         val id = download.request.uri.host ?: return
         val state = when (download.state) {
             Download.STATE_COMPLETED -> "OFFLINE_AVAILABLE"
             Download.STATE_FAILED -> "OFFLINE_FAILED"
             Download.STATE_STOPPED -> "OFFLINE_PAUSED"
+            Download.STATE_REMOVING -> return
             else -> "OFFLINE_PENDING"
         }
         val bytes = download.bytesDownloaded; val total = download.contentLength
@@ -104,7 +116,7 @@ class MediaOfflineStore private constructor(private val context: Context) {
                 val asset = requireNotNull(library.dao.asset(task.assetId)) { "作品已移除" }
                 require(asset.format !in setOf("iso", "m3u8", "mpd")) { "此资源暂不支持明确离线保存" }
                 applyRequirements(db.resourceTaskDao().activeMedia())
-                val uri = Uri.parse("shadow-offline://${asset.id}/resource.${asset.format}?operation=${task.operationId}")
+                val uri = "shadow-offline://${asset.id}/resource.${asset.format}?operation=${task.operationId}".toUri()
                 val request = DownloadRequest.Builder(task.operationId, uri).setCustomCacheKey(task.cacheKey()).build()
                 DownloadService.sendAddDownload(context, type, request, false)
             }
@@ -113,25 +125,16 @@ class MediaOfflineStore private constructor(private val context: Context) {
                 DownloadService.sendSetStopReason(context, type, task.operationId, 1, false)
             }
             "resume" -> {
-                if (task.state in setOf("OFFLINE_FAILED", "OFFLINE_STALE")) {
-                    // Never concatenate an unvalidated partial with a newly resolved representation.
-                    DownloadService.sendRemoveDownload(context, type, task.operationId, false)
-                    val fresh = task.copy(revision = requireNotNull(library.dao.asset(task.assetId)).revision, operationId = java.util.UUID.randomUUID().toString(), state = "OFFLINE_PENDING", validator = "", bytes = 0, totalBytes = -1)
-                    db.resourceTaskDao().put(fresh)
-                    command(fresh, "enqueue")
-                } else {
-                    db.resourceTaskDao().update(task.assetId, task.operationId, "OFFLINE_PENDING", task.bytes, task.totalBytes, "", System.currentTimeMillis())
-                    applyRequirements(db.resourceTaskDao().activeMedia())
-                    DownloadService.sendSetStopReason(context, type, task.operationId, Download.STOP_REASON_NONE, false)
-                }
+                applyRequirements(db.resourceTaskDao().activeMedia())
+                DownloadService.sendSetStopReason(context, type, task.operationId, Download.STOP_REASON_NONE, false)
             }
             "remove" -> {
-                db.resourceTaskDao().delete(task.assetId, task.operationId)
                 DownloadService.sendRemoveDownload(context, type, task.operationId, false)
+                db.resourceTaskDao().delete(task.assetId, task.operationId)
             }
         }
     }
-    suspend fun cached(asset: LibraryAssetEntity): DataSource? = withContext(Dispatchers.IO) {
+    private suspend fun validatedCacheKey(asset: LibraryAssetEntity): String? = withContext(Dispatchers.IO) {
         val task = db.resourceTaskDao().task(asset.id)?.takeIf { it.transport == "MEDIA3" && it.state == "OFFLINE_AVAILABLE" } ?: return@withContext null
         if (task.revision != asset.revision) {
             db.resourceTaskDao().update(asset.id, task.operationId, "OFFLINE_STALE", task.bytes, task.totalBytes, "来源版本已变化，请重新保存", System.currentTimeMillis())
@@ -143,7 +146,11 @@ class MediaOfflineStore private constructor(private val context: Context) {
             db.resourceTaskDao().update(asset.id, task.operationId, "OFFLINE_FAILED", task.bytes, task.totalBytes, "离线文件不完整，请重新保存", System.currentTimeMillis())
             return@withContext null
         }
-        CacheDataSource.Factory().setCache(cache).setCacheWriteDataSinkFactory(null).setUpstreamDataSourceFactory(null)
+        key
+    }
+    suspend fun cached(asset: LibraryAssetEntity): DataSource? {
+        val key = validatedCacheKey(asset) ?: return null
+        return CacheDataSource.Factory().setCache(cache).setCacheWriteDataSinkFactory(null).setUpstreamDataSourceFactory(null)
             .setCacheKeyFactory { key }.createDataSource()
     }
     companion object {
@@ -153,14 +160,34 @@ class MediaOfflineStore private constructor(private val context: Context) {
 }
 private fun ResourceTaskEntity.cacheKey() = "offline:$assetId:$operationId"
 
+internal fun List<Download>.needsMonitoring() = any {
+    it.state == Download.STATE_QUEUED || it.state == Download.STATE_DOWNLOADING || it.state == Download.STATE_RESTARTING
+}
+
+/** The manager runs one download at a time. Media3 mutates its progress even when the Download object is unchanged. */
+internal class MediaProgressSampler {
+    data class Sample(val assetId: String, val operation: String, val bytes: Long, val total: Long)
+    private var previous: Sample? = null
+
+    fun changed(downloads: List<Download>): Sample? {
+        val active = downloads.firstOrNull { it.state == Download.STATE_DOWNLOADING }
+        val current = active?.request?.uri?.host?.let { Sample(it, active.request.id, active.bytesDownloaded, active.contentLength) }
+        if (current == previous) return null
+        previous = current
+        return current
+    }
+}
+
 private class OfflineLeaseDataSource(private val context: Context, private val db: ShadowMediaDatabase) : DataSource {
     private var source: DataSource? = null
+    private lateinit var space: DownloadSpaceGuard
     private var permit: ResourceScheduler.Permit? = null
     private val listeners = mutableListOf<TransferListener>()
     private val baseClient = OkHttpClient.Builder().addInterceptor(com.shadow.media.network.OfflineModeInterceptor())
         .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS).readTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build()
     override fun addTransferListener(transferListener: TransferListener) { listeners += transferListener }
     override fun open(dataSpec: DataSpec): Long {
+        space = DownloadSpaceGuard(context.filesDir, 64L * 1024 * 1024)
         permit = runBlocking(Dispatchers.IO) { ResourceScheduler.process.acquire(ResourcePriority.OFFLINE) }
         try { return openLease(dataSpec) } catch (e: Throwable) { close(); throw e }
     }
@@ -203,8 +230,9 @@ private class OfflineLeaseDataSource(private val context: Context, private val d
     }
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (LibraryResources.offlineOnly) throw IOException("仅离线模式已开启")
-        if (context.filesDir.usableSpace < 64L * 1024 * 1024) throw IOException("存储空间不足")
-        return source?.read(buffer, offset, length) ?: -1
+        val count = source?.read(buffer, offset, length) ?: -1
+        if (count > 0 && !space.allowsWrite(count)) throw IOException("存储空间不足")
+        return count
     }
     override fun getUri(): Uri? = source?.uri
     override fun getResponseHeaders() = source?.responseHeaders.orEmpty()

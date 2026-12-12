@@ -237,8 +237,9 @@ class MpvIsoPlaybackRuntime private constructor(
         desiredPlaying = true
         recoveryController.setPlayWhenReady(true)
         audible.claim()
-        if (pausedAt > 0 && android.os.SystemClock.elapsedRealtime() - pausedAt >= 60_000L) { pausedAt = 0; retryIso(); return }
+        val stale = pausedAt > 0 && android.os.SystemClock.elapsedRealtime() - pausedAt >= 60_000L
         pausedAt = 0
+        if (stale && recoveryController.refreshIfIdle()) return
         if (initialized && !closed.get()) MPVLib.setPropertyBoolean("pause", false)
     }
 
@@ -282,6 +283,9 @@ class MpvIsoPlaybackRuntime private constructor(
         reportCurrent(PlaybackEvent.STOPPED)
         surfaceView?.holder?.removeCallback(surfaceCallback)
         surfaceView = null
+        // A native stop may wait for a pending read. Cancel the source before entering mpv.
+        IsoSessionManager.closeUri(isoUri)
+        isoUri = null
         if (initialized) {
             runCatching { MPVLib.command(arrayOf("stop")) }
             MPVLib.removeObserver(this)
@@ -290,8 +294,6 @@ class MpvIsoPlaybackRuntime private constructor(
         }
         nativeSurface = null
         initialized = false
-        IsoSessionManager.closeUri(isoUri)
-        isoUri = null
         playbackClient.closeOwnedConnections()
         scope.cancel()
     }
@@ -452,8 +454,13 @@ class MpvIsoPlaybackRuntime private constructor(
         } else {
             arrayOf("loadfile", requireNotNull(isoUri), "replace", "-1", start)
         }
-        val result = MPVLib.command(command)
-        if (result < 0) throw IllegalStateException("mpv loadfile 返回 $result")
+        try {
+            val result = MPVLib.command(command)
+            if (result < 0) throw IllegalStateException("mpv loadfile 返回 $result")
+        } catch (error: Throwable) {
+            IsoSessionManager.closeUri(isoUri)
+            throw error
+        }
         loaded = true
         startProgressLoop()
     }
@@ -637,7 +644,7 @@ private class SmbIsoRandomAccessSource(
         }
     }
 
-    override fun stats(): IsoSourceStats = synchronized(this) { mutableStats }
+    override fun stats(): IsoSourceStats = mutableStats
 
     override fun close() {
         closed = true

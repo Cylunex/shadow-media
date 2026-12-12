@@ -161,12 +161,13 @@ class NovelApi(private val client: OkHttpClient = OkHttpClient.Builder()
         }
     suspend fun download(c: CatalogConnection, path: List<String>, target: File, query: List<Pair<String, String>> = emptyList()) = execute(c, url(c, path, query), "GET", null) { response ->
         val input = requireNotNull(response.body).byteStream()
+        val space = DownloadSpaceGuard(requireNotNull(target.absoluteFile.parentFile))
         input.use { source -> target.outputStream().use { sink ->
             val buffer = ByteArray(64 * 1024); var total = 0L
             while (true) {
                 val count = source.read(buffer); if (count < 0) break
                 total += count; require(total <= 1024L * 1024 * 1024) { "阅读包超过 1 GiB" }
-                require(target.parentFile!!.usableSpace > 32L * 1024 * 1024) { "存储空间不足" }
+                require(space.allowsWrite(count)) { "存储空间不足" }
                 sink.write(buffer, 0, count)
             }
         } }

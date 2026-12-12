@@ -2,6 +2,7 @@ package com.shadow.media.network
 
 import android.content.Context
 import android.net.Uri
+import androidx.collection.LruCache
 import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.msfscc.FileAttributes
 import com.hierynomus.mssmb2.SMB2CreateDisposition
@@ -14,7 +15,6 @@ import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
-import java.io.StringReader
 import java.net.URI
 import java.security.MessageDigest
 import java.time.Instant
@@ -22,14 +22,17 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -50,7 +53,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.w3c.dom.Element
-import org.xml.sax.InputSource
+import com.shadow.media.model.ExternalSubtitle
 import com.shadow.media.model.MediaDetail
 import com.shadow.media.model.MediaKey
 import com.shadow.media.model.NetworkStorageConnection
@@ -65,6 +68,8 @@ import com.shadow.media.model.ProviderKind
 import com.shadow.media.model.UnifiedMediaItem
 import com.shadow.media.model.UnifiedMediaPage
 import com.shadow.media.model.UnifiedPlaybackRequest
+import com.shadow.media.model.isCompanionSubtitle
+import com.shadow.media.model.subtitleMimeType
 import com.shadow.media.provider.MediaProvider
 import com.shadow.media.provider.ProviderBrowseRequest
 import com.shadow.media.provider.ProviderSearchRequest
@@ -156,27 +161,46 @@ class DefaultNetworkStorageRepository(
             }
         }!!
 
-    private suspend fun cacheArtwork(backend: NetworkBackend, path: String): String? = withContext(Dispatchers.IO) {
-        val directory = File(applicationContext.cacheDir, "network_artwork").apply { mkdirs() }
-        val extension = path.substringAfterLast('.', "jpg").lowercase().takeIf { it in IMAGE_EXTENSIONS } ?: "jpg"
-        val digest = MessageDigest.getInstance("SHA-256").digest("${backend.connection.id}:$path".encodeToByteArray())
-            .joinToString("") { "%02x".format(it) }
-        val target = File(directory, "$digest.$extension")
-        if (!target.isFile || target.length() == 0L) {
-            val bytes = backend.read(path, MAX_ARTWORK_BYTES)
-            if (bytes.isEmpty()) return@withContext null
-            target.outputStream().use { it.write(bytes) }
-        }
-        Uri.fromFile(target).toString()
-    }
+    private val artworkCache by lazy { NetworkArtworkCache(File(applicationContext.cacheDir, "network_artwork")) }
+
+    private suspend fun cacheArtwork(backend: NetworkBackend, path: String): String? =
+        artworkCache.get(backend, path)?.let { Uri.fromFile(it).toString() }
 
     private companion object {
         const val SMB_SCHEME = "shadow-smb"
+    }
+}
+
+internal class NetworkArtworkCache(private val directory: File) {
+    // Several items on the same page can point to the same poster.
+    private val locks = Array(64) { Mutex() }
+
+    suspend fun get(backend: NetworkBackend, path: String): File? = withContext(Dispatchers.IO) {
+        val extension = path.substringAfterLast('.', "jpg").lowercase().takeIf { it in IMAGE_EXTENSIONS } ?: "jpg"
+        val digest = MessageDigest.getInstance("SHA-256").digest("${backend.connection.id}:$path".encodeToByteArray())
+        val target = File(directory, "${digest.toHexString()}.$extension")
+        locks[(digest[0].toInt() and 0xff) % locks.size].withLock {
+            if (target.isFile && target.length() > 0) return@withLock target
+            val bytes = backend.read(path, MAX_ARTWORK_BYTES)
+            if (bytes.isEmpty()) return@withLock null
+            directory.mkdirs()
+            val temp = File.createTempFile("poster", ".tmp", directory)
+            try {
+                temp.writeBytes(bytes)
+                if (!temp.renameTo(target)) throw IOException("海报缓存写入失败")
+                target
+            } finally {
+                temp.delete()
+            }
+        }
+    }
+
+    private companion object {
         const val MAX_ARTWORK_BYTES = 5 * 1024 * 1024
     }
 }
 
-private data class RemoteFile(
+internal data class RemoteFile(
     val path: String,
     val name: String,
     val isDirectory: Boolean,
@@ -185,20 +209,20 @@ private data class RemoteFile(
     val thumbnailUrl: String? = null,
 )
 
-private data class ResolvedResource(
+internal data class ResolvedResource(
     val url: String,
     val headers: Map<String, String> = emptyMap(),
     val credentialOrigin: String? = null,
 )
 
-private interface NetworkBackend {
+internal interface NetworkBackend {
     val connection: NetworkStorageConnection
     suspend fun list(path: String): List<RemoteFile>
     suspend fun read(path: String, maxBytes: Int): ByteArray
     suspend fun resolve(file: RemoteFile): ResolvedResource
 }
 
-private class OpenListBackend(
+internal class OpenListBackend(
     override val connection: NetworkStorageConnection,
     private val client: OkHttpClient,
     private val json: Json,
@@ -210,9 +234,11 @@ private class OpenListBackend(
     override suspend fun list(path: String): List<RemoteFile> = withContext(Dispatchers.IO) {
         check(!com.shadow.media.model.NetworkPolicy.offlineOnly) { "仅离线模式已开启" }
         val result = mutableListOf<RemoteFile>()
+        val seen = HashSet<String>()
         var page = 1
-        var total = Long.MAX_VALUE
-        while (result.size.toLong() < total) {
+        var received = 0L
+        while (true) {
+            currentCoroutineContext().ensureActive()
             val data = api(
                 "api/fs/list",
                 buildJsonObject {
@@ -222,13 +248,16 @@ private class OpenListBackend(
                     put("refresh", false)
                 },
             ) as? JsonObject ?: throw IOException("OpenList 目录响应无效")
-            val content = data["content"] as? JsonArray ?: JsonArray(emptyList())
-            total = data.long("total") ?: content.size.toLong()
-            val rows = content.mapNotNull { element ->
-                val row = element as? JsonObject ?: return@mapNotNull null
-                val name = row.string("name") ?: return@mapNotNull null
-                RemoteFile(
-                    path = joinPath(path, name),
+            val content = data["content"] as? JsonArray ?: break
+            if (content.isEmpty()) break
+            val before = result.size
+            for (element in content) {
+                val row = element as? JsonObject ?: continue
+                val name = row.string("name")?.takeIf(String::isNotBlank) ?: continue
+                val childPath = joinPath(path, name)
+                if (!seen.add(childPath)) continue
+                result += RemoteFile(
+                    path = childPath,
                     name = name,
                     isDirectory = row.boolean("is_dir"),
                     size = row.long("size") ?: 0,
@@ -236,8 +265,9 @@ private class OpenListBackend(
                     thumbnailUrl = row.string("thumb")?.let(::resolveHttpReference),
                 )
             }
-            result += rows
-            if (content.isEmpty()) break
+            // The server counts malformed and duplicate rows too. Stop if it repeats a page.
+            received += content.size
+            if (result.size == before || received >= (data.long("total") ?: received)) break
             page++
         }
         result
@@ -248,7 +278,7 @@ private class OpenListBackend(
         val request = Request.Builder().url(resource.url).get().apply {
             resource.headers.forEach(::header)
         }.build()
-        scopedClient.newCall(request).execute().use { response ->
+        scopedClient.readCancellable(request) { response ->
             if (!response.isSuccessful) throw IOException("OpenList 文件读取失败（HTTP ${response.code}）")
             response.body.readLimited(maxBytes)
         }
@@ -273,28 +303,28 @@ private class OpenListBackend(
         ResolvedResource(stableUrl.toString())
     }
 
-    private fun api(path: String, payload: JsonObject, retry: Boolean = true): JsonElement? {
+    private suspend fun api(path: String, payload: JsonObject, retry: Boolean = true): JsonElement? {
         val auth = if (connection.username.isBlank()) null else token ?: login()
         val request = Request.Builder()
             .url(base.resolve(path) ?: throw IOException("OpenList API 地址无效"))
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .apply { auth?.let { header("Authorization", it) } }
             .build()
-        scopedClient.newCall(request).execute().use { response ->
+        val root = scopedClient.readCancellable(request) { response ->
             if (!response.isSuccessful) throw IOException("OpenList 请求失败（HTTP ${response.code}）")
-            val root = json.parseToJsonElement(response.body.string()) as? JsonObject
+            json.parseToJsonElement(response.body.string()) as? JsonObject
                 ?: throw IOException("OpenList 返回了无效 JSON")
-            val code = (root["code"] as? JsonPrimitive)?.intOrNull ?: 500
-            if (code == 401 && retry && connection.username.isNotBlank()) {
-                token = null
-                return api(path, payload, false)
-            }
-            if (code != 200) throw IOException(root.string("message") ?: "OpenList 请求失败（$code）")
-            return root["data"]
         }
+        val code = (root["code"] as? JsonPrimitive)?.intOrNull ?: 500
+        if (code == 401 && retry && connection.username.isNotBlank()) {
+            token = null
+            return api(path, payload, false)
+        }
+        if (code != 200) throw IOException(root.string("message") ?: "OpenList 请求失败（$code）")
+        return root["data"]
     }
 
-    private fun login(): String {
+    private suspend fun login(): String {
         val payload = buildJsonObject {
             put("username", connection.username)
             put("password", connection.password)
@@ -303,13 +333,13 @@ private class OpenListBackend(
             .url(base.resolve("api/auth/login") ?: throw IOException("OpenList 登录地址无效"))
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
-        scopedClient.newCall(request).execute().use { response ->
+        return scopedClient.readCancellable(request) { response ->
             if (!response.isSuccessful) throw IOException("OpenList 登录失败（HTTP ${response.code}）")
             val root = json.parseToJsonElement(response.body.string()) as? JsonObject
                 ?: throw IOException("OpenList 登录响应无效")
             val code = (root["code"] as? JsonPrimitive)?.intOrNull ?: 500
             if (code != 200) throw IOException(root.string("message") ?: "OpenList 登录失败")
-            return ((root["data"] as? JsonObject)?.string("token")
+            ((root["data"] as? JsonObject)?.string("token")
                 ?: throw IOException("OpenList 登录没有返回 Token")).also { token = it }
         }
     }
@@ -343,7 +373,7 @@ private class WebDavBackend(
             .header("Depth", "1")
             .apply { authorization?.let { header("Authorization", it) } }
             .build()
-        scopedClient.newCall(request).execute().use { response ->
+        scopedClient.readCancellable(request) { response ->
             if (response.code != 207 && !response.isSuccessful) {
                 throw IOException("WebDAV 列目录失败（HTTP ${response.code}）")
             }
@@ -355,7 +385,7 @@ private class WebDavBackend(
         val request = Request.Builder().url(urlFor(path, false)).get()
             .apply { authorization?.let { header("Authorization", it) } }
             .build()
-        scopedClient.newCall(request).execute().use { response ->
+        scopedClient.readCancellable(request) { response ->
             if (!response.isSuccessful) throw IOException("WebDAV 文件读取失败（HTTP ${response.code}）")
             response.body.readLimited(maxBytes)
         }
@@ -408,29 +438,25 @@ private class WebDavBackend(
 }
 
 private class SmbBackend(override val connection: NetworkStorageConnection) : NetworkBackend {
-    private val sizes = ConcurrentHashMap<String, Long>()
-
     override suspend fun list(path: String): List<RemoteFile> = withContext(Dispatchers.IO) {
         check(!com.shadow.media.model.NetworkPolicy.offlineOnly) { "仅离线模式已开启" }
         withShare { share ->
             share.list(smbPath(path)).mapNotNull { row ->
                 val name = row.fileName
                 if (name == "." || name == "..") return@mapNotNull null
-                val remote = RemoteFile(
+                RemoteFile(
                     path = joinPath(path, name),
                     name = name,
                     isDirectory = row.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value != 0L,
                     size = row.endOfFile,
                     modifiedAtEpochMs = row.lastWriteTime.toEpochMillis(),
                 )
-                if (!remote.isDirectory) sizes[remote.path] = remote.size
-                remote
             }
         }
     }
 
     override suspend fun read(path: String, maxBytes: Int): ByteArray = withContext(Dispatchers.IO) {
-        open(path, 0, sizes[path]).use { handle ->
+        open(path, 0, knownLength = null).use { handle ->
             val output = java.io.ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
             val buffer = ByteArray(16 * 1024)
             while (true) {
@@ -516,7 +542,46 @@ private class SmbBackend(override val connection: NetworkStorageConnection) : Ne
     }
 }
 
-private class NetworkStorageMediaProvider(
+private data class FolderSidecars(val nfo: RemoteFile?, val artwork: RemoteFile?)
+
+/** Immutable after construction so all the items on one page can share the same lookup. */
+private class DirectorySidecars(rows: List<RemoteFile>) {
+    private val artwork = HashMap<String, RemoteFile>()
+    private val metadata = HashMap<String, RemoteFile>()
+    private var folderMetadata: RemoteFile? = null
+    private var playableCount = 0
+
+    init {
+        for (file in rows) {
+            if (file.isDirectory) continue
+            when (file.extension()) {
+                "nfo" -> {
+                    val stem = file.name.substringBeforeLast('.').lowercase()
+                    metadata.putIfAbsent(stem, file)
+                    if (folderMetadata == null && (stem == "tvshow" || stem == "movie")) folderMetadata = file
+                }
+                in IMAGE_EXTENSIONS -> artwork.putIfAbsent(normalizeArtworkStem(file.name.substringBeforeLast('.')), file)
+                in PLAYABLE_EXTENSIONS -> playableCount++
+            }
+        }
+    }
+
+    fun forFile(file: RemoteFile): RemoteFile? =
+        metadata[file.name.substringBeforeLast('.').lowercase()] ?: metadata["movie"]?.takeIf { playableCount == 1 }
+
+    fun forFolder(file: RemoteFile) = FolderSidecars(
+        folderMetadata ?: metadata[fileName(file.path).lowercase()],
+        poster(file.name),
+    )
+
+    fun poster(name: String): RemoteFile? {
+        val stem = normalizeArtworkStem(name.substringBeforeLast('.'))
+        return artwork["${stem}poster"] ?: artwork[stem] ?: artwork["poster"] ?: artwork["folder"]
+            ?: artwork["${stem}thumb"] ?: artwork["thumb"]
+    }
+}
+
+internal class NetworkStorageMediaProvider(
     private val storage: NetworkStorageConnection,
     private val backend: NetworkBackend,
     private val artworkCache: suspend (NetworkBackend, String) -> String?,
@@ -540,9 +605,17 @@ private class NetworkStorageMediaProvider(
             ProviderCapability.SUBTITLES,
         ),
     )
-    private val files = ConcurrentHashMap<String, RemoteFile>()
-    private val metadata = ConcurrentHashMap<String, NfoMetadata>()
-    private val missingMetadata = ConcurrentHashMap.newKeySet<String>()
+    private data class DirectorySearch(
+        val query: String,
+        val files: List<RemoteFile>,
+        val folders: Map<String, FolderSidecars>,
+    )
+    @Volatile private var lastSearch: DirectorySearch? = null
+    private val files = LruCache<String, RemoteFile>(2048)
+    private data class CachedNfo(val file: RemoteFile, val metadata: NfoMetadata, val size: Int)
+    private val metadata = object : LruCache<String, CachedNfo>(MAX_NFO_BYTES) {
+        override fun sizeOf(key: String, value: CachedNfo) = value.size.coerceAtLeast(4096)
+    }
     private val metadataSemaphore = Semaphore(6)
 
     override suspend fun home(): List<ProviderSection> {
@@ -551,42 +624,90 @@ private class NetworkStorageMediaProvider(
     }
 
     override suspend fun browse(request: ProviderBrowseRequest): UnifiedMediaPage {
+        require(request.parentKey?.let { it.providerId == descriptor.id } != false) { "目录不属于这个网络存储" }
         val path = requireWithinRoot(request.parentKey?.itemId ?: storage.normalizedRootPath())
-        val all = backend.list(path).also { rows -> rows.forEach { files[it.path] = it } }
-        val visible = all.filter { it.isDirectory || it.isPlayable() }
-            .sortedWith(compareByDescending<RemoteFile> { it.isDirectory }.thenBy { it.name.lowercase() })
-        val offset = request.pageToken?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-        val size = request.pageSize.coerceIn(1, 200)
-        val page = visible.drop(offset).take(size)
-        return UnifiedMediaPage(
-            items = page.toItems(all),
-            nextPageToken = (offset + page.size).takeIf { it < visible.size }?.toString(),
-            totalCount = visible.size,
-        )
+        return backend.list(path).browsePage(request.pageToken, request.pageSize)
     }
 
     override suspend fun search(request: ProviderSearchRequest): UnifiedMediaPage {
         val query = request.query.trim()
         if (query.isEmpty()) return UnifiedMediaPage(emptyList())
+        // Keep a single bounded snapshot for continuation pages. A new search always refreshes it.
+        val snapshot = lastSearch?.takeIf { (request.pageToken?.toIntOrNull() ?: 0) > 0 && it.query == query }
+            ?: scan(query).also { lastSearch = it }
+        return snapshot.files.page(request.pageToken, request.pageSize) { file ->
+            if (file.isDirectory) folderItem(file, snapshot.folders[file.path], null) else fileItem(file, null, null)
+        }
+    }
+
+    private suspend fun scan(query: String): DirectorySearch {
         val results = mutableListOf<RemoteFile>()
-        val queue = ArrayDeque<String>().apply { add(storage.normalizedRootPath()) }
-        var visited = 0
-        while (queue.isNotEmpty() && visited < MAX_SEARCH_DIRECTORIES && results.size < MAX_SEARCH_RESULTS) {
-            val path = queue.removeFirst()
-            val rows = runCatching { backend.list(path) }.getOrDefault(emptyList())
-            visited++
-            rows.forEach { file ->
-                files[file.path] = file
-                if (file.isDirectory) queue.addLast(file.path)
+        val root = storage.normalizedRootPath()
+        val queue = ArrayDeque<RemoteFile>().apply { add(RemoteFile(root, "", true)) }
+        val scheduled = hashSetOf(root)
+        val folders = mutableMapOf<String, FolderSidecars>()
+        while (queue.isNotEmpty() && results.size < MAX_SEARCH_RESULTS) {
+            currentCoroutineContext().ensureActive()
+            val folder = queue.removeFirst()
+            val rows = if (folder.path == root) backend.list(root)
+                else optionalStorageRequest { backend.list(folder.path) } ?: continue
+            if (folder.name.contains(query, true)) {
+                folders[folder.path] = DirectorySidecars(rows).forFolder(folder)
+            }
+            for (file in rows) {
+                if (file.isDirectory) {
+                    if (file.path in scheduled) continue
+                    if (scheduled.size < MAX_SEARCH_DIRECTORIES) {
+                        scheduled += file.path
+                        queue.addLast(file)
+                    }
+                }
                 if ((file.isDirectory || file.isPlayable()) && file.name.contains(query, true)) results += file
+                if (results.size == MAX_SEARCH_RESULTS) break
             }
         }
-        val offset = request.pageToken?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-        val page = results.drop(offset).take(request.pageSize.coerceIn(1, 200))
+        return DirectorySearch(query, results, folders)
+    }
+
+    private suspend fun List<RemoteFile>.browsePage(
+        token: String?,
+        pageSize: Int,
+        sidecars: DirectorySidecars = DirectorySidecars(this),
+    ): UnifiedMediaPage {
+        val visible = filter { it.isDirectory || it.isPlayable() }
+            .sortedWith(compareByDescending<RemoteFile> { it.isDirectory }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+        return visible.page(token, pageSize) { file ->
+            val poster = sidecars.poster(file.name)
+            if (file.isDirectory) {
+                val children = optionalStorageRequest { DirectorySidecars(backend.list(file.path)).forFolder(file) }
+                folderItem(file, children, poster)
+            } else {
+                fileItem(file, poster, parseCachedNfo(sidecars.forFile(file)))
+            }
+        }
+    }
+
+    private suspend fun List<RemoteFile>.page(
+        token: String?,
+        pageSize: Int,
+        item: suspend (RemoteFile) -> UnifiedMediaItem,
+    ): UnifiedMediaPage {
+        val offset = token?.toIntOrNull()?.coerceIn(0, size) ?: 0
+        val end = offset + minOf(pageSize.coerceIn(1, 200), size - offset)
+        val items = ArrayList<UnifiedMediaItem>(end - offset)
+        subList(offset, end).chunked(METADATA_BATCH_SIZE).forEach { batch ->
+            val batchItems = coroutineScope {
+                batch.map { file ->
+                    files.put(file.path, file)
+                    async { metadataSemaphore.withPermit { item(file) } }
+                }.awaitAll()
+            }
+            items.addAll(batchItems)
+        }
         return UnifiedMediaPage(
-            items = page.toItems(emptyList()),
-            nextPageToken = (offset + page.size).takeIf { it < results.size }?.toString(),
-            totalCount = results.size,
+            items = items,
+            nextPageToken = end.takeIf { it < size }?.toString(),
+            totalCount = size,
         )
     }
 
@@ -600,14 +721,19 @@ private class NetworkStorageMediaProvider(
             isDirectory = guessedName.substringAfterLast('.', "").lowercase() !in PLAYABLE_EXTENSIONS,
         )
         if (!file.isDirectory) {
-            val siblings = backend.list(parentPath(file.path)).also { rows -> rows.forEach { files[it.path] = it } }
-            val item = toItem(file, siblings)
-            val nfo = nfoFor(file, siblings)
+            val siblings = backend.list(parentPath(file.path))
+            val current = siblings.firstOrNull { it.path == file.path } ?: file
+            files.put(current.path, current)
+            val sidecars = DirectorySidecars(siblings)
+            val nfo = parseCachedNfo(sidecars.forFile(current))
+            val item = fileItem(current, sidecars.poster(current.name), nfo)
             return MediaDetail(item, genres = nfo?.genres.orEmpty(), people = nfo?.actors.orEmpty())
         }
-        val children = backend.list(file.path).also { rows -> rows.forEach { files[it.path] = it } }
-        val folderNfo = folderNfo(file.path, children)
-        val poster = companionArtwork(file.name, children)?.let { artworkCache(backend, it.path) }
+        val children = backend.list(file.path)
+        val sidecars = DirectorySidecars(children)
+        val folder = sidecars.forFolder(file)
+        val folderNfo = parseCachedNfo(folder.nfo)
+        val poster = folder.artwork?.cachedArtwork()
         val item = UnifiedMediaItem(
             key = MediaKey(descriptor.id, file.path),
             title = folderNfo?.title ?: cleanTitle(file.name),
@@ -618,27 +744,29 @@ private class NetworkStorageMediaProvider(
             rating = folderNfo?.rating,
             externalIds = folderNfo?.externalIds.orEmpty(),
         )
-        val visible = children.filter { it.isDirectory || it.isPlayable() }.sortedWith(compareByDescending<RemoteFile> { it.isDirectory }.thenBy { it.name.lowercase() })
+        val page = children.browsePage(null, 60, sidecars)
         return MediaDetail(
             item = item,
-            children = visible.take(60).toItems(children),
-            childrenNextPageToken = "60".takeIf { visible.size > 60 },
+            children = page.items,
+            childrenNextPageToken = page.nextPageToken,
             genres = folderNfo?.genres.orEmpty(),
             people = folderNfo?.actors.orEmpty(),
         )
     }
 
     override suspend fun resolve(request: UnifiedPlaybackRequest): List<PlaybackCandidate> {
+        require(request.key.providerId == descriptor.id) { "媒体不属于这个网络存储" }
         val safePath = requireWithinRoot(request.key.itemId)
-        val file = files[safePath]
+        val siblings = optionalStorageRequest { backend.list(parentPath(safePath)) }.orEmpty()
+        val file = siblings.firstOrNull { it.path == safePath } ?: files[safePath]
             ?: RemoteFile(safePath, fileName(safePath), false)
         require(!file.isDirectory) { "文件夹不能直接播放" }
-        val candidate = if (file.extension() == "strm" && storage.resolveStrm) resolveStrm(file)
-            else backend.resolve(withFileDetails(file)).toCandidate(file.extension() == "iso")
-        return listOf(candidate.copy(subtitles = companionSubtitles(file)))
+        val candidate = if (file.extension() == "strm" && storage.resolveStrm) resolveStrm(file, siblings)
+            else backend.resolve(file).toCandidate(file.extension() == "iso")
+        return listOf(candidate.copy(subtitles = companionSubtitles(file, siblings)))
     }
 
-    private suspend fun resolveStrm(file: RemoteFile): PlaybackCandidate {
+    private suspend fun resolveStrm(file: RemoteFile, siblings: List<RemoteFile>): PlaybackCandidate {
         val line = backend.read(file.path, MAX_STRM_BYTES).decodeToString()
             .lineSequence().map { it.trim().removePrefix("\uFEFF") }
             .firstOrNull { it.isNotEmpty() && !it.startsWith('#') }
@@ -657,52 +785,49 @@ private class NetworkStorageMediaProvider(
         val targetPath = requireWithinRoot(
             if (target.startsWith('/')) normalizePath(target) else joinPath(parentPath(file.path), target)
         )
-        val nested = RemoteFile(targetPath, fileName(targetPath), false, files[targetPath]?.size ?: 0)
-        val resolved = backend.resolve(withFileDetails(nested))
+        val targetParent = parentPath(targetPath)
+        val targetRows = if (targetParent == parentPath(file.path)) siblings
+            else optionalStorageRequest { backend.list(targetParent) }.orEmpty()
+        val nested = targetRows.firstOrNull { it.path == targetPath } ?: files[targetPath]
+            ?: RemoteFile(targetPath, fileName(targetPath), false)
+        require(!nested.isDirectory) { "文件夹不能直接播放" }
+        val resolved = backend.resolve(nested)
         return resolved.toCandidate(targetPath.substringAfterLast('.', "").equals("iso", true))
     }
 
-    private suspend fun companionSubtitles(file: RemoteFile): List<com.shadow.media.model.ExternalSubtitle> {
+    private suspend fun companionSubtitles(file: RemoteFile, siblings: List<RemoteFile>): List<ExternalSubtitle> {
         // Optional sidecars must never prevent the video itself from opening.
-        return try {
-            backend.list(parentPath(file.path)).filter {
-                !it.isDirectory && com.shadow.media.model.isCompanionSubtitle(file.name, it.name)
-            }.take(16).mapNotNull { sidecar ->
-                val resolved = try { backend.resolve(sidecar) }
-                catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                catch (_: Exception) { return@mapNotNull null }
-                com.shadow.media.model.ExternalSubtitle(resolved.url,
-                    requireNotNull(com.shadow.media.model.subtitleMimeType(sidecar.name)), sidecar.name,
-                    resolved.headers, resolved.credentialOrigin)
+        return siblings.asSequence().filter { !it.isDirectory && isCompanionSubtitle(file.name, it.name) }
+            .take(16).toList().mapNotNull { sidecar ->
+                val resolved = optionalStorageRequest { backend.resolve(sidecar) } ?: return@mapNotNull null
+                ExternalSubtitle(
+                    resolved.url, requireNotNull(subtitleMimeType(sidecar.name)), sidecar.name,
+                    resolved.headers, resolved.credentialOrigin,
+                )
             }
-        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { emptyList() }
     }
 
-    private suspend fun toItem(file: RemoteFile, siblings: List<RemoteFile>): UnifiedMediaItem {
-        if (file.isDirectory) {
-            val children = runCatching { backend.list(file.path) }.getOrDefault(emptyList())
-                .also { rows -> rows.forEach { files[it.path] = it } }
-            val nfo = folderNfo(file.path, children)
-            val poster = companionArtwork(file.name, siblings)?.let { artworkCache(backend, it.path) }
-                ?: companionArtwork(file.name, children)?.let { artworkCache(backend, it.path) }
-                ?: children.firstOrNull { it.name.equals("poster.jpg", true) || it.name.equals("folder.jpg", true) }
-                    ?.let { artworkCache(backend, it.path) }
-            return UnifiedMediaItem(
-                key = MediaKey(descriptor.id, file.path),
-                title = nfo?.title ?: cleanTitle(file.name),
-                type = "Folder",
-                subtitle = listOfNotNull(nfo?.year?.toString(), "文件夹").joinToString(" · "),
-                overview = nfo?.plot,
-                posterUrl = poster,
-                year = nfo?.year,
-                rating = nfo?.rating,
-                externalIds = nfo?.externalIds.orEmpty(),
-            )
-        }
-        val nfo = nfoFor(file, siblings)
+    private suspend fun RemoteFile.cachedArtwork(): String? = optionalStorageRequest { artworkCache(backend, path) }
+
+    private suspend fun folderItem(file: RemoteFile, children: FolderSidecars?, artwork: RemoteFile?): UnifiedMediaItem {
+        val nfo = parseCachedNfo(children?.nfo)
+        val poster = artwork?.cachedArtwork() ?: children?.artwork?.cachedArtwork()
+        return UnifiedMediaItem(
+            key = MediaKey(descriptor.id, file.path),
+            title = nfo?.title ?: cleanTitle(file.name),
+            type = "Folder",
+            subtitle = listOfNotNull(nfo?.year?.toString(), "文件夹").joinToString(" · "),
+            overview = nfo?.plot,
+            posterUrl = poster,
+            year = nfo?.year,
+            rating = nfo?.rating,
+            externalIds = nfo?.externalIds.orEmpty(),
+        )
+    }
+
+    private suspend fun fileItem(file: RemoteFile, artwork: RemoteFile?, nfo: NfoMetadata?): UnifiedMediaItem {
         val state = playbackState(descriptor.id, file.path)
-        val posterFile = companionArtwork(file.name, siblings)
-        val poster = posterFile?.let { artworkCache(backend, it.path) } ?: file.thumbnailUrl
+        val poster = artwork?.cachedArtwork() ?: file.thumbnailUrl
         val episode = listOfNotNull(nfo?.season?.let { "S${it.toString().padStart(2, '0')}" }, nfo?.episode?.let { "E${it.toString().padStart(2, '0')}" })
             .joinToString("")
         return UnifiedMediaItem(
@@ -726,50 +851,12 @@ private class NetworkStorageMediaProvider(
         )
     }
 
-    private suspend fun nfoFor(file: RemoteFile, siblings: List<RemoteFile>): NfoMetadata? {
-        if (!storage.readNfo) return null
-        val base = file.name.substringBeforeLast('.').lowercase()
-        val candidate = siblings.firstOrNull { !it.isDirectory && it.extension() == "nfo" && it.name.substringBeforeLast('.').lowercase() == base }
-            ?: (if (siblings.count(RemoteFile::isPlayable) == 1) siblings.firstOrNull { it.name.equals("movie.nfo", true) } else null)
-            ?: return null
-        return parseCachedNfo(candidate)
-    }
-
-    private suspend fun folderNfo(path: String, children: List<RemoteFile>): NfoMetadata? {
-        if (!storage.readNfo) return null
-        val candidate = children.firstOrNull { it.name.equals("tvshow.nfo", true) || it.name.equals("movie.nfo", true) }
-            ?: children.firstOrNull { it.extension() == "nfo" && it.name.substringBeforeLast('.').equals(fileName(path), true) }
-            ?: return null
-        return parseCachedNfo(candidate)
-    }
-
-    private suspend fun parseCachedNfo(file: RemoteFile): NfoMetadata? {
-        metadata[file.path]?.let { return it }
-        if (file.path in missingMetadata) return null
-        return runCatching { parseNfoMetadata(backend.read(file.path, MAX_NFO_BYTES).decodeToString()) }
-            .onSuccess { metadata[file.path] = it }
-            .onFailure { missingMetadata += file.path }
-            .getOrNull()
-    }
-
-    private suspend fun List<RemoteFile>.toItems(siblings: List<RemoteFile>): List<UnifiedMediaItem> = buildList(size) {
-        this@toItems.chunked(METADATA_BATCH_SIZE).forEach { batch ->
-            addAll(
-                coroutineScope {
-                    batch.map { file -> async { metadataSemaphore.withPermit { toItem(file, siblings) } } }.awaitAll()
-                }
-            )
-        }
-    }
-
-    private fun companionArtwork(baseName: String, siblings: List<RemoteFile>): RemoteFile? {
-        val base = baseName.substringBeforeLast('.').lowercase()
-        val preferred = listOf("$base-poster", base, "poster", "folder", "$base-thumb", "thumb")
-        return preferred.firstNotNullOfOrNull { wanted ->
-            siblings.firstOrNull {
-                !it.isDirectory && it.extension() in IMAGE_EXTENSIONS &&
-                    normalizeArtworkStem(it.name.substringBeforeLast('.')) == normalizeArtworkStem(wanted)
-            }
+    private suspend fun parseCachedNfo(file: RemoteFile?): NfoMetadata? {
+        if (!storage.readNfo || file == null) return null
+        metadata[file.path]?.takeIf { it.file == file }?.let { return it.metadata }
+        return optionalStorageRequest {
+            val bytes = backend.read(file.path, MAX_NFO_BYTES)
+            parseNfoMetadata(bytes.decodeToString()).also { metadata.put(file.path, CachedNfo(file, it, bytes.size)) }
         }
     }
 
@@ -790,12 +877,6 @@ private class NetworkStorageMediaProvider(
         return normalized
     }
 
-    private suspend fun withFileDetails(file: RemoteFile): RemoteFile {
-        if (file.isDirectory || file.size > 0) return file
-        return runCatching { backend.list(parentPath(file.path)).firstOrNull { it.path == file.path } }
-            .getOrNull() ?: file
-    }
-
     private companion object {
         const val MAX_NFO_BYTES = 2 * 1024 * 1024
         const val MAX_STRM_BYTES = 64 * 1024
@@ -803,6 +884,14 @@ private class NetworkStorageMediaProvider(
         const val MAX_SEARCH_RESULTS = 1_000
         const val METADATA_BATCH_SIZE = 120
     }
+}
+
+private inline fun <T> optionalStorageRequest(block: () -> T): T? = try {
+    block()
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    null
 }
 
 private fun NetworkStorageConnection.validatedHttpBase(): HttpUrl {

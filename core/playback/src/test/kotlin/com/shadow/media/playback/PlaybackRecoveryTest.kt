@@ -43,6 +43,45 @@ class PlaybackRecoveryTest {
         assertEquals(1, retries)
     }
 
+    @Test fun `long pause refresh cannot race a queued or still loading recovery`() = runTest {
+        var loads = 0
+        val recovery = PlaybackRecovery(this, { true }) { loads++ }
+        recovery.setPlayWhenReady(false)
+        recovery.recover(networkFailure)
+        advanceTimeBy(60_000)
+        recovery.setPlayWhenReady(true)
+        assertFalse(recovery.refreshIfIdle())
+        assertEquals(0, loads)
+        advanceTimeBy(1_000); runCurrent()
+        assertFalse(recovery.refreshIfIdle())
+        advanceTimeBy(10_000)
+        assertEquals(1, loads)
+        recovery.ready()
+        assertTrue(recovery.refreshIfIdle())
+        assertEquals(2, loads)
+        assertEquals(1, recovery.state.value.attempt)
+    }
+
+    @Test fun `stale connection refresh respects network policy and lifecycle`() = runTest {
+        var allowed = false
+        var loads = 0
+        val recovery = PlaybackRecovery(this, { allowed }) { loads++ }
+        assertFalse(recovery.refreshIfIdle())
+        allowed = true
+        recovery.setNetworkAvailable(false)
+        assertFalse(recovery.refreshIfIdle())
+        recovery.setNetworkAvailable(true)
+        recovery.setForeground(false)
+        assertFalse(recovery.refreshIfIdle())
+        recovery.setForeground(true)
+        recovery.setPlayWhenReady(false)
+        assertFalse(recovery.refreshIfIdle())
+        recovery.setPlayWhenReady(true)
+        recovery.close()
+        assertFalse(recovery.refreshIfIdle())
+        assertEquals(0, loads)
+    }
+
     @Test fun `background reconnect cannot start playback and foreground respects pause`() = runTest {
         var retries = 0
         val recovery = PlaybackRecovery(this, { true }) { retries++ }

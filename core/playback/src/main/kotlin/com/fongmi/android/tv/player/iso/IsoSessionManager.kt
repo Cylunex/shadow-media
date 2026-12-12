@@ -3,6 +3,8 @@ package com.fongmi.android.tv.player.iso
 import java.io.Closeable
 import java.io.EOFException
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.util.LinkedHashMap
 import java.util.concurrent.CompletableFuture
@@ -10,6 +12,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLException
 import okhttp3.Call
 import okhttp3.Headers
 import okhttp3.OkHttpClient
@@ -41,7 +44,7 @@ interface IsoRandomAccessSource : Closeable {
 class IsoSessionManager private constructor() {
     companion object {
         private val nextId = AtomicLong(1_000)
-        private val sessions = ConcurrentHashMap<Long, IsoPlaybackSession>()
+        private val sessions = ConcurrentHashMap<Long, IsoPageCache>()
         private val closedStats = ConcurrentHashMap<Long, IsoSourceStats>()
         @Volatile private var configuredClient: OkHttpClient? = null
 
@@ -60,7 +63,7 @@ class IsoSessionManager private constructor() {
         fun create(source: IsoRandomAccessSource): String {
             val id = nextId.incrementAndGet()
             closedStats.remove(id)
-            sessions[id] = IsoPlaybackSession(source)
+            sessions[id] = IsoPageCache(source)
             return "webhtv-dvdiso://$id/longest"
         }
 
@@ -113,25 +116,6 @@ class IsoSessionManager private constructor() {
     }
 }
 
-private class IsoPlaybackSession(source: IsoRandomAccessSource) : Closeable {
-    private val cache = IsoPageCache(source)
-
-    fun length(): Long = cache.length()
-
-    fun readAt(offset: Long, target: ByteBuffer, length: Int): Int {
-        val wanted = minOf(length, target.remaining())
-        if (wanted <= 0) return 0
-        val buffer = ByteArray(wanted)
-        val read = cache.readAt(offset, buffer, 0, wanted)
-        if (read > 0) target.put(buffer, 0, read)
-        return read
-    }
-
-    fun stats(): IsoSourceStats = cache.stats()
-
-    override fun close() = cache.close()
-}
-
 private class HttpRangeIsoSource(
     private val url: String,
     inputHeaders: Map<String, String>,
@@ -142,7 +126,7 @@ private class HttpRangeIsoSource(
     }
     private var sourceLength = -1L
     private var validator: String? = null
-    private var mutableStats = IsoSourceStats()
+    @Volatile private var mutableStats = IsoSourceStats()
     private val activeCalls = ConcurrentHashMap.newKeySet<Call>()
     @Volatile private var closed = false
 
@@ -165,8 +149,9 @@ private class HttpRangeIsoSource(
         val total = length()
         if (offset >= total || length == 0) return 0
         val requested = minOf(length.toLong(), total - offset).toInt()
-        var lastFailure: IOException? = null
-        repeat(MAX_ATTEMPTS) { attempt ->
+        var attempt = 0
+        while (true) {
+            attempt++
             try {
                 executeRange(offset, requested).use { active ->
                     validate(active.response, offset, requested)
@@ -185,13 +170,10 @@ private class HttpRangeIsoSource(
                     return read
                 }
             } catch (error: IOException) {
-                lastFailure = error
                 updateError(error)
-                if (error is IsoSourceException) throw error
-                if (closed || attempt == MAX_ATTEMPTS - 1) return@repeat
+                if (closed || attempt >= MAX_ATTEMPTS || !error.retryableTransportFailure()) throw error
             }
         }
-        throw lastFailure ?: IOException("ISO Range 请求失败")
     }
 
     private fun executeRange(offset: Long, length: Int): ActiveRangeResponse {
@@ -265,13 +247,18 @@ private class HttpRangeIsoSource(
     }
 
     @Synchronized
-    private fun updateError(error: Throwable) {
+    private fun updateError(error: IOException) {
         mutableStats = mutableStats.copy(lastError = error.message ?: error.javaClass.simpleName,
             recoverableNetworkFailure = if (error is IsoSourceException) error.httpCode in setOf(408, 425, 429, 500, 502, 503, 504)
-            else error is IOException && error !is javax.net.ssl.SSLException)
+            else error.retryableTransportFailure())
     }
 
-    override fun stats(): IsoSourceStats = synchronized(this) { mutableStats }
+    private fun IOException.retryableTransportFailure(): Boolean =
+        this !is IsoSourceException && this !is SSLException &&
+            (this !is InterruptedIOException || this is SocketTimeoutException)
+
+    // close() snapshots diagnostics before cancelling the in-flight, synchronized length probe.
+    override fun stats(): IsoSourceStats = mutableStats
 
     private fun ensureOpen() {
         if (closed) throw IsoSourceException("ISO 数据源已关闭")
@@ -305,7 +292,7 @@ private class IsoPageCache(
     private val source: IsoRandomAccessSource,
     private val pageSize: Int = 4 * 1024 * 1024,
     private val maxPages: Int = 8,
-) : IsoRandomAccessSource {
+) : Closeable {
     private val pages = object : LinkedHashMap<Long, ByteArray>(maxPages, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>): Boolean =
             size > maxPages
@@ -318,35 +305,42 @@ private class IsoPageCache(
     private var misses = 0L
     @Volatile private var closed = false
 
-    override fun length(): Long = source.length()
+    fun length(): Long = source.length()
 
-    override fun readAt(offset: Long, buffer: ByteArray, bufferOffset: Int, length: Int): Int {
+    fun readAt(offset: Long, target: ByteBuffer, length: Int): Int {
+        val wanted = minOf(length, target.remaining())
+        if (wanted <= 0) return 0
         if (closed) throw IsoSourceException("ISO 缓存已关闭")
+        require(offset >= 0)
         val total = length()
-        if (offset >= total || length == 0) return 0
-        var cursor = offset
-        var written = 0
-        var remaining = minOf(length.toLong(), total - offset).toInt()
-        while (remaining > 0) {
-            val pageIndex = cursor / pageSize
-            val pageOffset = (cursor % pageSize).toInt()
-            val page = page(pageIndex)
-            if (pageOffset >= page.size) break
-            val count = minOf(remaining, page.size - pageOffset)
-            page.copyInto(buffer, bufferOffset + written, pageOffset, pageOffset + count)
-            cursor += count
-            written += count
-            remaining -= count
-            if (pageOffset + count == page.size) prefetch(pageIndex + 1)
+        if (offset >= total) return 0
+        val count = minOf(wanted.toLong(), total - offset).toInt()
+        val end = offset + count
+        val first = offset / pageSize
+        val last = (end - 1) / pageSize
+        val start = (offset % pageSize).toInt()
+        if (first == last) {
+            target.put(page(first), start, count)
+        } else {
+            // Resolve every page before touching the native buffer, even if a later read fails.
+            val loaded = Array((last - first + 1).toInt()) { page(first + it) }
+            var remaining = count
+            loaded.forEachIndexed { index, data ->
+                val from = if (index == 0) start else 0
+                val size = minOf(remaining, data.size - from)
+                target.put(data, from, size)
+                remaining -= size
+            }
         }
-        return written
+        if (end < total && end % pageSize == 0L) prefetch(last + 1)
+        return count
     }
 
     private fun page(index: Long): ByteArray {
-        if (closed) throw IsoSourceException("ISO 缓存已关闭")
         var ownsLoad = false
         val future: CompletableFuture<ByteArray>
         synchronized(this) {
+            if (closed) throw IsoSourceException("ISO 缓存已关闭")
             pages[index]?.let {
                 hits++
                 return it
@@ -382,10 +376,10 @@ private class IsoPageCache(
         var read = 0
         while (read < expected) {
             val count = source.readAt(offset + read, data, read, expected - read)
-            if (count <= 0) break
+            if (count <= 0) throw EOFException("ISO 缓存页读取不完整")
             read += count
         }
-        return if (read == expected) data else data.copyOf(read)
+        return data
     }
 
     private fun awaitPage(future: CompletableFuture<ByteArray>): ByteArray = try {
@@ -400,10 +394,8 @@ private class IsoPageCache(
     }
 
     private fun prefetch(index: Long) {
-        if (closed) return
-        if (index * pageSize >= runCatching { length() }.getOrDefault(0L)) return
         synchronized(this) {
-            if (pages.containsKey(index) || pending.containsKey(index)) return
+            if (closed || pages.containsKey(index) || pending.containsKey(index)) return
         }
         runCatching {
             prefetchExecutor.execute {
@@ -413,17 +405,18 @@ private class IsoPageCache(
     }
 
     @Synchronized
-    override fun stats(): IsoSourceStats = source.stats().copy(cacheHits = hits, cacheMisses = misses)
+    fun stats(): IsoSourceStats = source.stats().copy(cacheHits = hits, cacheMisses = misses)
 
     override fun close() {
-        if (closed) return
-        closed = true
+        val waiting = synchronized(this) {
+            if (closed) return
+            closed = true
+            pages.clear()
+            pending.values.toList().also { pending.clear() }
+        }
+        waiting.forEach { it.completeExceptionally(IsoSourceException("ISO 缓存已关闭")) }
         prefetchExecutor.shutdownNow()
         source.close()
-        synchronized(this) {
-            pages.clear()
-            pending.clear()
-        }
     }
 }
 
