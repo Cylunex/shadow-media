@@ -1,6 +1,6 @@
 # 参考实现与取舍
 
-追更、日历回看、手记、片库组合筛选与同版本续播见[小说与片库体验](NOVEL_AND_MDC_2026_12_12.md)。
+跨端续读、追更任务、动态片单、同版本续播与大歌单编辑见[小说与片库体验](NOVEL_AND_MDC_2026_12_12.md)。
 
 第二轮对照了 Just Player、mpv-android、Retro Music、AntennaPod、LNReader 和 Readest 等项目，详见[连续播放、缓存与大歌单](PLAYBACK_AND_CACHE_2026_12_12.md)。
 

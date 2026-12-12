@@ -69,20 +69,23 @@ internal fun classifyPlaybackFailure(
     }
 }
 
-internal fun isExternalSubtitleFailure(error: PlaybackException, item: MediaItem): Boolean {
+internal fun failedExternalSubtitleUri(error: PlaybackException, item: MediaItem): String? {
     val subtitles = item.localConfiguration?.subtitleConfigurations.orEmpty()
+    if (subtitles.isEmpty()) return null
     val textFormatId = if (error is ExoPlaybackException && error.type == ExoPlaybackException.TYPE_RENDERER &&
         androidx.media3.common.MimeTypes.getTrackType(error.rendererFormat?.sampleMimeType) == C.TRACK_TYPE_TEXT) error.rendererFormat?.id else null
     val requestUris = generateSequence<Throwable>(error) { it.cause }.take(16)
         .filterIsInstance<HttpDataSource.HttpDataSourceException>().map { it.dataSpec.uri.toString() }.toList()
-    return matchesExternalSubtitleFailure(subtitles.map { it.uri.toString() }.toSet(),
-        subtitles.mapNotNull { it.id }.toSet(), requestUris, textFormatId)
+    return failedExternalSubtitleUri(subtitles.associate { it.uri.toString() to it.id }, requestUris, textFormatId)
 }
 
-internal fun matchesExternalSubtitleFailure(
-    subtitleUris: Set<String>,
-    subtitleFormatIds: Set<String>,
+internal fun failedExternalSubtitleUri(
+    formatIdByUri: Map<String, String?>,
     failedRequestUris: List<String>,
     failedTextFormatId: String?,
-): Boolean = (failedTextFormatId != null && failedTextFormatId in subtitleFormatIds) ||
-    failedRequestUris.any { it in subtitleUris }
+): String? {
+    if (failedTextFormatId != null) {
+        formatIdByUri.entries.firstOrNull { it.value == failedTextFormatId }?.let { return it.key }
+    }
+    return failedRequestUris.firstOrNull { it in formatIdByUri }
+}

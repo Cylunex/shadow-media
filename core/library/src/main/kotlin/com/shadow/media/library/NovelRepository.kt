@@ -188,9 +188,12 @@ class NovelRepository(private val context: Context, private val library: Library
         dao.state(stateId(publication.scope, publication.workId))?.localPosition
             ?.takeIf(String::isNotBlank)?.let { runCatching { JSONObject(it) }.getOrNull() }
 
-    /** A logical shelf card can point at an older window; resume the work's newest local locator. */
-    suspend fun resumeCached(publication: NovelPublicationEntity): Prepared? =
-        resumeCached(publication.scope, publication.workId, null, null, savedPosition(publication))
+    /** A shelf card follows the work across versions. An offline version picker pins its selection. */
+    suspend fun resumeCached(publication: NovelPublicationEntity, pinVersion: Boolean = false): Prepared? {
+        ProgressWriter.flush()
+        return resumeCached(publication.scope, publication.workId, publication.versionId.takeIf { pinVersion },
+            null, savedPosition(publication))
+    }
 
     /** A shelf id identifies the work. Its last read chapter can be in a different local package or source. */
     suspend fun localBookTarget(assetId: String): Prepared? {
@@ -209,9 +212,9 @@ class NovelRepository(private val context: Context, private val library: Library
 
     private suspend fun resumeCached(scope: String, work: String, version: String?, chapter: String?, position: JSONObject?): Prepared? {
         val saved = position?.takeIf { chapter == null && (version == null || version == it.optString("version_id")) }
-        if (saved != null) {
-            cachedPosition(scope, work, saved)?.let { return it }
-        }
+        // A missing or damaged saved chapter must not silently turn an unrelated prefetch into a resume.
+        if (saved?.novelId("chapter_id") != null && saved.novelId("version_id") != null)
+            return cachedPosition(scope, work, saved)
         val windows = dao.resumeWindows(scope, work, version).map { it to NovelPublicationMap(JSONObject(it.publication.mappingJson)) }
             .sortedWith(compareByDescending<Pair<NovelResumeWindow, NovelPublicationMap>> { it.first.lastRead }
                 .thenBy { it.second.chapters.first().novelRowOffset() }.thenBy { it.first.publication.assetId })
@@ -238,7 +241,8 @@ class NovelRepository(private val context: Context, private val library: Library
         val existing = cache.chapterWindows(scope, workId, versionId, listOf(chapterId), verify = true)[chapterId] ?: return null
         val mapping = NovelPublicationMap(JSONObject(existing.mappingJson))
         val asset = library.dao.asset(existing.assetId) ?: return null
-        return Prepared(asset, mapping.locator(position)?.toString())
+        val locator = mapping.locator(position) ?: return null
+        return Prepared(asset, locator.toString())
     }
     suspend fun prepare(c: CatalogConnection, workId: String, versionId: String? = null, chapterId: String? = null, useRemote: Boolean = false): Prepared = readingLock.withLock {
         ProgressWriter.flush()
@@ -248,12 +252,23 @@ class NovelRepository(private val context: Context, private val library: Library
         if (chapterId != null && versionId != null) {
             cachedChapter(scope, workId, versionId, chapterId)?.let { return@withLock it }
         }
-        if (!useRemote && state?.pending == true && local != null && chapterId == null &&
-            (versionId == null || versionId == local.optString("version_id"))) {
-            cachedPosition(scope, workId, local)?.let { cached ->
-                schedule(context)
+        if (!useRemote && state != null && (state.pending || state.conflictJson.isNotBlank()) && chapterId == null &&
+            (versionId == null || versionId == local?.optString("version_id"))) {
+            val saved = requireNotNull(local) { "本机待同步的位置不完整，请从目录选择章节" }
+            val savedVersion = requireNotNull(saved.novelId("version_id")) { "本机待同步的位置缺少版本" }
+            val savedChapter = requireNotNull(saved.novelId("chapter_id")) { "本机待同步的位置缺少章节" }
+            val cached = cachedPosition(scope, workId, saved)
+            if (cached != null) {
+                if (!LibraryResources.offlineOnly && state.conflictJson.isBlank()) schedule(context)
                 return@withLock cached
             }
+            check(!LibraryResources.offlineOnly) { "上次阅读的章节不在本机，请联网恢复或从目录另选章节" }
+            // Repair the exact saved version without adopting a cloud locator or a new compare-and-write revision.
+            val offset = chapterOffset(c, workId, savedVersion, savedChapter, emptyList())
+            val restored = cache.window(c, workId, savedVersion, offset, 1, savedChapter)
+            val locator = requireNotNull(restored.mapping.locator(saved)) { "本机待同步的位置无效，请从目录选择章节" }
+            check(dao.state(state.id)?.localPosition == state.localPosition) { "阅读位置刚刚变化，请重新打开" }
+            return@withLock Prepared(restored.asset, locator.toString())
         }
         if (LibraryResources.offlineOnly) {
             return@withLock resumeCached(scope, workId, versionId, chapterId, local) ?: error("此章节尚未下载")
@@ -265,6 +280,7 @@ class NovelRepository(private val context: Context, private val library: Library
             throw e
         }
         val selectedVersion = open.getString("version_id")
+        require(versionId == null || selectedVersion == versionId) { "返回的版本与所选版本不一致，请重新选择" }
         val remote = open.optJSONObject("position")
         if (chapterId == null && open.optString("quality") != "exact" && !open.optBoolean("offset_preserved")) throw NovelVersionSelectionRequired(workId, selectedVersion)
         val chosen = chapterId ?: remote?.optString("chapter_id")?.takeIf(String::isNotBlank) ?: open.getString("first_chapter_id")

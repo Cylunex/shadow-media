@@ -25,8 +25,15 @@ internal class MdcBrowseSession(private val scope: CoroutineScope) {
 
 @Stable
 internal class MdcCatalogState(val scope: CoroutineScope, initialError: String?) {
-    var playlists by mutableStateOf(emptyList<MdcPlaylist>())
-    var playlistWorks by mutableStateOf(emptyList<Pair<String, String>>())
+    private var playlistOwner: String? = null
+    private var shelf = MdcPlaylistShelf()
+    fun playlistShelfFor(owner: String?): MdcPlaylistShelf {
+        if (owner != playlistOwner) {
+            shelf = MdcPlaylistShelf()
+            playlistOwner = owner
+        }
+        return shelf
+    }
     var people by mutableStateOf(emptyList<MdcPerson>())
     var actorProfile by mutableStateOf<org.json.JSONObject?>(null)
     var total by mutableIntStateOf(0)
@@ -44,8 +51,6 @@ internal class MdcCatalogState(val scope: CoroutineScope, initialError: String?)
     var loadedQuery by mutableStateOf<MdcWorkQuery?>(null)
     var loadedFacets by mutableStateOf<MdcWorkQuery?>(null)
     var failedCursor by mutableStateOf<String?>(null)
-    var playlistsLoaded by mutableStateOf(false)
-    var loadedPlaylist by mutableStateOf<String?>(null)
     var loadedPeople by mutableStateOf<MdcPeopleQuery?>(null)
     var peopleCursor by mutableStateOf<String?>(null)
     var peopleError by mutableStateOf<String?>(null)

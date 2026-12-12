@@ -135,21 +135,21 @@ class ExternalPlaybackRuntime(
                 }
                 override fun onPlayerError(error: PlaybackException) {
                     if (released) return
+                    // A broken optional track must not exhaust the video's reconnect budget.
+                    val failedSubtitle = failedExternalSubtitleUri(error, mediaItem)
+                    if (failedSubtitle != null && !(networkMedia && NetworkPolicy.offlineOnly)) {
+                        if (pendingSubtitle?.uri == failedSubtitle) pendingSubtitle = null
+                        val remaining = mediaItem.localConfiguration?.subtitleConfigurations.orEmpty()
+                            .filterNot { it.uri.toString() == failedSubtitle }
+                        mediaItem = mediaItem.buildUpon().setSubtitleConfigurations(remaining).build()
+                        recoveryController.ready()
+                        prepareCurrent()
+                        return
+                    }
                     val failure = classifyPlaybackFailure(error, networkMedia && NetworkPolicy.offlineOnly)
                     if (networkMedia && recoveryController.recover(failure)) return
-                    if (isExternalSubtitleFailure(error, mediaItem)) {
-                        // Only a failure attributable to a sidecar may discard optional subtitles.
-                        val position = currentPosition.coerceAtLeast(0)
-                        val playing = playWhenReady
-                        pendingSubtitle = null
-                        mediaItem = mediaItem.buildUpon().setSubtitleConfigurations(emptyList()).build()
-                        setMediaSource(sourceFactory.createMediaSource(mediaItem), position)
-                        prepare()
-                        playWhenReady = playing
-                    } else {
-                        errorState.value = failure.message
-                        if (foreground && playWhenReady) onTerminalError(currentPosition.coerceAtLeast(0), playWhenReady)
-                    }
+                    errorState.value = failure.message
+                    if (foreground && playWhenReady) onTerminalError(currentPosition.coerceAtLeast(0), playWhenReady)
                 }
             })
             setMediaSource(sourceFactory.createMediaSource(mediaItem))

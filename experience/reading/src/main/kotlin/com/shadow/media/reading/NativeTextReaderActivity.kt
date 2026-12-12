@@ -286,11 +286,17 @@ class NativeTextReaderActivity : ComponentActivity() {
         view?.seek(((chapter?.text?.length ?: 0) * ratio).toInt())
         jumpHistory = jumpHistory.remember(origin, location())
     }
-    private fun openChapter(ref: NativeChapterRef, end: Boolean = false) = navigate(flushProgress = false) {
-        val origin = location()
-        loadChapter(ref, end)
-        jumpHistory = jumpHistory.remember(origin, location())
-        closePanel()
+    private fun openChapter(ref: NativeChapterRef) {
+        if (ref.id == chapter?.ref?.id) {
+            closePanel()
+            return
+        }
+        navigate(flushProgress = false) {
+            val origin = location()
+            loadChapter(ref, false)
+            jumpHistory = jumpHistory.remember(origin, location())
+            closePanel()
+        }
     }
     private fun jumpTo(target: NativeReaderLocation) = navigate {
         val origin = location()

@@ -138,14 +138,10 @@ class MusicViewModel(private val container: AppContainer) : ViewModel() {
             container.embyRepository.setFavorite(it, row.asset.itemId, favorite)
         }
     }
-    fun playlist(title: String) = work {
-        require(title.isNotBlank())
-        dao.putPlaylist(MusicPlaylistEntity(UUID.randomUUID().toString(), title.trim().take(120), System.currentTimeMillis()))
-    }
-    fun addToPlaylist(playlist: String, asset: String) = work { dao.append(playlist, listOf(asset)); message.value = "已加入歌单" }
-    suspend fun playlistItems(id: String): List<Pair<MusicPlaylistEntryEntity, LibraryAssetEntity?>> {
-        val entries = dao.entries(id)
-        val assets = entries.map { it.assetId }.distinct().chunked(400).flatMap { container.library.dao.assetsByIds(it) }.associateBy { it.id }
-        return entries.map { it to assets[it.assetId] }
-    }
+    fun playlist(title: String) = work { dao.putPlaylist(newMusicPlaylist(title)) }
+}
+
+internal fun newMusicPlaylist(title: String): MusicPlaylistEntity {
+    require(title.isNotBlank())
+    return MusicPlaylistEntity(UUID.randomUUID().toString(), title.trim().take(120), System.currentTimeMillis())
 }

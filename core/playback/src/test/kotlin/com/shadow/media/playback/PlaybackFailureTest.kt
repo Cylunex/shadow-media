@@ -5,26 +5,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackFailureTest {
-    private val subtitles = setOf("https://example.com/movie.zh.srt?signature=one")
-    private val subtitleIds = setOf("shadow-sidecar-1")
+    private val zh = "https://example.com/movie.zh.srt?signature=one"
+    private val en = "https://example.com/movie.en.srt?signature=one"
+    private val subtitles = mapOf(zh to "shadow-sidecar-1", en to "shadow-sidecar-2")
 
     @Test fun `video request failure does not discard sidecars`() {
-        assertFalse(matchesExternalSubtitleFailure(subtitles, subtitleIds, listOf("https://example.com/movie.mp4"), null))
+        assertNull(failedExternalSubtitleUri(subtitles, listOf("https://example.com/movie.mp4"), null))
     }
 
     @Test fun `only exact subtitle request is attributed including signed query`() {
-        assertTrue(matchesExternalSubtitleFailure(subtitles, subtitleIds, subtitles.toList(), null))
-        assertFalse(matchesExternalSubtitleFailure(subtitles, subtitleIds, listOf("https://example.com/movie.zh.srt?signature=two"), null))
+        assertEquals(en, failedExternalSubtitleUri(subtitles, listOf(en), null))
+        assertNull(failedExternalSubtitleUri(subtitles, listOf("https://example.com/movie.zh.srt?signature=two"), null))
     }
 
     @Test fun `external text renderer is distinct from an embedded subtitle renderer`() {
-        assertTrue(matchesExternalSubtitleFailure(subtitles, subtitleIds, emptyList(), "shadow-sidecar-1"))
-        assertFalse(matchesExternalSubtitleFailure(subtitles, subtitleIds, emptyList(), "embedded-1"))
+        assertEquals(zh, failedExternalSubtitleUri(subtitles, emptyList(), "shadow-sidecar-1"))
+        assertEquals(en, failedExternalSubtitleUri(subtitles, emptyList(), "shadow-sidecar-2"))
+        assertNull(failedExternalSubtitleUri(subtitles, emptyList(), "embedded-1"))
     }
 
     @Test fun `unknown failure or missing sidecars never triggers subtitle fallback`() {
-        assertFalse(matchesExternalSubtitleFailure(subtitles, subtitleIds, emptyList(), null))
-        assertFalse(matchesExternalSubtitleFailure(emptySet(), emptySet(), subtitles.toList(), "shadow-sidecar-1"))
+        assertNull(failedExternalSubtitleUri(subtitles, emptyList(), null))
+        assertNull(failedExternalSubtitleUri(emptyMap(), listOf(zh), "shadow-sidecar-1"))
+    }
+
+    @Test fun `a failed optional track can be removed once without dropping the others`() {
+        val failed = requireNotNull(failedExternalSubtitleUri(subtitles, listOf(zh), null))
+        val remaining = subtitles - failed
+        assertNull(failedExternalSubtitleUri(remaining, listOf(zh), "shadow-sidecar-1"))
+        assertEquals(en, failedExternalSubtitleUri(remaining, listOf(en), null))
     }
 
     @Test fun `connection errors and timeouts can recover`() {

@@ -26,6 +26,13 @@ internal class MdcMediaProvider(
     private val base = connection.base()
     private val apiPrefix = base.newBuilder().addPathSegments("api/media/v1/").build().encodedPath
 
+    // Only playlist requests use the chosen Web space. Keep token renewal bound to the original account.
+    internal fun forPlaylistSpace(space: String): MdcMediaProvider {
+        if (space.isBlank() || space == connection.username) return this
+        require(connection.isSharedMdc() && space.matches(Regex("[A-Za-z0-9_-]{1,100}")))
+        return MdcMediaProvider(connection.copy(username = space), apiClient, accessToken)
+    }
+
     private fun checkScope(request: Request) {
         if (request.url.scheme != base.scheme || request.url.host != base.host || request.url.port != base.port ||
             !request.url.encodedPath.startsWith(apiPrefix)) throw java.io.IOException("拒绝跨来源 MDC 请求")
@@ -96,6 +103,9 @@ internal class MdcMediaProvider(
                     else if (post) post(ByteArray(0).toRequestBody()) }.build()
             execute(request) { response ->
                 val responseText = response.body?.string().orEmpty()
+                if (response.code == 409 && path.startsWith("catalog/playlists/") && path.endsWith("/page")) {
+                    throw MdcStaleCursorException()
+                }
                 if (response.code == 400 && (
                         path == "catalog/people-cards" && "cursor" in query ||
                         path == "catalog/works/query" && body?.has("cursor") == true
@@ -126,7 +136,7 @@ internal class MdcMediaProvider(
         check("catalog" in features && "playback_plan" in features) { "请先更新 MDC 服务以使用统一片库" }
     }
 
-    private fun item(row: JSONObject) = UnifiedMediaItem(
+    internal fun item(row: JSONObject) = UnifiedMediaItem(
         key = MediaKey(descriptor.id, row.getString("id")),
         title = row.getString("title"), type = "Movie",
         subtitle = listOf(row.optString("code").takeUnless { it == "null" }.orEmpty(),
@@ -137,7 +147,8 @@ internal class MdcMediaProvider(
         },
         overview = row.optString("overview").takeUnless { it == "null" },
         year = row.optInt("year").takeIf { it > 0 },
-        rating = row.optDouble("rating_value").takeIf { it.isFinite() && it > 0 },
+        rating = row.optDouble("rating_value").takeIf { it.isFinite() && it >= 0 },
+        ratingMax = row.optDouble("rating_max").takeIf { it.isFinite() && it > 0 },
         externalIds = row.optString("code").takeUnless { it.isBlank() || it == "null" }?.let { mapOf("code" to it) }.orEmpty(),
         durationMs = if (row.isNull("duration_ms")) null else row.getLong("duration_ms"),
     )
@@ -251,8 +262,15 @@ internal class MdcMediaProvider(
             com.shadow.media.model.ExternalSubtitle(url.toString(), "text/vtt", row.optString("label", "片库字幕"), headers, base.toString())
         }
     }
-    suspend fun plan(key: MediaKey, online: Boolean = false): JSONObject =
-        api("works/${key.itemId}/plan", query = if (online) mapOf("online" to "true") else emptyMap(), post = true)
+    suspend fun plan(key: MediaKey, online: Boolean = false, versionId: String? = null): JSONObject {
+        require(key.providerId == descriptor.id)
+        require(versionId == null || versionId.isMdcVersion()) { "在线版本标识无效" }
+        return api("works/${key.itemId}/plan", query = buildMap {
+            // Previous servers ignore version_id. Keep online=true and match the returned cut locally.
+            if (online || versionId != null) put("online", "true")
+            if (versionId != null) put("version_id", versionId)
+        }, post = true)
+    }
 
     override suspend fun home() = listOf(ProviderSection("recent", "最近入库", browse(ProviderBrowseRequest()).items))
     override suspend fun browse(request: ProviderBrowseRequest) = page("", request.pageToken, request.pageSize)
@@ -295,10 +313,10 @@ internal class MdcMediaProvider(
     }
     override suspend fun resolve(request: UnifiedPlaybackRequest): List<PlaybackCandidate> {
         val workId = request.key.itemId.substringBefore(":version:")
-        val versionId = request.key.itemId.substringAfter(":version:", "")
-        val resolved = plan(MediaKey(descriptor.id, workId), online = true)
+        val versionId = request.key.mdcVersionId()
+        val resolved = plan(MediaKey(descriptor.id, workId), online = true, versionId = versionId)
         return resolved.mdcPlayableSources().filter {
-            versionId.isBlank() || it.optString("version_id") == versionId
+            versionId == null || it.optString("version_id") == versionId
         }.map { source ->
             PlaybackCandidate(source.getString("url"), PlayMethod.DIRECT_STREAM, emptyMap(),
                 mimeType = source.optString("mime_type").takeUnless { it.isBlank() || it == "null" })

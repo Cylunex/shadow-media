@@ -76,13 +76,13 @@ internal fun NovelPersonalScreen(
     }
     val checks = remember { mutableStateMapOf<String, String>() }
     val checking = remember { mutableStateMapOf<String, Boolean>() }
-    fun checkUpdates(binding: String) {
+    fun checkUpdates(binding: String, activeJob: String?) {
         if (checking[binding] == true) return
         checking[binding] = true
         message = null
         scope.launch {
             try {
-                val job = checks[binding] ?: repository.mutate(connection,
+                val job = activeJob ?: checks[binding] ?: repository.mutate(connection,
                     listOf("bindings", binding, "refresh"), "POST").getString("job_id").also { checks[binding] = it }
                 repository.sourceSearch.awaitJob(connection, job) { status ->
                     if (status.optString("state") in setOf("succeeded", "failed", "cancelled")) checks.remove(binding)
@@ -205,8 +205,9 @@ internal fun NovelPersonalScreen(
                 when (section) {
                     "updates" -> items(data.novelObjects("items"), key = { "update:" + it.getString("work_id") }) { row ->
                         val binding = row.novelId("binding_id").orEmpty()
-                        NovelUpdateCard(row, enabled, onWork, onRead, checking[binding] == true, binding in checks) {
-                            checkUpdates(binding)
+                        val active = row.novelId("active_job_id")?.takeIf { row.optString("status") in setOf("queued", "running") }
+                        NovelUpdateCard(row, enabled, onWork, onRead, checking[binding] == true, active != null || binding in checks) {
+                            checkUpdates(binding, active)
                         }
                     }
                     "calendar" -> items(data.novelObjects("items")) { row ->

@@ -46,6 +46,27 @@ class MdcWorkDialogsTest {
         assertEquals("20" to null, selected)
     }
 
+    @Test fun missingVersionOffersManualDiscoveryAndShareUsesOnlyTheChosenPartsProgress() {
+        val parts = listOf("cd1", "cd2").map { JSONObject().put("label", it).put("version_id", it) }
+        val progress = listOf(MdcVersionProgress("cd1", 65_000, 600_000, false))
+        var share: Pair<String, Long>? = null
+        var choice by mutableStateOf(MdcWorkPlan(JSONObject(), emptyList(), versionMissing = true))
+        compose.setContent {
+            ShadowMediaTheme {
+                MdcSourceDialog(choice, progress, false, null, {}, {},
+                    onBrowse = { choice = MdcWorkPlan(JSONObject(), parts) },
+                    onShare = { version, position -> share = version to position },
+                    onPlay = { _, _ -> fail("分享版本不应开始播放") })
+            }
+        }
+        compose.onNodeWithText("查找其他版本").performClick()
+        compose.onNodeWithContentDescription("分享 cd1 的播放接力链接").performClick()
+        assertEquals("cd1" to 65_000L, share)
+        compose.onNode(hasScrollToIndexAction()).performScrollToIndex(1)
+        compose.onNodeWithContentDescription("分享 cd2 的播放接力链接").performClick()
+        assertEquals("cd2" to 0L, share)
+    }
+
     @Test fun changingWorkDropsOldEmbyHitsAndBindsOnlyTheCurrentCandidate() {
         MockWebServer().use { server ->
             val provider = MdcMediaProvider(CatalogConnection(id = "one", name = "MDC", kind = CatalogKind.OPDS,

@@ -248,7 +248,11 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
         connections = repository.availableConnections()
         if (rootSection != null) {
             val last = context.getSharedPreferences("novel_library_ui", 0).getString("module_connection", null)
-            connection = connections.firstOrNull { it.id == last } ?: connections.singleOrNull()
+            val selected = connections.firstOrNull { it.id == last } ?: connections.singleOrNull()
+            // Restore a reopened shelf before its first request, without a second effect/recomposition.
+            if (selected != null && route.kind == "works" && route.id == "shelf")
+                query = displayPreferences.restore(selected.id, route.id, query)
+            connection = selected
         }
     } catch (e: Exception) { error = e.message } }
     LaunchedEffect(connection?.id) {
@@ -382,7 +386,19 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
                 onWork = { navigate(NovelRoute("work", it)) }, onRead = ::open,
                 onLocal = { navigate(NovelRoute("notes", route.id)) })
             else if (route.kind == "notes") NovelNotesLibrary(repository, novelScope(c), route.id.takeIf(String::isNotBlank))
-            else if (route.kind == "offline") NovelOfflineLibrary(repository, novelScope(c)) { asset -> context.startActivity(Intent(context, ReaderActivity::class.java).putExtra("assetId", asset.id)) }
+            else if (route.kind == "offline") NovelOfflineLibrary(repository, novelScope(c)) { asset -> execute {
+                val publication = requireNotNull(repository.dao.publication(asset.id)?.takeIf { it.scope == novelScope(c) }) {
+                    "此版本已从本机移除，请刷新离线书库"
+                }
+                val prepared = repository.resumeCached(publication, pinVersion = true)
+                if (prepared == null) {
+                    navigate(NovelRoute("contents", publication.workId, version = publication.versionId), allowWhileBusy = true)
+                    message = "上次阅读的章节不在本机，可从目录另选已下载章节"
+                } else {
+                    context.startActivity(Intent(context, ReaderActivity::class.java)
+                        .putExtra("assetId", prepared.asset.id).putExtra("novelLocator", prepared.locator))
+                }
+            } }
             else if (route.kind == "sources") {
                 val ranking = route.ranking
                 val state = ranking?.let { rankingBrowsers.getOrPut(it) { NovelBrowserState(ranking = it) } } ?: browserState
@@ -397,9 +413,18 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
                 onExplore = { browserState.selectMode(true); browserState.discoveryKind = "排行榜"; browserState.entry = null; navigate(NovelRoute("sources")) },
                 onEntry = { navigate(NovelRoute("sources", ranking = it)) }, pickerState = rankingPicker) else if (route.kind == "contents") {
                 val fromWork = stack.lastOrNull()?.takeIf { it.route.kind == "work" && it.data?.novelId("id") == route.id }?.data
+                val fromOffline = stack.lastOrNull()?.route?.kind == "offline"
                 val current = fromWork?.let { novelWorkProgress(repository, c, it)?.chapterInVersion(route.version) }
                 key(current) {
-                    NovelContentsPanel(repository, c, route.id, route.version, !busy, onOpen = { open(route.id, route.version, it.getString("id")) },
+                    NovelContentsPanel(repository, c.takeUnless { fromOffline }, route.id, route.version, !busy, onOpen = { row ->
+                        val chapter = row.getString("id")
+                        if (!fromOffline) open(route.id, route.version, chapter.takeUnless { it == current })
+                        else execute {
+                            val prepared = requireNotNull(repository.cachedChapter(novelScope(c), route.id, route.version, chapter)) { "此章节尚未下载或缓存已损坏" }
+                            context.startActivity(Intent(context, ReaderActivity::class.java)
+                                .putExtra("assetId", prepared.asset.id).putExtra("novelLocator", prepared.locator))
+                        }
+                    }, contentScope = novelScope(c),
                         currentId = current, currentLabel = "上次读到",
                         modifier = Modifier.weight(1f).fillMaxWidth().imePadding().padding(horizontal = 20.dp))
                 }

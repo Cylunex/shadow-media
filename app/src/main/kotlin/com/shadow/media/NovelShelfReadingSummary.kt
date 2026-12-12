@@ -29,9 +29,8 @@ internal fun novelContinuousOfflineCount(directory: JSONObject?, current: String
     return rows.drop(index).takeWhile { it.optString("id") in cached }.size
 }
 
-@Composable internal fun NovelShelfReadingSummary(work: JSONObject, showLastChapter: Boolean) {
+@Composable internal fun NovelShelfReadingSummary(work: JSONObject, showLastChapter: Boolean, progress: JSONObject? = work.optJSONObject("progress")) {
     val artwork = LocalNovelArtwork.current
-    val progress = work.optJSONObject("progress")
     var offline by remember(work.optString("id")) { mutableStateOf<String?>(null) }
     if (artwork != null) {
         val changes by artwork.repository.cache.changes.collectAsState()
@@ -40,9 +39,7 @@ internal fun novelContinuousOfflineCount(directory: JSONObject?, current: String
             try {
                 offline = withContext(Dispatchers.IO) {
                     val scope = novelScope(artwork.connection)
-                    val state = artwork.repository.dao.state(com.shadow.media.library.NovelRepository.stateId(scope, workId))
-                    val local = state?.localPosition?.takeIf(String::isNotBlank)?.let { runCatching { JSONObject(it) }.getOrNull() }
-                    val position = (if (state?.pending == true) local else progress) ?: local ?: return@withContext null
+                    val position = progress ?: return@withContext null
                     val version = position.optString("version_id")
                     val chapter = position.optString("chapter_id")
                     novelNextOfflineStatus(artwork.repository.cache.savedDirectory(scope, workId, version), chapter,
@@ -51,7 +48,7 @@ internal fun novelContinuousOfflineCount(directory: JSONObject?, current: String
             } catch (e: CancellationException) { throw e } catch (_: Exception) { offline = "离线状态待确认" }
         }
     }
-    if (showLastChapter && work.optString("last_chapter_title").isNotBlank()) Text("读至 " + work.optString("last_chapter_title"), maxLines = 1, style = MaterialTheme.typography.labelSmall)
+    if (showLastChapter) work.titleAtProgress(progress)?.let { Text("读至 $it", maxLines = 1, style = MaterialTheme.typography.labelSmall) }
     if (work.optString("latest_chapter_title").isNotBlank()) Text("最新 " + work.optString("latest_chapter_title"), maxLines = 1, style = MaterialTheme.typography.labelSmall)
     val updated = work.optDouble("catalog_updated_at", 0.0)
     if (updated.isFinite() && updated > 0) Text("目录更新 " + DateFormat.getDateInstance(DateFormat.SHORT).format(Date((updated * 1000).toLong())), style = MaterialTheme.typography.labelSmall)

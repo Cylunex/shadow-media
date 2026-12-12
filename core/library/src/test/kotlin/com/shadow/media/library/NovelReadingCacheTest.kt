@@ -34,6 +34,7 @@ class NovelReadingCacheTest {
         var detail = "work"
         var badVersion = false
         var packageVersion: String? = null
+        var openingVersion: String? = null
         var complete = true
         var cacheJobs = false
         var jobVersion = "v1"
@@ -75,7 +76,7 @@ class NovelReadingCacheTest {
                         path.endsWith("/open") -> {
                             val remote = remotePosition
                             val selected = url.queryParameter("chapter_id") ?: remote?.getString("chapter_id")
-                            val opening = JSONObject().put("version_id", version).put("quality", "exact").put("revision", remote?.getLong("revision") ?: 0)
+                            val opening = JSONObject().put("version_id", openingVersion ?: version).put("quality", "exact").put("revision", remote?.getLong("revision") ?: 0)
                                 .put("first_chapter_id", "c0").put("position", remote ?: JSONObject.NULL)
                                 .put("chapters", if (sparse || remote != null) JSONArray() else JSONArray((0 until total).map(::chapter)))
                             savedAt = url.queryParameter("saved_at")
@@ -260,6 +261,61 @@ class NovelReadingCacheTest {
             assertEquals("chapters/c13.xhtml", JSONObject(later.locator!!).getString("href"))
             assertEquals(9L, requireNotNull(repo.dao.state(NovelRepository.stateId(scope, "work"))).revision)
             assertEquals(listOf("GET works/work/open", "GET works/work/open"), service.requests.toList())
+        }
+    }
+
+    @Test fun missingPendingChapterRepairsTheExactVersionWithoutAdoptingCloudProgress() = runBlocking {
+        Service(total = 20, sparse = true).use { service ->
+            val repo = repository(service)
+            val library = LibraryRepository(RuntimeEnvironment.getApplication())
+            val scope = novelScope(service.c)
+            service.cached += 6 // The v2 chapter body already exists on the service.
+            val old = repo.cache.window(service.c, "work", "v2", 6, 1)
+            val elsewhere = repo.cache.window(service.c, "work", "v1", 2, 1)
+            val saved = remote(6, 7).put("version_id", "v2").put("asset_id", old.asset.id).put("ratio", .72)
+                .put("anchor", JSONObject().put("text_v1", JSONObject().put("offset", 2).put("text_hash", "a".repeat(64))))
+            val initial = NovelReadingStateEntity(NovelRepository.stateId(scope, "work"), scope, "work", "device",
+                revision = 7, localSequence = 1, localPosition = saved.toString())
+            repo.dao.putState(initial)
+            library.localFile(old.asset).writeText("damaged")
+            service.remotePosition = remote(2, 8)
+            service.requests.clear()
+            assertNull(repo.resumeCached(elsewhere.publication))
+            assertEquals(elsewhere.asset.id, repo.resumeCached(elsewhere.publication, pinVersion = true)?.asset?.id)
+            LibraryResources.offlineOnly = true
+            try {
+                assertTrue(runCatching { repo.prepare(service.c, "work") }.exceptionOrNull()?.message.orEmpty().contains("联网恢复"))
+                assertTrue(service.requests.isEmpty())
+                assertEquals(initial, repo.dao.state(initial.id))
+            } finally { LibraryResources.offlineOnly = false }
+            val prepared = repo.prepare(service.c, "work")
+            val locator = JSONObject(prepared.locator!!)
+            assertEquals("chapters/c6.xhtml", locator.getString("href"))
+            assertEquals(.72, locator.getJSONObject("locations").getDouble("progression"), 1e-6)
+            assertEquals(2, locator.getJSONObject("native_text").getInt("offset"))
+            assertEquals("v2", repo.dao.publication(prepared.asset.id)?.versionId)
+            assertFalse(service.requests.any { it.endsWith("/open") || it.contains("progress/") })
+            assertEquals(initial, repo.dao.state(initial.id))
+            assertTrue(repo.sync())
+            assertEquals(7L, JSONObject(service.progressBodies.single()).getLong("expected_revision"))
+            val conflict = requireNotNull(repo.dao.state(initial.id))
+            assertTrue(conflict.conflictJson.isNotBlank())
+            service.requests.clear()
+            assertEquals(prepared.locator, repo.prepare(service.c, "work").locator)
+            assertTrue(service.requests.isEmpty())
+            assertEquals(conflict, repo.dao.state(initial.id))
+        }
+    }
+
+    @Test fun explicitVersionRejectsAChangedServerSelectionBeforeDownloadingOrSeedingProgress() = runBlocking {
+        Service().use { service ->
+            service.openingVersion = "v1"
+            service.remotePosition = remote(2, 8)
+            val repo = repository(service)
+            val failure = runCatching { repo.prepare(service.c, "work", "v2") }.exceptionOrNull()
+            assertTrue(failure is IllegalArgumentException)
+            assertEquals(listOf("GET works/work/open"), service.requests.toList())
+            assertNull(repo.dao.state(NovelRepository.stateId(novelScope(service.c), "work")))
         }
     }
 

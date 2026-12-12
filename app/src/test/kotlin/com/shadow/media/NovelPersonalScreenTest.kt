@@ -26,6 +26,7 @@ class NovelPersonalScreenTest {
     @get:Rule val compose = createMediaComposeRule()
     private val requests = CopyOnWriteArrayList<RecordedRequest>()
     private val server = MockWebServer()
+    private var runningElsewhere = false
     private var failFirstCheck = false
     private var opened = ""
     private var location: List<String?> = emptyList()
@@ -43,7 +44,9 @@ class NovelPersonalScreenTest {
                     "reading-calendar" -> """{"summary":{"active_days":1,"chapters":2,"works":1,"longest_streak":1},
                         "days":[{"day":7,"chapters":2}],"items":[{"work_id":"w","version_id":"v","chapter_id":"c",
                         "title":"山海来信","chapter_title":"旧雨","day":7,"last":1796654401.125}],"total":1}"""
-                    "updates" -> """{"counts":{"all":1,"new":1,"issues":1},"items":[{
+                    "updates" -> if (runningElsewhere) """{"items":[{"work_id":"w","title":"山海来信",
+                        "binding_id":"binding","status":"running","active_job_id":"j1"}],"total":1}"""
+                    else """{"counts":{"all":1,"new":1,"issues":1},"items":[{
                         "work_id":"w","version_id":"s2","first_new_chapter_id":"c4","title":"山海来信","source":"小书房",
                         "author":"行舟","latest_chapter_title":"远方","binding_id":"binding","update_count":3,"status":"truncated"}],"total":1}"""
                     "reading" -> if (url.queryParameter("kind") == "notes") """{"note_total":1,"reaction_total":100,
@@ -116,6 +119,15 @@ class NovelPersonalScreenTest {
         waitText("已检查追更")
         assertEquals("/api/v1/bindings/binding/refresh", requests.single { it.method == "POST" }.path)
         assertTrue(requests.any { it.path!!.startsWith("/api/v1/jobs/j1") })
+    }
+
+    @Test fun reopeningFollowsTheActiveJobFromAnotherDeviceWithoutResubmission() {
+        runningElsewhere = true
+        launch("updates")
+        compose.onNodeWithText("查看检查结果").performClick()
+        waitText("已检查追更")
+        assertTrue(requests.all { it.method == "GET" })
+        assertEquals(1, requests.count { it.path!!.startsWith("/api/v1/jobs/j1?include_payload=false") })
     }
 
     @Test fun retryAfterPollingErrorChecksTheOriginalJobInsteadOfSubmittingAgain() {

@@ -25,6 +25,7 @@ data class MusicRow(@Embedded val asset: LibraryAssetEntity,
     val albumArtist: String, val disc: Int, val track: Int, val durationMs: Long, val folder: String, val lyrics: String,
     val playlistEntryId: String? = null)
 data class MusicGroup(val key: String, val title: String, val count: Int)
+data class MusicPlaylistEditRow(val entryId: String, val title: String?, val artist: String?, val album: String?)
 
 // Player metadata deliberately excludes lyrics, playback URIs and account-specific catalog fields.
 data class AudioQueueSource(
@@ -104,12 +105,48 @@ interface MusicDao {
     @Upsert suspend fun putPlaylist(playlist: MusicPlaylistEntity)
     @Query("DELETE FROM music_playlists WHERE id = :id") suspend fun deletePlaylist(id: String)
     @Query("SELECT * FROM music_playlist_entries WHERE playlistId = :id ORDER BY ordinal, entryId") suspend fun entries(id: String): List<MusicPlaylistEntryEntity>
-    @Insert suspend fun insertEntry(entry: MusicPlaylistEntryEntity)
+    // Unlike the playback queue, editing must retain missing entries so they can be removed.
+    @Query("""SELECT e.entryId, a.title, t.artist, t.album
+        FROM music_playlist_entries e
+        LEFT JOIN library_assets a ON a.id = e.assetId AND a.kind = 'MUSIC'
+        LEFT JOIN music_tracks t ON t.assetId = a.id
+        WHERE e.playlistId = :playlist ORDER BY e.ordinal, e.entryId""")
+    fun playlistEditor(playlist: String): PagingSource<Int, MusicPlaylistEditRow>
+    @Insert suspend fun insertEntries(entries: List<MusicPlaylistEntryEntity>)
+    @Query("SELECT MAX(ordinal) FROM music_playlist_entries WHERE playlistId = :playlist")
+    suspend fun lastOrdinal(playlist: String): Int?
     @Query("DELETE FROM music_playlist_entries WHERE entryId = :id") suspend fun deleteEntry(id: String)
     @Query("UPDATE music_playlist_entries SET ordinal = :ordinal WHERE entryId = :id") suspend fun moveEntry(id: String, ordinal: Int)
     @Transaction suspend fun append(playlist: String, assets: List<String>) {
-        val offset = (entries(playlist).maxOfOrNull { it.ordinal } ?: -1) + 1
-        assets.forEachIndexed { index, id -> insertEntry(MusicPlaylistEntryEntity(java.util.UUID.randomUUID().toString(), playlist, id, offset + index)) }
+        if (assets.isEmpty()) return
+        val offset = (lastOrdinal(playlist) ?: -1) + 1
+        insertEntries(assets.mapIndexed { index, id ->
+            MusicPlaylistEntryEntity(java.util.UUID.randomUUID().toString(), playlist, id, offset + index)
+        })
+    }
+    @Transaction suspend fun createWithSong(playlist: MusicPlaylistEntity, assetId: String) {
+        putPlaylist(playlist)
+        append(playlist.id, listOf(assetId))
+    }
+
+    @Query("SELECT ordinal FROM music_playlist_entries WHERE playlistId = :playlist AND entryId = :entry")
+    suspend fun entryOrdinal(playlist: String, entry: String): Int?
+    @Query("""SELECT ordinal FROM music_playlist_entries WHERE playlistId = :playlist
+        ORDER BY ordinal, entryId LIMIT 1 OFFSET :position""")
+    suspend fun ordinalAt(playlist: String, position: Int): Int?
+    @Query("""UPDATE music_playlist_entries SET ordinal = CASE
+        WHEN entryId = :entry THEN :destination
+        WHEN :origin < :destination THEN ordinal - 1 ELSE ordinal + 1 END
+        WHERE playlistId = :playlist AND ordinal BETWEEN MIN(:origin, :destination) AND MAX(:origin, :destination)""")
+    suspend fun shiftRange(playlist: String, entry: String, origin: Int, destination: Int)
+
+    /** Positions are zero-based. Deletions can leave holes in ordinals, so resolve both inside Room. */
+    @Transaction suspend fun moveToPosition(playlist: String, entry: String, position: Int): Boolean {
+        if (position < 0) return false
+        val origin = entryOrdinal(playlist, entry) ?: return false
+        val destination = ordinalAt(playlist, position) ?: return false
+        if (origin != destination) shiftRange(playlist, entry, origin, destination)
+        return true
     }
     @Transaction suspend fun reorder(playlist: String, ids: List<String>) {
         require(ids.toSet() == entries(playlist).map { it.entryId }.toSet() && ids.size == ids.toSet().size)

@@ -232,12 +232,13 @@ class NovelModuleNavigationTest {
         assertTrue(fourth.top > first.bottom)
         compose.onNodeWithText("最近收录").performClick()
         compose.onNodeWithText("最近阅读").performClick()
-        compose.waitUntil(15_000) { requests.any { it.contains("sort=last_read") } }
-        val before = requests.count { it.contains("sort=last_read") }
+        fun sortedShelves() = requests.count { it.contains("/works?") && it.contains("view=shelf") && it.contains("sort=last_read") }
+        compose.waitUntil(15_000) { sortedShelves() > 0 }
+        val before = sortedShelves()
         compose.runOnIdle { visible = false }; compose.waitForIdle()
         compose.runOnIdle { visible = true }
-        compose.waitUntil(15_000) { requests.count { it.contains("sort=last_read") } > before }
         waitText("山海来信")
+        assertTrue("Reopening must request the persisted shelf sort. Requests: $requests", sortedShelves() > before)
         compose.onNodeWithText("最近阅读").assertIsDisplayed()
         screenshot("shelf-three-columns-persistent-sort")
     }

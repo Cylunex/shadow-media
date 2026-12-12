@@ -14,22 +14,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 /** Reading stays one tap away; secondary actions do not consume a row below every book. */
 @Composable internal fun NovelShelfItem(
     work: JSONObject, grid: Boolean, enabled: Boolean, onDetail: () -> Unit, onRead: (() -> Unit)?,
     onManage: (() -> Unit)? = null, onUpdates: (() -> Unit)? = null,
     showReadingInfo: Boolean = false, showActions: Boolean = true,
+    position: JSONObject? = work.optJSONObject("progress"),
 ) {
     var menu by remember(work.optString("id")) { mutableStateOf(false) }
     var information by remember(work.optString("id")) { mutableStateOf(false) }
     val title = work.optString("title")
     val updates = work.optInt("update_count")
-    val progress = work.optJSONObject("progress")?.optDouble("ratio", 0.0)?.takeIf { it.isFinite() }
-    val chapter = work.optString("last_chapter_title")
+    val progress = position?.optDouble("ratio", 0.0)?.takeIf { it.isFinite() }
+    val chapter = work.titleAtProgress(position).orEmpty()
     val reading = when {
         chapter.isNotBlank() -> "读至 $chapter"
-        progress != null -> "本章已读 ${(progress.coerceIn(0.0, 1.0) * 100).toInt()}%"
+        progress != null -> "本章已读 ${(progress.coerceIn(0.0, 1.0) * 100).roundToInt()}%"
         !novelCanRead(work) -> "仅资料"
         else -> "未开始阅读"
     }
@@ -83,7 +85,7 @@ import org.json.JSONObject
     if (information) AlertDialog(onDismissRequest = { information = false }, title = { Text(title) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(reading)
-            NovelShelfReadingSummary(work, showLastChapter = false)
+            NovelShelfReadingSummary(work, showLastChapter = false, progress = position)
         }
     }, confirmButton = { TextButton(onClick = { information = false }) { Text("关闭") } })
 }

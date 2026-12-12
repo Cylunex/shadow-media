@@ -472,9 +472,9 @@ class MainViewModel(
         val provider = requireNotNull(providerRegistry.provider(key.providerId)) { "请在此设备连接相同来源" }
         if (provider is MdcMediaProvider) {
             val work = key.copy(itemId = key.itemId.substringBefore(":version:"))
-            val version = key.itemId.substringAfter(":version:", "")
-            val plan = provider.plan(work, online = version.isNotBlank())
-            val source = if (version.isBlank()) null else requireNotNull(selectMdcRecoverySource(plan, version, "")) {
+            val version = key.mdcVersionId()
+            val plan = provider.plan(work, versionId = version)
+            val source = if (version == null) null else requireNotNull(selectMdcRecoverySource(plan, version, "")) {
                 "原版本已不可用"
             }
             playMdc(provider, work, plan, source, position, attempt)
@@ -537,9 +537,7 @@ class MainViewModel(
         val plan = preparedPlan ?: provider.plan(key)
         val target = plan.optJSONObject("emby")
         if (target == null) {
-            val sources = plan.optJSONArray("sources")
-            val source = chosenSource ?: sources?.optJSONObject(0)
-                ?: error("暂无已确认的播放线路，可在作品详情关联 Emby")
+            val source = chosenSource ?: plan.defaultMdcSource()
             val sourceId = source.optString("version_id").takeUnless { it.isBlank() || it == "null" }
                 ?: error("播放线路缺少稳定版本身份")
             val item = provider.detail(key).item
@@ -868,10 +866,10 @@ class MainViewModel(
                 update { copy(isLoading = true, errorMessage = null) }
                 try {
                     val workId = item.key.itemId.substringBefore(":version:")
-                    val versionId = item.key.itemId.substringAfter(":version:", "")
+                    val versionId = item.key.mdcVersionId()
                     val key = MediaKey(provider.descriptor.id, workId)
-                    val plan = provider.plan(key, online = versionId.isNotBlank())
-                    val source = if (versionId.isBlank()) null else requireNotNull(
+                    val plan = provider.plan(key, versionId = versionId)
+                    val source = if (versionId == null) null else requireNotNull(
                         selectMdcRecoverySource(plan, versionId, ""),
                     ) { "该版本已不可用，可从作品详情选择其他版本" }
                     ensureActive()
@@ -1660,7 +1658,7 @@ class MainViewModel(
             playbackRequest?.cancel()
             playbackRequest = viewModelScope.launch {
                 try {
-                    val plan = mdc.provider.plan(mdc.key, online = true)
+                    val plan = mdc.provider.plan(mdc.key, versionId = mdc.versionId)
                     val source = requireNotNull(selectMdcRecoverySource(plan, mdc.versionId, mdc.sourceId)) {
                         "此版本已无可用线路"
                     }

@@ -4,8 +4,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.shadow.media.model.UnifiedMediaItem
@@ -17,7 +20,9 @@ import org.json.JSONObject
 @Composable
 internal fun MdcSourceDialog(
     choice: MdcWorkPlan, progress: List<MdcVersionProgress>, busy: Boolean, error: String?,
-    onClose: () -> Unit, onSearch: () -> Unit, onPlay: (JSONObject, Long?) -> Unit,
+    onClose: () -> Unit, onSearch: () -> Unit,
+    onBrowse: (() -> Unit)? = null, onShare: ((String, Long) -> Unit)? = null,
+    onPlay: (JSONObject, Long?) -> Unit,
 ) {
     val records = remember(progress) { progress.associateBy { it.version } }
     AlertDialog(
@@ -25,14 +30,22 @@ internal fun MdcSourceDialog(
         title = { Text("在线版本与线路") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (choice.versionMissing) Text("上次观看的版本已不可用，其他版本会使用各自的观看记录。")
-                if (choice.needsVersionSupport) Text("MDC 返回的线路缺少版本标识，请更新 MDC 服务后重试。")
-                else if (choice.sources.isEmpty()) Text("暂无可直接播放的在线线路")
+                when {
+                    choice.needsVersionSupport -> Text("MDC 返回的线路缺少版本标识，请更新 MDC 服务后重试。")
+                    choice.versionMissing -> {
+                        Text("上次观看的版本暂不可用，其他版本会使用各自的观看记录。")
+                        if (choice.sources.isEmpty() && onBrowse != null) {
+                            OutlinedButton(enabled = !busy, onClick = onBrowse) { Text("查找其他版本") }
+                        }
+                    }
+                    choice.sources.isEmpty() -> Text("暂无可直接播放的在线线路")
+                }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 LazyColumn(Modifier.heightIn(max = 420.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     itemsIndexed(choice.sources) { index, source ->
-                        val record = records[source.getString("version_id")]
+                        val version = source.getString("version_id")
+                        val record = records[version]
                         val label = source.optString("label").takeUnless { it.isBlank() || it == "null" }
                             ?: "线路 ${index + 1}"
                         val format = when (source.optString("mime_type").lowercase()) {
@@ -49,11 +62,18 @@ internal fun MdcSourceDialog(
                         }
                         OutlinedCard(onClick = { onPlay(source, record?.positionMs) }, enabled = !busy,
                             modifier = Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(label, style = MaterialTheme.typography.titleSmall)
-                                Text(listOfNotNull(format, action).joinToString(" · "), color = MaterialTheme.colorScheme.primary)
-                                if (record != null && !record.completed) {
-                                    TextButton(enabled = !busy, onClick = { onPlay(source, 0L) }) { Text("从头播放") }
+                            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(label, style = MaterialTheme.typography.titleSmall)
+                                    Text(listOfNotNull(format, action).joinToString(" · "), color = MaterialTheme.colorScheme.primary)
+                                    if (record != null && !record.completed) {
+                                        TextButton(enabled = !busy, onClick = { onPlay(source, 0L) }) { Text("从头播放") }
+                                    }
+                                }
+                                if (onShare != null) IconButton(enabled = !busy, onClick = {
+                                    onShare(version, record?.positionMs ?: 0L)
+                                }) {
+                                    Icon(Icons.Rounded.Share, "分享 $label 的播放接力链接")
                                 }
                             }
                         }

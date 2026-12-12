@@ -38,7 +38,7 @@ internal class MdcTvBoxProvider(val mdc: MdcMediaProvider) : MediaProvider {
 
     private var features: Set<String>? = null
 
-    private suspend fun features(): Set<String> {
+    internal suspend fun features(): Set<String> {
         features?.let { return it }
         val values = mdc.api("capabilities").getJSONArray("features")
         return (0 until values.length()).map { values.optString(it) }.toSet().also { features = it }

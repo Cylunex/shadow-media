@@ -173,12 +173,7 @@ internal fun serialLabel(value: String) = when (value) { "completed" -> "完结"
                 }
             }
         }
-        val lastChapter = progress?.let { position ->
-            val remote = work.optJSONObject("progress")
-            work.novelId("last_chapter_title")?.takeIf {
-                position.novelId("chapter_id") == remote?.novelId("chapter_id") && position.novelId("version_id") == remote?.novelId("version_id")
-            } ?: position.optJSONObject("anchor")?.optJSONObject("media_locator")?.novelId("title")
-        }
+        val lastChapter = work.titleAtProgress(progress)
         if (progress != null) {
             val ratio = progress.optDouble("ratio", Double.NaN).takeIf { it.isFinite() && it in 0.0..1.0 }
             Text(listOfNotNull(lastChapter?.let { "读至 $it" } ?: "已保存阅读位置", ratio?.let { "本章 ${(it * 100).roundToInt()}%" }).joinToString(" · "),

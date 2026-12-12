@@ -12,6 +12,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
 import com.shadow.media.library.NovelQuery
+import com.shadow.media.database.NovelReadingStateEntity
+import com.shadow.media.library.CatalogConnection
+import com.shadow.media.library.CatalogKind
+import com.shadow.media.library.NovelRepository
+import com.shadow.media.library.novelScope
+import kotlinx.coroutines.runBlocking
 import com.shadow.media.library.novelObjects
 import com.shadow.media.ui.theme.ShadowMediaTheme
 import com.shadow.media.library.NovelDiscoveryQuery
@@ -34,6 +40,44 @@ class NovelLibraryViewsTest {
     private fun book(id: String, title: String) = JSONObject().put("id", id).put("title", title).put("author", "行舟")
         .put("description", "沿着旧日留下的来信，寻找群山背后的灯火。").put("serial_status", "ongoing")
         .put("availability", JSONArray().put("online")).put("update_count", 8).put("progress", JSONObject().put("ratio", .42))
+
+    @Test fun recentShelfAndHistoryCardsFollowUnsentAndAcknowledgedPositionsWithoutMixingVersions() {
+        val connection = CatalogConnection(name = "示例书库", kind = CatalogKind.OPDS, url = "https://example.com/novel/")
+        val scope = novelScope(connection)
+        val repo = NovelRepository(compose.activity, connectionLoader = { listOf(connection) })
+        val work = book("book", "山海来信").put("last_chapter_title", "云端旧章")
+            .put("progress", JSONObject("""{"revision":7,"version_id":"v1","chapter_id":"old","ratio":0.2,"anchor":{"quote":"旧段落"}}"""))
+        val data = JSONObject().put("total", 1).put("items", JSONArray().put(work))
+        val local = NovelReadingStateEntity(NovelRepository.stateId(scope, "book"), scope, "book", "client", revision = 7,
+            localSequence = 1, localPosition = """{"version_id":"v2","chapter_id":"new","ratio":0.72,
+                "anchor":{"media_locator":{"title":"本机新章","text":{"after":"风从海面吹来。"}}}}""")
+        runBlocking { repo.dao.putState(local) }
+        var view by mutableStateOf("shelf")
+        compose.setContent { CompositionLocalProvider(LocalNovelArtwork provides NovelArtwork(repo, connection)) {
+            ShadowMediaTheme { Surface { Column(Modifier.fillMaxSize()) {
+                NovelContinueCard(work, true, {}, {})
+                Box(Modifier.weight(1f)) {
+                    NovelWorksPage(view, NovelQuery(view = view), "", JSONObject(), data, false, {}, {}, {}, {}, {}, {}, {})
+                }
+            } } }
+        } }
+        fun waitText(text: String) = compose.waitUntil(6_000) { compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
+        waitText("读至 本机新章")
+        waitText("本章已读 72%")
+        compose.onNodeWithText("看看上次读到哪里").performClick()
+        compose.onNodeWithText("风从海面吹来。").assertIsDisplayed()
+        compose.onNodeWithText("旧段落").assertDoesNotExist()
+        compose.runOnIdle { view = "history" }
+        runBlocking { repo.dao.putState(local.copy(revision = 8, acknowledgedSequence = 1)) }
+        waitText("读至 本机新章")
+        compose.onNodeWithText("本机新章").assertIsDisplayed()
+        // A newer server card must become visible after the pending write is resolved.
+        runBlocking { repo.dao.putState(local.copy(revision = 6, acknowledgedSequence = 1)) }
+        waitText("读至 云端旧章")
+        waitText("本章已读 20%")
+        compose.onNodeWithText("风从海面吹来。").assertDoesNotExist()
+        assertEquals("old", work.getJSONObject("progress").getString("chapter_id"))
+    }
     private fun screenshot(name: String) {
         System.getenv("NATIVE_READER_SCREENSHOTS")?.let { folder ->
             val bitmap = compose.runOnIdle { val view = compose.activity.window.decorView

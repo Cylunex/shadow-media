@@ -26,6 +26,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 import com.shadow.media.library.*
+import kotlin.math.roundToInt
 import org.json.JSONObject
 
 @Composable internal fun NovelSearchField(value: String, onValue: (String) -> Unit, enabled: Boolean, onSearch: () -> Unit, placeholder: String = "搜索书名、作者或题材", onClear: (() -> Unit)? = null) {
@@ -40,7 +41,7 @@ import org.json.JSONObject
 }
 
 @Composable internal fun NovelContinueCard(work: JSONObject, enabled: Boolean, onRead: () -> Unit, onDetail: () -> Unit) {
-    val progress = work.optJSONObject("progress")
+    val progress = visibleNovelProgress(work)
     val ratio = progress?.optDouble("ratio", 0.0)?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)?.toFloat() ?: 0f
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer), shape = RoundedCornerShape(24.dp)) {
         Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -48,15 +49,17 @@ import org.json.JSONObject
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("接着上次读", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
                 Text(work.optString("title"), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onPrimaryContainer)
-                work.novelId("last_chapter_title")?.let { Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                var expanded by remember { mutableStateOf(false) }
-                val quote = progress?.optJSONObject("anchor")?.optString("quote").orEmpty()
+                work.titleAtProgress(progress)?.let { Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                val anchor = progress?.optJSONObject("anchor")
+                val quote = anchor?.novelId("quote")
+                    ?: anchor?.optJSONObject("media_locator")?.optJSONObject("text")?.novelId("after").orEmpty()
+                var expanded by remember(quote) { mutableStateOf(false) }
                 if (quote.isNotBlank()) {
                     TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起上次片段" else "看看上次读到哪里") }
                     if (expanded) Text(quote, maxLines = 4, style = MaterialTheme.typography.bodySmall)
                 }
                 if (progress != null) {
-                    Text("本章已读 ${(ratio * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                    Text("本章已读 ${(ratio * 100).roundToInt()}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
                     LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.primary, trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = .12f))
                 }
                 FlowRow {
@@ -241,6 +244,7 @@ internal fun novelSortOptions(view: String): List<Pair<String, String>> = buildL
             val detail = { if (managing) select(id) else onWork(id) }
             if (grid || view in setOf("shelf", "history")) {
                 NovelShelfItem(work, grid, !busy, detail, read,
+                    position = if (isShelf || view == "history") visibleNovelProgress(work) else work.optJSONObject("progress"),
                     onManage = if (!managing && onBulk != null) ({ selected = setOf(id); actions = true }) else null,
                     onUpdates = if (!managing && view != "trash" && onUpdates != null) ({ onUpdates(id) }) else null,
                     showReadingInfo = !managing && isShelf, showActions = !managing && view != "trash")

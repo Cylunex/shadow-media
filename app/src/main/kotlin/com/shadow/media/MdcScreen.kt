@@ -49,6 +49,9 @@ private fun MdcCatalogState.Browse(
     var actorSort by rememberSaveable(selected) { mutableStateOf("works") }
     var mode by rememberSaveable(selected) { mutableStateOf("works") }
     var selectedPlaylist by rememberSaveable(selected) { mutableStateOf("") }
+    var directoryText by rememberSaveable(selected) { mutableStateOf("") }
+    var memberText by rememberSaveable(selected, selectedPlaylist) { mutableStateOf("") }
+    var saveRules by remember(selected) { mutableStateOf<MdcWorkQuery?>(null) }
     var expandedFilters by rememberSaveable(selected) { mutableStateOf(false) }
     val context = LocalContext.current.applicationContext
     val preferences = remember(context) { context.getSharedPreferences("mdc_display", 0) }
@@ -65,16 +68,25 @@ private fun MdcCatalogState.Browse(
     var allowHttp by remember { mutableStateOf(false) }
     val connection = connections.singleOrNull { it.id == selected }
     val provider = remember(connection) { connection?.let(viewModel::mdcProvider) }
+    val shared = connection?.takeIf { it.isSharedMdc() }
+    val spaceKey = shared?.let { "playlist_space:${it.id}:${it.username}" }
+    var space by remember(spaceKey) { mutableStateOf(spaceKey?.let { preferences.getString(it, "") }.orEmpty()) }
+    val playlistProvider = remember(provider, space) { provider?.forPlaylistSpace(space) }
+    val playlistShelf = remember(playlistProvider) {
+        if (playlistProvider == null) MdcPlaylistShelf() else playlistShelfFor(playlistProvider.connection.username)
+    }
     val tvbox = remember(provider) { provider?.let(::MdcTvBoxProvider) }
     var showTvBox by rememberSaveable { mutableStateOf(false) }
-    var supportsTvBox by remember(tvbox) { mutableStateOf(false) }
+    var features by remember(tvbox) { mutableStateOf<Set<String>?>(null) }
     LaunchedEffect(tvbox) {
         if (tvbox != null) {
-            try { supportsTvBox = tvbox.supported() }
+            features = try { tvbox.features() }
             catch (e: CancellationException) { throw e }
-            catch (_: Exception) { supportsTvBox = false }
+            catch (_: Exception) { emptySet() }
         }
     }
+    val supportsTvBox = "tvbox_v1" in features.orEmpty()
+    val modernLists = "playlist_pages_v1" in features.orEmpty()
     val worksScroll = key(selected) { rememberLazyGridState() }
     val peopleScroll = key(selected) { rememberLazyGridState() }
     val actorScroll = key(selected, selection.actor) { rememberLazyGridState() }
@@ -110,7 +122,6 @@ private fun MdcCatalogState.Browse(
         val p = provider ?: return
         val requestedWork = workId
         val requestedMode = mode
-        val requestedPlaylist = selectedPlaylist
         job = scope.launch {
             previous?.join()
             busy = true; error = null
@@ -119,20 +130,9 @@ private fun MdcCatalogState.Browse(
                     val work = p.detail(com.shadow.media.model.MediaKey(p.descriptor.id, requestedWork)).item
                     ensureActive()
                     val card = rows.firstOrNull { it.key == work.key }
-                    detail = work.copy(year = work.year ?: card?.year, rating = work.rating ?: card?.rating)
-                } else if (requestedMode == "playlists") {
-                    if (requestedPlaylist.isBlank() || !playlistsLoaded) {
-                        val result = p.playlists()
-                        ensureActive()
-                        playlists = result
-                        playlistsLoaded = true
-                    }
-                    if (requestedPlaylist.isNotBlank()) {
-                        val result = p.playlistWorks(requestedPlaylist)
-                        ensureActive()
-                        playlistWorks = result
-                        loadedPlaylist = requestedPlaylist
-                    }
+                        ?: playlistShelf.page?.rows?.firstOrNull { it.key == work.key }
+                    detail = work.copy(year = work.year ?: card?.year, rating = work.rating ?: card?.rating,
+                        ratingMax = if (work.rating == null) card?.ratingMax else work.ratingMax)
                 } else if (requestedMode == "works") loadWorks(p, search, next)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { error = e.message ?: "片库请求失败" }
@@ -150,7 +150,6 @@ private fun MdcCatalogState.Browse(
         error = null
         when {
             workId != null -> load()
-            mode == "playlists" -> if (!playlistsLoaded || selectedPlaylist.isNotBlank() && selectedPlaylist != loadedPlaylist) load()
             mode == "works" && loadedQuery != search -> {
                 if (search.text.isNotBlank() && search.text != loadedQuery?.text) delay(300)
                 if (loadedQuery != search && job?.isActive != true) load()
@@ -200,13 +199,21 @@ private fun MdcCatalogState.Browse(
         }
     }
     BackHandler { back() }
+    if (playlistProvider != null) saveRules?.let { rules ->
+        MdcNewPlaylistDialog(playlistProvider, rules = rules, dismiss = { saveRules = null }) { saved ->
+            saveRules = null
+            playlistShelf.invalidate(saved.id)
+            android.widget.Toast.makeText(context, "已保存到我的片单 · ${saved.name}", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+    val layoutToggle = mode == "works" || mode == "playlists" && selectedPlaylist.isNotBlank() && modernLists
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         TopAppBar(title = { Text(detail?.title ?: connection?.takeUnless { it.isSharedMdc() }?.name ?: "Shadow MDC", maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
             navigationIcon = { TextButton(onClick = ::back) { Text("返回") } },
             actions = { if (connection == null) TextButton(onClick = {
                 editingConnection = null; name = ""; url = ""; token = ""; preferenceSpace = ""; includeInSearch = false; allowHttp = false; editor = true
             }) { Text("添加来源") }
-            else if (mode == "works" && workId == null) TextButton(onClick = {
+            else if (layoutToggle && workId == null) TextButton(onClick = {
                 listLayout = !listLayout
                 preferences.edit { putBoolean("list_layout", listLayout) }
             }) { Text(if (listLayout) "海报视图" else "列表视图") } })
@@ -226,7 +233,23 @@ private fun MdcCatalogState.Browse(
             }
         }
         val list = mode == "works" && listLayout && connection != null && workId == null
-        LazyVerticalGrid(if (list) GridCells.Fixed(1) else GridCells.Adaptive(136.dp), state = if (workId == null) libraryScroll else detailScroll, contentPadding = PaddingValues(16.dp),
+        if (mode == "playlists" && playlistProvider != null && workId == null) {
+            if (features == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            else key(playlistShelf) { MdcPlaylistPanel(playlistProvider, playlistShelf, modernLists, selectedPlaylist,
+                if (selectedPlaylist.isBlank()) directoryText else memberText,
+                changeText = { if (selectedPlaylist.isBlank()) directoryText = it else memberText = it },
+                select = { selectedPlaylist = it }, scroll = libraryScroll, loader = loader, list = listLayout,
+                spaceAction = {
+                    if (spaceKey != null) MdcPlaylistSpace(space) { next ->
+                        preferences.edit { if (next.isEmpty()) remove(spaceKey) else putString(spaceKey, next) }
+                        directoryText = ""
+                        space = next
+                        scope.launch { playlistsScroll.scrollToItem(0) }
+                    }
+                },
+                open = { detail = null; workId = it })
+            }
+        } else LazyVerticalGrid(if (list) GridCells.Fixed(1) else GridCells.Adaptive(136.dp), state = if (workId == null) libraryScroll else detailScroll, contentPadding = PaddingValues(16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (connection == null) {
                 discoveryError?.let { message -> item(span = { GridItemSpan(maxLineSpan) }) {
@@ -254,7 +277,9 @@ private fun MdcCatalogState.Browse(
                 val work = detail
                 if (work != null && provider != null) {
                     item(key = work.key.stableId, span = { GridItemSpan(maxLineSpan) }) {
-                        MdcWorkDetail(viewModel, provider, work, loader) { filters ->
+                        MdcWorkDetail(viewModel, provider, work, loader, playlistAction = {
+                            if (modernLists && playlistProvider != null) MdcPlaylistAction(playlistProvider, work.key.itemId, playlistShelf)
+                        }) { filters ->
                             selection = filters
                             query = ""
                             mode = "works"
@@ -285,18 +310,6 @@ private fun MdcCatalogState.Browse(
                                     Text("没有匹配的演员，试试姓名或别名")
                                 }
                             }
-                            "playlists" -> {
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    val current = playlists.find { it.id == selectedPlaylist }
-                                    Text(current?.name ?: "我的片单", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                                    if (selectedPlaylist.isNotBlank()) TextButton(onClick = { selectedPlaylist = "" }) { Text("所有片单") }
-                                    TextButton(enabled = !busy, onClick = { load() }) { Text("刷新") }
-                                }
-                                if (!busy && error == null) {
-                                    if (selectedPlaylist.isBlank() && playlistsLoaded && playlists.isEmpty()) Text("暂无片单")
-                                    if (selectedPlaylist == loadedPlaylist && playlistWorks.isEmpty()) Text("这份片单暂无作品")
-                                }
-                            }
                             else -> {
                                 if (selection.actor.isNotBlank()) {
                                     val profile = actorProfile?.takeIf { it.optString("id") == selection.actor }
@@ -314,7 +327,9 @@ private fun MdcCatalogState.Browse(
                                 MdcSearchField(query, "片名、番号、演员、片商", { query = it }) { load() }
                                 MdcWorkControls(selection, facetData, rows.size, total, expandedFilters,
                                     toggle = { expandedFilters = !expandedFilters }, change = { selection = it },
-                                    clear = { selection = MdcFilters(); query = "" })
+                                    clear = { selection = MdcFilters(); query = "" },
+                                    save = if (modernLists && (expandedFilters || search.text.isNotEmpty() ||
+                                            selection != MdcFilters())) ({ saveRules = search }) else null)
                                 if (expandedFilters) {
                                     when {
                                         facetError != null -> TextButton(onClick = { loadFacets(provider, search) }) { Text("筛选统计暂不可用 · 重试") }
@@ -335,25 +350,6 @@ private fun MdcCatalogState.Browse(
                     }
                 }
                 when (mode) {
-                    "playlists" -> {
-                        if (selectedPlaylist.isBlank()) {
-                            items(playlists, key = { "playlist:" + it.id }) { playlist ->
-                                Card(onClick = { selectedPlaylist = playlist.id }) {
-                                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(playlist.name, style = MaterialTheme.typography.titleMedium)
-                                        Text("${playlist.workCount} 部作品", color = MaterialTheme.colorScheme.primary)
-                                    }
-                                }
-                            }
-                        } else if (loadedPlaylist == selectedPlaylist) {
-                            itemsIndexed(playlistWorks, key = { _, item -> "playlist-work:" + item.first },
-                                span = { _, _ -> GridItemSpan(maxLineSpan) }) { index, work ->
-                                Card(onClick = { workId = work.first; detail = null }, modifier = Modifier.fillMaxWidth()) {
-                                    Text("${index + 1}  ·  ${work.second}", Modifier.padding(16.dp))
-                                }
-                            }
-                        }
-                    }
                     "actors" -> {
                         items(people, key = { "actor:" + it.id }) { person ->
                             MdcActorCard(person, loader) {

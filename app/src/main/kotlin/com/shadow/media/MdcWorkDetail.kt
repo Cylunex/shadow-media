@@ -30,7 +30,7 @@ import org.json.JSONObject
 @Composable
 internal fun MdcWorkDetail(
     viewModel: MainViewModel, provider: MdcMediaProvider, work: UnifiedMediaItem,
-    loader: MdcImageLoader?, select: (MdcFilters) -> Unit,
+    loader: MdcImageLoader?, playlistAction: @Composable () -> Unit = {}, select: (MdcFilters) -> Unit,
 ) = key(provider, work.key) {
     val records by remember(viewModel, work.key) { viewModel.episodeHistory(work.key.mdcHistoryPrefix()) }
         .collectAsStateWithLifecycle(initialValue = emptyList())
@@ -51,6 +51,7 @@ internal fun MdcWorkDetail(
                 }
             }
             if (!wide) MdcPlaybackControls(viewModel, provider, work, progress)
+            playlistAction()
             MdcRelatedFilters(provider, work, select)
             work.overview?.takeIf { it.isNotBlank() }?.let { text ->
                 Text("剧情简介", style = MaterialTheme.typography.titleMedium)
@@ -86,7 +87,7 @@ private fun MdcWorkSummary(work: UnifiedMediaItem, select: (MdcFilters) -> Unit)
                 modifier = Modifier.clickable(onClickLabel = "查看同年作品") { select(MdcFilters(year = year.toString())) })
         }
         work.durationMs?.takeIf { it > 0 }?.let { Text("${(it / 60_000).coerceAtLeast(1)} 分钟") }
-        work.rating?.let { Text("评分 $it") }
+        work.mdcRatingLabel()?.let { Text("评分 $it") }
     }
     if (actors.isNotBlank()) Text(actors, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
@@ -105,6 +106,14 @@ private fun MdcPlaybackControls(
     var error by remember { mutableStateOf<String?>(null) }
     var binding by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf(false) }
+    fun share(item: UnifiedMediaItem) {
+        val link = vm.handoffLink(item)
+        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, link.toString())
+            putExtra(Intent.EXTRA_TITLE, work.title)
+        }, "发送播放接力链接"))
+    }
     fun request(block: suspend () -> Unit) {
         if (playbackJob != null) return
         message = null
@@ -117,7 +126,8 @@ private fun MdcPlaybackControls(
         }
     }
     fun resolve(action: MdcPlaybackAction) = request {
-        val plan = provider.plan(work.key, online = action != MdcPlaybackAction.DEFAULT)
+        val plan = provider.plan(work.key, online = action != MdcPlaybackAction.DEFAULT,
+            versionId = if (action == MdcPlaybackAction.RESUME) resume?.version else null)
         val choice = mdcWorkPlan(plan, action, progress)
         when {
             choice.emby -> vm.playMdc(provider, work.key, plan)
@@ -133,14 +143,9 @@ private fun MdcPlaybackControls(
                     Icon(Icons.Rounded.PlayArrow, null)
                     Text("继续在线版本 · ${formatDuration(resume.positionMs)}")
                 }
-                IconButton(onClick = {
-                    val link = vm.handoffLink(resume.handoff(work))
-                    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_TEXT, link.toString())
-                        putExtra(Intent.EXTRA_TITLE, work.title)
-                    }, "发送播放接力链接"))
-                }) { Icon(Icons.Rounded.Share, "分享上次观看的在线版本和进度") }
+                IconButton(onClick = { share(resume.handoff(work)) }) {
+                    Icon(Icons.Rounded.Share, "分享上次观看的在线版本和进度")
+                }
             }
             resume.durationMs?.let { duration ->
                 LinearProgressIndicator(progress = { resume.positionMs.toFloat() / duration }, modifier = Modifier.fillMaxWidth())
@@ -176,6 +181,8 @@ private fun MdcPlaybackControls(
         MdcSourceDialog(choice, progress, busy, error,
             onClose = { playbackJob?.cancel(); pending = null; error = null },
             onSearch = { pending = null; error = null; search = true },
+            onBrowse = { resolve(MdcPlaybackAction.BROWSE) },
+            onShare = { version, position -> share(work.mdcVersionHandoff(version, position)) },
             onPlay = { source, position -> request {
                 vm.playMdc(provider, work.key, choice.plan, source, position)
                 pending = null

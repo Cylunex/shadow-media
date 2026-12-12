@@ -66,7 +66,7 @@ class NovelWorkOverviewTest {
                         NovelWorkActions({ action = "shelf" }, { action = "calendar" }, { action = "journal" }, { action = "notes" },
                             onEdit = { action = "edit" }, onDeleteOrRestore = { action = "delete" }),
                         onRead = { action = "read" }, onAuthor = {}, onSearch = { action = "sources" },
-                        onChapter = { version, chapter -> action = "$version/$chapter" }, onFullContents = { action = it })
+                        onChapter = { version, chapter -> action = "$version/${chapter ?: "resume"}" }, onFullContents = { action = it })
                 }
             } } }
             fun waitText(label: String) = compose.waitUntil(8_000) { compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty() }
@@ -89,7 +89,7 @@ class NovelWorkOverviewTest {
             compose.onNodeWithText("章节目录").assertIsDisplayed()
             compose.onNodeWithText("第二卷").assertIsNotEnabled()
             compose.onNodeWithText("月下归舟").performScrollTo().performClick()
-            assertEquals("v2/c6", action)
+            assertEquals("v2/resume", action)
             compose.onNodeWithContentDescription("选择目录版本").performScrollTo().performClick()
             compose.onNodeWithText("旧版本").performClick()
             waitText("旧版开篇")

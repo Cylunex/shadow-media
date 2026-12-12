@@ -26,12 +26,12 @@ internal class NovelWorkActions(
     val onDeleteOrRestore: (() -> Unit)? = null,
 )
 
-/** The detail page and full directory must agree on which version owns the last chapter. */
+/** A cached server card may lag behind the reader, even after a local write has been acknowledged. */
 @Composable internal fun novelWorkProgress(repository: NovelRepository, connection: CatalogConnection, work: JSONObject): JSONObject? {
     val scope = novelScope(connection)
     val workId = work.getString("id")
     val state by remember(repository, scope, workId) { repository.observe(scope, workId) }.collectAsState(null)
-    val record = state
+    val record = state?.takeIf { it.scope == scope && it.workId == workId }
     val remote = work.optJSONObject("progress")
     val local = remember(record?.localPosition) {
         record?.localPosition?.takeIf(String::isNotBlank)?.let { runCatching { JSONObject(it) }.getOrNull() }
@@ -41,13 +41,26 @@ internal class NovelWorkActions(
     return if (localFirst) local ?: remote else remote ?: local
 }
 
+@Composable internal fun visibleNovelProgress(work: JSONObject): JSONObject? {
+    val artwork = LocalNovelArtwork.current ?: return work.optJSONObject("progress")
+    return novelWorkProgress(artwork.repository, artwork.connection, work)
+}
+
+internal fun JSONObject.titleAtProgress(position: JSONObject?): String? {
+    val remote = optJSONObject("progress")
+    val sameLocation = position?.novelId("chapter_id") == remote?.novelId("chapter_id") &&
+        position?.novelId("version_id") == remote?.novelId("version_id")
+    return novelId("last_chapter_title")?.takeIf { sameLocation }
+        ?: position?.optJSONObject("anchor")?.optJSONObject("media_locator")?.novelId("title")
+}
+
 internal fun JSONObject.chapterInVersion(version: String) =
     novelId("chapter_id")?.takeIf { novelId("version_id") == version }
 
 @Composable internal fun NovelWorkDetails(
     repository: NovelRepository, connection: CatalogConnection, work: JSONObject, enabled: Boolean,
     actions: NovelWorkActions, onRead: () -> Unit, onAuthor: () -> Unit, onSearch: () -> Unit,
-    onChapter: (String, String) -> Unit, onFullContents: (String) -> Unit,
+    onChapter: (String, String?) -> Unit, onFullContents: (String) -> Unit,
 ) {
     val workId = work.getString("id")
     val versions = remember(work) { work.novelObjects("versions").filter { it.novelId("id") != null }.distinctBy { it.getString("id") } }
@@ -102,7 +115,7 @@ internal fun JSONObject.chapterInVersion(version: String) =
                 val chapterId = progress?.chapterInVersion(versionId)
                 key(chapterId) {
                     NovelContentsPanel(repository, connection, workId, versionId, enabled,
-                        onOpen = { onChapter(versionId, it.getString("id")) }, currentId = chapterId,
+                        onOpen = { row -> onChapter(versionId, row.getString("id").takeUnless { it == chapterId }) }, currentId = chapterId,
                         currentLabel = "上次读到", onFullContents = { onFullContents(versionId) })
                 }
             }

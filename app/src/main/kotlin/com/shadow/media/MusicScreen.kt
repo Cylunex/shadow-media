@@ -158,10 +158,13 @@ import com.shadow.media.model.AudioMode
     playlistName?.let { name -> AlertDialog(onDismissRequest = { playlistName = null }, title = { Text("新建歌单") }, text = { OutlinedTextField(name, { playlistName = it }, label = { Text("歌单名称") }) }, confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = { model.playlist(name); playlistName = null }) { Text("创建") } }) }
     selected?.let { row -> ModalBottomSheet(onDismissRequest = { selected = null; addPlaylist = false }) {
         Column(Modifier.padding(24.dp)) {
-            Text(row.asset.title, style = MaterialTheme.typography.titleLarge)
+            Text(row.asset.title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (addPlaylist) {
-                if (playlists.isEmpty()) Text("请先在歌单页新建歌单")
-                playlists.forEach { playlist -> TextButton(onClick = { model.addToPlaylist(playlist.id, row.asset.id); selected = null; addPlaylist = false }) { Text(playlist.title) } }
+                MusicPlaylistPicker(playlists, model.dao, row.asset.id) { playlist ->
+                    model.message.value = "已加入歌单《${playlist.title}》"
+                    selected = null
+                    addPlaylist = false
+                }
             } else {
                 TextButton(onClick = { play(row); selected = null }) { Text("播放") }
                 listOf(true to "下一首播放", false to "加入队列").forEach { (next, title) ->
@@ -184,21 +187,10 @@ import com.shadow.media.model.AudioMode
     } }
     exportPlaylist?.let { PlaylistExportSheet(container, it, onDismiss = { exportPlaylist = null }) }
     editingPlaylist?.let { playlist ->
-        var entries by remember(playlist.id) { mutableStateOf<List<Pair<MusicPlaylistEntryEntity, LibraryAssetEntity?>>>(emptyList()) }
-        LaunchedEffect(playlist.id) { entries = model.playlistItems(playlist.id) }
         ModalBottomSheet(onDismissRequest = { editingPlaylist = null }) {
-            Column(Modifier.padding(20.dp)) {
-                Text(playlist.title, style = MaterialTheme.typography.titleLarge)
-                TextButton(onClick = { exportPlaylist = playlist; editingPlaylist = null }) { Text("导出歌单副本到服务器") }
-                LazyColumn(Modifier.heightIn(max = 480.dp)) { items(entries, key = { it.first.entryId }) { (entry, asset) ->
-                    val index = entries.indexOfFirst { it.first.entryId == entry.entryId }
-                    ListItem(headlineContent = { Text(asset?.title ?: "来源条目已移除") }, trailingContent = { Row {
-                        IconButton(enabled = index > 0, onClick = { scope.launch { val order = entries.map { it.first.entryId }.toMutableList(); order.add(index - 1, order.removeAt(index)); model.dao.reorder(playlist.id, order); entries = model.playlistItems(playlist.id) } }) { Icon(Icons.Rounded.ArrowUpward, "上移") }
-                        IconButton(onClick = { scope.launch { model.dao.deleteEntry(entry.entryId); entries = model.playlistItems(playlist.id) } }) { Icon(Icons.Rounded.Close, "从歌单移除") }
-                    } })
-                } }
-                TextButton(onClick = { scope.launch { model.dao.deletePlaylist(playlist.id); editingPlaylist = null } }) { Text("删除歌单") }
-            }
+            MusicPlaylistEditor(playlist, model.dao,
+                onExport = { exportPlaylist = playlist; editingPlaylist = null },
+                onDelete = { editingPlaylist = null })
         }
     }
 }

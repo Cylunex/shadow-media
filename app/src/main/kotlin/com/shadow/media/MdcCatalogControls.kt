@@ -41,7 +41,7 @@ internal fun MdcSearchField(value: String, label: String, change: (String) -> Un
 @Composable
 internal fun MdcWorkControls(
     filters: MdcFilters, facets: JSONObject, count: Int, total: Int,
-    expanded: Boolean, toggle: () -> Unit, change: (MdcFilters) -> Unit, clear: () -> Unit,
+    expanded: Boolean, toggle: () -> Unit, change: (MdcFilters) -> Unit, clear: () -> Unit, save: (() -> Unit)? = null,
 ) {
     var choosing by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -75,7 +75,8 @@ internal fun MdcWorkControls(
         item { FilterChip(filters.wanted == false, { change(filters.copy(wanted = if (filters.wanted == false) null else false)) }, { Text("未标记想看") }) }
     }
     val active = remember(filters, facets) { filters.activeChoices(facets) }
-    if (active.isNotEmpty() || expanded || filters.status != "all" || filters.wanted != null) LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    if (save != null || active.isNotEmpty() || expanded || filters.status != "all" || filters.wanted != null) LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (save != null) item { TextButton(onClick = save) { Text("保存为动态片单") } }
         item { TextButton(onClick = clear) { Text("清除条件") } }
         items(active) { (name, afterRemoval) -> InputChip(true, { change(afterRemoval) }, { Text("$name ×") }) }
     }

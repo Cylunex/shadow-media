@@ -63,6 +63,12 @@ internal fun MdcActorHeader(
     }
 }
 
+internal fun UnifiedMediaItem.mdcRatingLabel(): String? {
+    val score = rating ?: return null
+    val scale = ratingMax?.takeIf { it >= score && it > 0 } ?: return score.toString()
+    return "$score/" + scale.toString().removeSuffix(".0")
+}
+
 @Composable
 internal fun MdcCatalogCard(work: UnifiedMediaItem, loader: MdcImageLoader?, list: Boolean, open: () -> Unit) {
     val poster: @Composable (Modifier) -> Unit = { modifier ->
@@ -75,7 +81,7 @@ internal fun MdcCatalogCard(work: UnifiedMediaItem, loader: MdcImageLoader?, lis
                 overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
             val facts = listOfNotNull(work.year?.toString(), work.durationMs?.takeIf { it > 0 }?.let {
                 "${(it / 60_000L).coerceAtLeast(1L)} 分钟"
-            }, work.rating?.let { "★ $it" })
+            }, work.mdcRatingLabel()?.let { "★ $it" })
             if (facts.isNotEmpty()) Text(facts.joinToString(" · "), style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.primary)
         }

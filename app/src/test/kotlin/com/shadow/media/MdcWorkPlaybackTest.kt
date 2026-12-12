@@ -83,16 +83,57 @@ class MdcWorkPlaybackTest {
         assertEquals("valid", mdcWorkPlan(skipped, MdcPlaybackAction.DEFAULT, emptyList()).automatic?.getString("version_id"))
     }
 
+    @Test fun directPlaySkipsUnusableRoutesAndRequiresAnUnambiguousPortableVersion() {
+        val invalid = listOf(source("failed").put("probe_ok", false), source("web").put("playable_in_app", false),
+            source("file").put("url", "file:///example"), source("embedded").put("url", "https://u@example.com/video"),
+            source("bad:version:id"), source("null"), source("a".repeat(129)))
+        val mixed = plan(*(invalid + source("cut-B_2")).toTypedArray())
+        assertEquals("cut-B_2", mixed.defaultMdcSource().getString("version_id"))
+        assertEquals(1, mixed.mdcPlayableSources().size)
+        assertThrows(IllegalStateException::class.java) { plan(*invalid.toTypedArray()).defaultMdcSource() }
+        assertNull(work.key.mdcVersionId())
+        for (bad in listOf("", "null", "a:b", "a/b", "a".repeat(129))) {
+            assertThrows(IllegalArgumentException::class.java) {
+                work.key.copy(itemId = "film:version:$bad").mdcVersionId()
+            }
+        }
+    }
+
+    @Test fun choosingAnotherPartForHandoffDropsThePreviousPartsIdentityAndPosition() {
+        val prior = work.mdcVersionHandoff("cd1", 90_000)
+        val next = prior.mdcVersionHandoff("cd2", 0)
+        val handoff = requireNotNull(next.key.toHandoffUri(next.progressMs).toMediaHandoffOrNull())
+        assertEquals("film:version:cd2", handoff.key.itemId)
+        assertEquals("cd2", handoff.key.mdcVersionId())
+        assertEquals(0L, handoff.positionMs)
+    }
+
     @Test fun versionedProviderResolvePreservesMimeForExtensionlessStreams() = runBlocking {
         MockWebServer().use { server ->
             val provider = MdcMediaProvider(CatalogConnection(id = "one", name = "MDC", kind = CatalogKind.OPDS,
                 url = server.url("/library/").toString(), allowHttp = true), OkHttpClient())
             server.enqueue(MockResponse().setBody(plan(source("other"), source("correct").put("probe_ok", JSONObject.NULL)).toString()))
             val response = provider.resolve(UnifiedPlaybackRequest(work.key.copy(itemId = "film:version:correct")))
-            assertEquals("/library/api/media/v1/works/film/plan?online=true", server.takeRequest().path)
+            assertEquals("/library/api/media/v1/works/film/plan?online=true&version_id=correct", server.takeRequest().path)
             assertEquals("https://example.com/video/correct", response.single().url)
             assertEquals("application/vnd.apple.mpegurl", response.single().mimeType)
             assertTrue(response.single().requiredHeaders.isEmpty())
+        }
+    }
+
+    @Test fun exactResumeCannotUseAnUnrelatedPartEvenIfTheServerIgnoresTheFilter() = runBlocking {
+        MockWebServer().use { server ->
+            val provider = MdcMediaProvider(CatalogConnection(id = "one", name = "MDC", kind = CatalogKind.OPDS,
+                url = server.url("/").toString(), allowHttp = true), OkHttpClient())
+            val other = plan(source("cd1"))
+            repeat(3) { server.enqueue(MockResponse().setBody(other.toString())) }
+            val missing = provider.resolve(UnifiedPlaybackRequest(work.key.copy(itemId = "film:version:cd2")))
+            assertTrue(missing.isEmpty())
+            assertEquals("/api/media/v1/works/film/plan?online=true&version_id=cd2", server.takeRequest().path)
+            provider.plan(work.key)
+            assertEquals("/api/media/v1/works/film/plan", server.takeRequest().path)
+            provider.plan(work.key, online = true)
+            assertEquals("/api/media/v1/works/film/plan?online=true", server.takeRequest().path)
         }
     }
 

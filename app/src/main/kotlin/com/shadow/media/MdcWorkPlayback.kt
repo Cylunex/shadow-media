@@ -9,16 +9,28 @@ import org.json.JSONObject
 // episodeHistory appends the final colon. MDC work history uses the legacy external: namespace.
 internal fun MediaKey.mdcHistoryPrefix() = externalHistoryKey(providerId, "$itemId:version")
 
+private val mdcVersionPattern = Regex("[A-Za-z0-9_-]{1,128}")
+internal fun String.isMdcVersion() = this != "null" && mdcVersionPattern.matches(this)
+
+internal fun MediaKey.mdcVersionId(): String? {
+    if (":version:" !in itemId) return null
+    val version = itemId.substringAfter(":version:")
+    require(version.isMdcVersion()) { "在线版本标识无效" }
+    return version
+}
+
+internal fun UnifiedMediaItem.mdcVersionHandoff(version: String, positionMs: Long) = copy(
+    key = key.copy(itemId = key.itemId.substringBefore(":version:") + ":version:" + version),
+    progressMs = positionMs.coerceAtLeast(0),
+)
+
 internal data class MdcVersionProgress(
     val version: String,
     val positionMs: Long,
     val durationMs: Long?,
     val completed: Boolean,
 ) {
-    fun handoff(work: UnifiedMediaItem) = work.copy(
-        key = work.key.copy(itemId = work.key.itemId + ":version:" + version),
-        progressMs = positionMs,
-    )
+    fun handoff(work: UnifiedMediaItem) = work.mdcVersionHandoff(version, positionMs)
 }
 
 internal fun mdcVersionProgress(work: MediaKey, records: List<MediaHistoryEntity>): List<MdcVersionProgress> {
@@ -26,7 +38,7 @@ internal fun mdcVersionProgress(work: MediaKey, records: List<MediaHistoryEntity
     return records.sortedByDescending { it.lastPlayedAtEpochMs }.distinctBy { it.stableKey }.mapNotNull { row ->
         if (row.providerId != prefix.providerId || !row.itemId.startsWith(prefix.itemId + ":")) return@mapNotNull null
         val version = row.itemId.removePrefix(prefix.itemId + ":")
-        if (version.isBlank() || version == "null" || ':' in version) return@mapNotNull null
+        if (!version.isMdcVersion()) return@mapNotNull null
         val duration = row.durationMs?.takeIf { it > 0 }
         val completed = row.completed || (duration != null && row.positionMs >= duration)
         if (!completed && row.positionMs <= 0) return@mapNotNull null
@@ -38,14 +50,19 @@ private fun JSONObject.mdcAvailableSources(): List<JSONObject> {
     val rows = optJSONArray("sources") ?: return emptyList()
     return (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }.filter { row ->
         row.optBoolean("playable_in_app") && row.optBoolean("probe_ok", true) &&
-            row.optString("url").toHttpUrlOrNull() != null
+            row.optString("url").toHttpUrlOrNull()?.let { it.username.isEmpty() && it.password.isEmpty() } == true
     }
 }
 
-private fun JSONObject.hasMdcVersion() = !isNull("version_id") &&
-    optString("version_id").isNotBlank() && optString("version_id") != "null"
+private fun JSONObject.hasMdcVersion() = !isNull("version_id") && optString("version_id").isMdcVersion()
 
 internal fun JSONObject.mdcPlayableSources() = mdcAvailableSources().filter { it.hasMdcVersion() }
+
+internal fun JSONObject.defaultMdcSource(): JSONObject {
+    val available = mdcAvailableSources()
+    check(available.isNotEmpty()) { "暂无已确认的播放线路，可在作品详情关联 Emby" }
+    return available.firstOrNull { it.hasMdcVersion() } ?: error("播放线路缺少版本标识，请更新 MDC 服务后重试")
+}
 
 internal enum class MdcPlaybackAction { DEFAULT, BROWSE, RESUME }
 

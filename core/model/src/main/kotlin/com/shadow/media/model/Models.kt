@@ -306,6 +306,7 @@ data class UnifiedMediaItem(
     val favorite: Boolean = false,
     val externalIds: Map<String, String> = emptyMap(),
     val music: MusicMetadata? = null,
+    val ratingMax: Double? = null,
 )
 
 data class UnifiedMediaPage(

@@ -93,4 +93,42 @@ class MusicPlaylistTest {
             assertEquals(MusicQueue(rows.map { it.asset.id }, rows.lastIndex), filter.selection(dao, rows.last()))
         }
     }
+
+    @Test fun editorPagesRetainMissingEntriesAndAMoveAfterTwoThousandOnlyChangesItsNeighbours() = runBlocking {
+        dao.append("mix", List(1996) { "a" } + listOf("b", "a"))
+        val source = dao.playlistEditor("mix")
+        try {
+            assertTrue(source.jumpingSupported)
+            val first = source.load(PagingSource.LoadParams.Refresh(0, 20, true)) as PagingSource.LoadResult.Page
+            assertEquals(listOf("Alpha", null, "Blue", "Alpha"), first.data.take(4).map { it.title })
+            assertEquals(2002, first.itemsAfter + first.data.size)
+            val last = source.load(PagingSource.LoadParams.Append(2000, 20, true)) as PagingSource.LoadResult.Page
+            assertEquals(listOf("Blue", "Alpha"), last.data.map { it.title })
+            val before = dao.entries("mix")
+            val chosen = last.data.last().entryId
+            assertTrue(dao.moveToPosition("mix", chosen, 2000))
+            val after = dao.entries("mix")
+            assertEquals(before.take(2000), after.take(2000))
+            assertEquals(chosen, after[2000].entryId)
+            assertEquals(before[2000].entryId, after.last().entryId)
+        } finally { source.invalidate() }
+    }
+
+    @Test fun directMovesResolvePositionsAcrossGapsAndIgnoreStaleOrForeignEntries() = runBlocking {
+        val original = dao.entries("mix")
+        val selected = original.last().entryId
+        dao.deleteEntry(original[1].entryId)
+        val visible = listOf(original[0], original[2], original[3]).map { it.entryId }
+        assertTrue(dao.moveToPosition("mix", selected, 0))
+        assertEquals(listOf(selected, visible[0], visible[1]), dao.entries("mix").map { it.entryId })
+        assertTrue(dao.moveToPosition("mix", selected, 2))
+        assertFalse(dao.moveToPosition("mix", original[1].entryId, 0))
+        assertFalse(dao.moveToPosition("mix", selected, -1))
+        assertFalse(dao.moveToPosition("mix", selected, 3))
+        dao.createWithSong(newMusicPlaylist("  收藏  ").copy(id = "other"), "b")
+        assertFalse(dao.moveToPosition("other", selected, 0))
+        assertEquals(visible, dao.entries("mix").map { it.entryId })
+        assertEquals("收藏", dao.playlist("other")?.title)
+        assertEquals(listOf("b"), dao.entries("other").map { it.assetId })
+    }
 }
