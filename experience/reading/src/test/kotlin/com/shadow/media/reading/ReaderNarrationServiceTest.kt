@@ -3,6 +3,10 @@ package com.shadow.media.reading
 import android.content.Intent
 import android.media.session.MediaSession
 import android.os.Looper
+import android.speech.tts.TextToSpeech
+import com.shadow.media.library.LibraryRepository
+import com.shadow.media.library.ProgressWriter
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -11,10 +15,68 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowTextToSpeech
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], manifest = Config.NONE)
 class ReaderNarrationServiceTest {
+    @Implements(TextToSpeech::class)
+    class RangedSpeech : ShadowTextToSpeech() {
+        private var first = true
+
+        @Implementation
+        override fun speak(text: CharSequence, queueMode: Int, params: android.os.Bundle?, utteranceId: String): Int {
+            if (!first) return super.speak(text, queueMode, params, utteranceId)
+            first = false
+            utteranceProgressListener.onStart(utteranceId)
+            utteranceProgressListener.onRangeStart(utteranceId, 2, 4, 0)
+            utteranceProgressListener.onRangeStart(utteranceId, 4, 6, 0)
+            // Leave this utterance in flight until the user pauses it.
+            return TextToSpeech.SUCCESS
+        }
+    }
+
+    @Config(shadows = [RangedSpeech::class])
+    @Test fun pausingMidSentenceCheckpointsTheLatestWordAndResumesWithoutRepeatingThePrefix() = kotlinx.coroutines.runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val library = LibraryRepository(context)
+        val file = java.io.File(context.cacheDir, "word-range.txt").apply { writeText("星光照船月光照岸。") }
+        val id = LibraryRepository.digest("word-range")
+        val item = library.importPrepared(id, "local", id, "远航", "txt", file)
+        val controller = Robolectric.buildService(ReaderNarrationService::class.java).create()
+        fun offset(raw: String?) = raw?.let { JSONObject(it).getJSONObject("native_text").getInt("offset") }
+        fun waitUntil(condition: () -> Boolean) {
+            val deadline = System.nanoTime() + 5_000_000_000
+            while (!condition() && System.nanoTime() < deadline) {
+                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(20))
+                Thread.sleep(10)
+            }
+            assertNull(ReaderNarrationService.state.value.error)
+            assertTrue(condition())
+        }
+        try {
+            ShadowTextToSpeech.addVoice(android.speech.tts.Voice("test-zh", java.util.Locale.SIMPLIFIED_CHINESE,
+                400, 200, false, emptySet()))
+            val speech = shadowOf(ShadowTextToSpeech.getLastTextToSpeechInstance())
+            speech.onInitListener.onInit(TextToSpeech.SUCCESS)
+            val service = controller.get()
+            service.onStartCommand(Intent(ReaderNarrationService.PLAY).putExtra("asset", item.id), 0, 1)
+            waitUntil { offset(ReaderNarrationService.state.value.locator) == 4 }
+            ProgressWriter.flush()
+            assertEquals(0, offset(library.dao.progress(item.id)?.locatorJson))
+            service.onStartCommand(Intent(ReaderNarrationService.PAUSE), 0, 2)
+            ProgressWriter.flush()
+            assertEquals(4, offset(library.dao.progress(item.id)?.locatorJson))
+            val saved = context.getSharedPreferences("reader_narration", 0)
+            assertEquals(4, offset(saved.getString(item.id, null)))
+            service.onStartCommand(Intent(ReaderNarrationService.PLAY), 0, 3)
+            waitUntil { !ReaderNarrationService.state.value.playing }
+            assertEquals(listOf("月光照岸。"), speech.spokenTextList)
+        } finally { controller.destroy() }
+    }
+
     @Test fun commuteAndCarResumeFlushTheLastReadLocatorBeforeStartingSpeech() = kotlinx.coroutines.runBlocking {
         val context = RuntimeEnvironment.getApplication()
         val library = com.shadow.media.library.LibraryRepository(context)

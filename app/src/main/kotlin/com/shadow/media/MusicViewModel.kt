@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.paging.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import com.shadow.media.audio.MAX_AUDIO_QUEUE_SIZE
 import com.shadow.media.database.*
 import com.shadow.media.model.*
 import com.shadow.media.provider.ProviderBrowseRequest
@@ -19,20 +20,28 @@ data class MusicFilter(val query: String = "", val album: String = "", val artis
     internal fun page(dao: MusicDao) = if (playlist.isNotBlank()) dao.playlistPage(playlist, pattern)
         else dao.page(pattern, album, artist, folder, favorite, recent)
 
-    internal suspend fun playlistSelection(dao: MusicDao, selectedEntry: String?): MusicQueue? {
-        // A tap beyond the first service-sized window should still start at that exact occurrence.
+    internal suspend fun selection(dao: MusicDao, selected: MusicRow?): MusicQueue? {
+        if (selected != null && (selected.playlistEntryId != null) != playlist.isNotBlank()) return null
+        val selectedKey = selected?.let { it.playlistEntryId ?: it.asset.id }
+        // Resolve the tapped occurrence against the same ordering and filters used by the UI.
         var offset = 0
         while (true) {
-            val rows = dao.playlistQueue(playlist, pattern, MUSIC_QUEUE_LIMIT, offset)
-            if (rows.isEmpty()) return null
-            val index = if (selectedEntry == null) 0 else rows.indexOfFirst { it.entryId == selectedEntry }
-            if (index >= 0) return MusicQueue(rows.map { it.assetId }, index)
-            if (rows.size < MUSIC_QUEUE_LIMIT) return null
-            offset += rows.size
+            val ids: List<String>
+            val index: Int
+            if (playlist.isNotBlank()) {
+                val rows = dao.playlistQueue(playlist, pattern, MAX_AUDIO_QUEUE_SIZE, offset)
+                ids = rows.map { it.assetId }
+                index = if (selectedKey == null) 0 else rows.indexOfFirst { it.entryId == selectedKey }
+            } else {
+                ids = dao.catalogQueue(pattern, album, artist, folder, favorite, recent, MAX_AUDIO_QUEUE_SIZE, offset)
+                index = if (selectedKey == null) 0 else ids.indexOf(selectedKey)
+            }
+            if (index in ids.indices) return MusicQueue(ids, index)
+            if (ids.size < MAX_AUDIO_QUEUE_SIZE) return null
+            offset += ids.size
         }
     }
 }
-private const val MUSIC_QUEUE_LIMIT = 2000
 internal data class MusicQueue(val ids: List<String>, val startIndex: Int = 0)
 data class MusicSource(val providerId: String, val parentId: String, val title: String)
 
@@ -59,26 +68,6 @@ class MusicViewModel(private val container: AppContainer) : ViewModel() {
             catch (e: Exception) { message.value = e.message?.takeIf { !it.contains("http", true) } ?: "操作失败，请检查来源连接或文件授权" }
             finally { working.value = false }
         }
-    }
-    internal suspend fun queue(f: MusicFilter, selected: MusicRow?): MusicQueue? {
-        if (f.playlist.isNotBlank()) {
-            if (selected != null && selected.playlistEntryId == null) return null
-            return f.playlistSelection(dao, selected?.playlistEntryId)
-        }
-        if (selected != null) return MusicQueue(listOf(selected.asset.id))
-        val source = f.page(dao)
-        return try {
-            val result = mutableListOf<String>()
-            var offset: Int? = 0
-            while (offset != null && result.size < MUSIC_QUEUE_LIMIT) {
-                when (val page = source.load(PagingSource.LoadParams.Refresh(offset, minOf(200, MUSIC_QUEUE_LIMIT - result.size), false))) {
-                    is PagingSource.LoadResult.Page -> { result += page.data.map { it.asset.id }; offset = page.nextKey }
-                    is PagingSource.LoadResult.Error -> throw page.throwable
-                    else -> return null
-                }
-            }
-            result.takeIf { it.isNotEmpty() }?.let { MusicQueue(it) }
-        } finally { source.invalidate() }
     }
     fun cancel() { job?.cancel() }
     fun importFiles(uris: List<Uri>) = work {

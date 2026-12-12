@@ -17,12 +17,12 @@ import org.json.JSONObject
 
 @Composable
 internal fun NovelDownloadPanel(repository: NovelRepository, connection: CatalogConnection?, scope: String,
-    workId: String, versionId: String, currentOrdinal: Int?) {
+    workId: String, versionId: String, currentRowOffset: Int?) {
     val coroutine = rememberCoroutineScope()
     val flow = remember(scope, workId, versionId) { repository.downloads.observe(scope, workId, versionId) }
     val task by flow.collectAsState(null)
     var wifi by rememberSaveable { mutableStateOf(true) }
-    var start by rememberSaveable { mutableStateOf(((currentOrdinal ?: 0) + 1).toString()) }
+    var start by rememberSaveable(currentRowOffset) { mutableStateOf(((currentRowOffset ?: 0) + 1).toString()) }
     var end by rememberSaveable { mutableStateOf("") }
     var choosing by remember { mutableStateOf<String?>(null) }
     var chapterQuery by remember { mutableStateOf("") }
@@ -40,7 +40,11 @@ internal fun NovelDownloadPanel(repository: NovelRepository, connection: Catalog
                 androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 420.dp)) {
                     val chapters = directory?.novelObjects("items").orEmpty().filter { it.optBoolean("readable") && SearchText.contains(it.optString("title"), chapterQuery) }
                     items(chapters.size) { index -> val chapter = chapters[index]
-                        TextButton(onClick = { if (target == "start") start = (chapter.getInt("ordinal") + 1).toString() else end = (chapter.getInt("ordinal") + 1).toString(); choosing = null }) { Text(chapter.optString("title")) }
+                        TextButton(onClick = {
+                            val number = (chapter.novelRowOffset() + 1).toString()
+                            if (target == "start") start = number else end = number
+                            choosing = null
+                        }) { Text(chapter.optString("title")) }
                     }
                 }
             }
@@ -83,9 +87,9 @@ internal fun NovelDownloadPanel(repository: NovelRepository, connection: Catalog
                         repository.downloads.start(scope, workId, versionId, directory?.optString("title") ?: "小说", wifiOnly = wifi)
                     } }) { Text("下载全本") }
                     TextButton(enabled = online && !busy, onClick = { execute {
-                        val ordinal = currentOrdinal ?: 0
-                        repository.downloads.start(scope, workId, versionId, directory?.optString("title") ?: "小说", ordinal, ordinal + 50, wifi)
-                    } }) { Text(if (currentOrdinal == null) "缓存前 50 节" else "从当前缓存 50 节") }
+                        val offset = currentRowOffset ?: 0
+                        repository.downloads.start(scope, workId, versionId, directory?.optString("title") ?: "小说", offset, offset + 50, wifi)
+                    } }) { Text(if (currentRowOffset == null) "缓存前 50 节" else "从当前缓存 50 节") }
                     TextButton(onClick = { custom = !custom }) { Text("选择范围") }
                 }
                 if (custom) {

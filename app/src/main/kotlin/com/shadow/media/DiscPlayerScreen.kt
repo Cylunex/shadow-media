@@ -273,6 +273,7 @@ internal fun IsoPlayer(
     onTerminalError: (Long, String) -> Unit,
     onStarted: (PlaybackPlan, Long) -> Unit,
     onStopped: (PlaybackPlan, Long) -> Unit,
+    onEnded: suspend () -> Unit,
     onSaveMoment: (MediaItem, Long) -> Unit,
     onSaveSegment: (MediaItem, SegmentType, Long, Long) -> Unit,
 ) {
@@ -291,8 +292,12 @@ internal fun IsoPlayer(
         )
     }
     val playbackState by runtime.state.collectAsStateWithLifecycle()
+    var startRecorded by remember(runtime) { mutableStateOf(false) }
     LaunchedEffect(runtime, playbackState.playbackStarted, playbackState.isPlaying, playbackState.isBuffering) {
-        if (playbackState.playbackStarted && playbackState.isPlaying && !playbackState.isBuffering) state.handoffPlaybackToken?.let(container.deviceHandoff::started)
+        if (!startRecorded && playbackState.playbackStarted && playbackState.isPlaying && !playbackState.isBuffering) {
+            startRecorded = true
+            container.videoStarted(state)
+        }
     }
     val recovery by runtime.recovery.collectAsStateWithLifecycle()
     val diagnostics by runtime.diagnostics.collectAsStateWithLifecycle()
@@ -301,6 +306,14 @@ internal fun IsoPlayer(
     var launchedAtPosition by remember(plan) { mutableLongStateOf(0L) }
     var showDiagnostics by remember(runtime) { mutableStateOf(false) }
     var externalPlaybackActive by remember(runtime) { mutableStateOf(false) }
+    val controls = LocalVideoControlState.current
+    LaunchedEffect(runtime, playbackState.ended) {
+        if (playbackState.ended && !externalPlaybackActive && !controls.sleepExpired &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            container.recordEmbyHistory(session, item, playbackState.positionMs, playbackState.durationMs.takeIf { it > 0 })
+            onEnded()
+        }
+    }
     val focusRequester = remember(runtime) { FocusRequester() }
     LaunchedEffect(runtime) { runCatching { focusRequester.requestFocus() } }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->

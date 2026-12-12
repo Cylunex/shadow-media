@@ -21,8 +21,21 @@ internal object AudioQueuePersistence {
             }
         }
     }
-    fun save(dao: AudioQueueDao, snapshot: AudioQueueSnapshot) {
-        check(writes.trySend { dao.save(snapshot); failure.value = null }.isSuccess)
+    /** A new service always validates its first snapshot against Room. Only the writer touches committed. */
+    class Writer(private val dao: AudioQueueDao) {
+        private var committed: AudioQueueSnapshot? = null
+        fun save(snapshot: AudioQueueSnapshot) {
+            check(writes.trySend {
+                val previous = committed
+                if (previous == null || previous.queue.id != snapshot.queue.id || previous.entries !== snapshot.entries) {
+                    dao.save(snapshot)
+                } else if (previous.queue != snapshot.queue) {
+                    dao.putQueue(snapshot.queue)
+                }
+                committed = snapshot
+                failure.value = null
+            }.isSuccess)
+        }
     }
     suspend fun flush() {
         val barrier = CompletableDeferred<Unit>()

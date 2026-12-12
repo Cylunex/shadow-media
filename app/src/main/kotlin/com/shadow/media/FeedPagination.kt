@@ -14,12 +14,12 @@ internal data class FeedPageKey(val start: Int, val randomSample: Boolean = fals
 internal class FeedPagination(
     private val libraryId: String,
     private val filter: FeedFilter,
-    private val seen: Set<String>,
+    private val seenInPage: suspend (List<String>) -> Set<String>,
     resumeOffset: Int,
     resumeSample: Boolean = true,
     private val browse: suspend (BrowseRequest) -> MediaPage,
 ) {
-    private val origin = if (filter.hideSeen) 0 else resumeOffset.coerceAtLeast(0)
+    private val origin = resumeOffset.coerceAtLeast(0)
     private val pageById = mutableMapOf<String, FeedPageKey>()
     private var offset: Int? = origin
     private var wrapped = false
@@ -57,7 +57,10 @@ internal class FeedPagination(
                 limit = if (wrapped) minOf(PAGE_SIZE, origin - start) else PAGE_SIZE,
             ))
             currentCoroutineContext().ensureActive()
-            val next = start + page.items.size
+            // A cancelled/failed lookup must leave the cursor on this page for retry.
+            val seen = if (filter.hideSeen && page.items.isNotEmpty()) seenInPage(page.items.map(MediaItem::id)) else emptySet()
+            currentCoroutineContext().ensureActive()
+            val next = page.nextIndex
             val more = page.items.isNotEmpty() && page.hasMore && next > start && (!wrapped || next < origin)
             offset = when {
                 sample && more -> 0

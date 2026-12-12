@@ -91,7 +91,7 @@ class PlaybackRuntime(
     private var progressJob: Job? = null
     private var released = false
     private var foreground = true
-    private var allowPreloadedSource = true
+    private var allowPreloadedSource = preferences.settings.value.decoder == VideoDecoderMode.AUTO
     private val telemetryId = UUID.randomUUID().toString()
     private val telemetryStartedAtEpochMs = System.currentTimeMillis()
     private val telemetryStartedElapsedMs = SystemClock.elapsedRealtime()
@@ -234,7 +234,7 @@ class PlaybackRuntime(
             OkHttpDataSource.Factory(playbackClient)
                 .setUserAgent("Shadow Media")
                 .setDefaultRequestProperties(candidate.requiredHeaders)
-        ).createMediaSource(
+        ).setLoadErrorHandlingPolicy(VideoLoadErrorPolicy(embyHttp = true)).createMediaSource(
             MediaItem.Builder()
                 .setUri(candidate.url)
                 .setMediaMetadata(MediaMetadata.Builder().setTitle(mediaTitle).build())

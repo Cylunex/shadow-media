@@ -72,7 +72,7 @@ internal class EmbyMediaProvider(
         page.items.forEach { cache[it.id] = it }
         return UnifiedMediaPage(
             items = page.items.map(::toUnified),
-            nextPageToken = if (page.hasMore) (offset + page.items.size).toString() else null,
+            nextPageToken = if (page.hasMore) page.nextIndex.toString() else null,
             totalCount = page.totalRecordCount,
             cached = page.cached,
         )
@@ -96,7 +96,7 @@ internal class EmbyMediaProvider(
         page.items.forEach { cache[it.id] = it }
         return UnifiedMediaPage(
             page.items.map(::toUnified),
-            nextPageToken = if (page.hasMore) (offset + page.items.size).toString() else null,
+            nextPageToken = if (page.hasMore) page.nextIndex.toString() else null,
             totalCount = page.totalRecordCount,
             cached = page.cached,
         )
@@ -107,13 +107,14 @@ internal class EmbyMediaProvider(
         val item = cache[key.itemId] ?: repository.item(session, key.itemId).also { cache[it.id] = it }
         val children = if (item.type.equals("MusicAlbum", true)) {
             val values = mutableListOf<MediaItem>()
+            val known = hashSetOf<String>()
             var offset = 0
             do {
                 val page = repository.browse(session, BrowseRequest(parentId = item.id, includeItemTypes = setOf("Audio"), startIndex = offset, limit = 200))
-                require(page.items.isNotEmpty() || !page.hasMore) { "专辑分页异常，请重试" }
+                require(page.items.isNotEmpty() || offset >= page.totalRecordCount) { "专辑分页异常，请重试" }
                 val oldSize = values.size
-                val known = values.map { it.id }.toHashSet()
-                values += page.items.filter { known.add(it.id) }; offset += page.items.size
+                values += page.items.filter { known.add(it.id) }
+                offset = page.nextIndex
                 require(!page.hasMore || values.size > oldSize) { "专辑分页未前进" }
                 require(offset <= 10_000) { "专辑曲目过多" }
             } while (page.hasMore)

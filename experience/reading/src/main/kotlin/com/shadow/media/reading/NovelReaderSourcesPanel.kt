@@ -55,7 +55,7 @@ internal class NovelReaderSourceCatalog {
 @Composable
 internal fun ColumnScope.NovelReaderSourcesPanel(repository: NovelRepository, publication: NovelPublicationEntity,
     title: String, currentTitle: String, enabled: Boolean, state: NovelReaderSourceState,
-    currentChapterId: String? = null, currentOrdinal: Int? = null, onOpen: (String, String?) -> Unit) {
+    currentChapterId: String? = null, currentRowOffset: Int? = null, onOpen: (String, String?) -> Unit) {
     val coroutine = rememberCoroutineScope()
     val newHolder = rememberSaveableStateHolder()
     val contentsHolder = state.contentsHolder ?: newHolder.also { state.contentsHolder = it }
@@ -269,11 +269,12 @@ internal fun ColumnScope.NovelReaderSourcesPanel(repository: NovelRepository, pu
         Text("也可从目录选择章节。换源后可返回原位置。", style = MaterialTheme.typography.bodySmall)
         val position = recommendation?.optJSONObject("position")
         val locatedId = if (version == publication.versionId) currentChapterId else position?.novelId("chapter_id")
-        val locatedOrdinal = if (version == publication.versionId) currentOrdinal else recommendation?.takeIf { locatedId != null && it.has("chapter_ordinal") && !it.isNull("chapter_ordinal") }?.optInt("chapter_ordinal")
+        val locatedOffset = if (version == publication.versionId) currentRowOffset else
+            recommendation?.optInt("chapter_offset", -1)?.takeIf { locatedId != null && it >= 0 }
         contentsHolder.SaveableStateProvider(version) {
             NovelContentsPanel(repository, c, publication.workId, version, enabled && !busy,
                 onOpen = { onOpen(version, it.getString("id")) }, modifier = Modifier.weight(1f), contentScope = publication.scope,
-                currentId = locatedId, currentOrdinal = locatedOrdinal,
+                currentId = locatedId, currentOrdinal = locatedOffset,
                 currentLabel = if (version == publication.versionId) "正在阅读" else "对应阅读位置",
                 retainedPages = state.contentsPages.getOrPut(version) { linkedMapOf() })
         }

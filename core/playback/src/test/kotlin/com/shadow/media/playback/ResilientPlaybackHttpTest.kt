@@ -1,17 +1,90 @@
 package com.shadow.media.playback
 
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLHandshakeException
+import okhttp3.Call
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import com.shadow.media.model.EmbySession
+import com.shadow.media.model.NetworkPolicy
 import com.shadow.media.network.ClientIdentity
 
 class ResilientPlaybackHttpTest {
+    private val origin = "https://example.com/".toHttpUrl()
+
+    @Test fun directExternalFailuresDoNotRepeatTheSameLease() {
+        val attempts = AtomicInteger()
+        val client = OkHttpClient.Builder()
+            .addInterceptor(ResilientPlaybackHttpInterceptor(origin))
+            .addInterceptor { chain ->
+                attempts.incrementAndGet()
+                if (chain.request().url.encodedPath == "/disconnected") throw IOException("disconnected")
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(502)
+                    .message("Unavailable").header("Retry-After", "0").build()
+            }.build()
+        val response = client.newCall(Request.Builder().url("https://cdn.example.com/video").build())
+        response.execute().use { assertEquals(502, it.code) }
+        assertEquals(1, attempts.get())
+        val disconnected = client.newCall(Request.Builder().url("https://cdn.example.com/disconnected").build())
+        assertThrows(IOException::class.java) { disconnected.execute().close() }
+        assertEquals(2, attempts.get())
+    }
+
+    @Test fun wrappedCertificateFailureDoesNotRetryTheEmbyRoute() {
+        val attempts = AtomicInteger()
+        val client = OkHttpClient.Builder()
+            .addInterceptor(ResilientPlaybackHttpInterceptor(origin))
+            .addInterceptor {
+                attempts.incrementAndGet()
+                throw IOException(SSLHandshakeException("certificate"))
+            }.build()
+        assertThrows(IOException::class.java) { client.newCall(Request.Builder().url(origin).build()).execute().close() }
+        assertEquals(1, attempts.get())
+    }
+
+    @Test fun cancelledPageDoesNotReopenAfterAServiceError() {
+        val call = AtomicReference<Call>()
+        val attempts = AtomicInteger()
+        val client = OkHttpClient.Builder()
+            .addInterceptor(ResilientPlaybackHttpInterceptor(origin) { call.get().cancel() })
+            .addInterceptor { chain ->
+                attempts.incrementAndGet()
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(503)
+                    .message("Unavailable").header("Retry-After", "3").build()
+            }.build()
+        call.set(client.newCall(Request.Builder().url(origin).build()))
+        assertThrows(IOException::class.java) { call.get().execute().close() }
+        assertEquals(1, attempts.get())
+    }
+
+    @Test fun switchingToOfflineDuringAnErrorPreventsAnotherNetworkRequest() {
+        val attempts = AtomicInteger()
+        val initial = NetworkPolicy.offlineOnly
+        try {
+            NetworkPolicy.offlineOnly = false
+            val client = OkHttpClient.Builder()
+                .addInterceptor(ResilientPlaybackHttpInterceptor(origin) { NetworkPolicy.offlineOnly = true })
+                .addInterceptor { chain ->
+                    attempts.incrementAndGet()
+                    Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(503)
+                        .message("Unavailable").header("Retry-After", "0").build()
+                }.build()
+            assertThrows(IOException::class.java) { client.newCall(Request.Builder().url(origin).build()).execute().close() }
+            assertEquals(1, attempts.get())
+        } finally {
+            NetworkPolicy.offlineOnly = initial
+        }
+    }
+
     @Test fun `negative retry-after does not crash network loader`() {
         val attempts = AtomicInteger()
         val server = TestHttpServer {

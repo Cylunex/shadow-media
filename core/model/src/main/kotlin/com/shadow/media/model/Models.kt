@@ -77,8 +77,11 @@ data class MediaPage(
     val startIndex: Int,
     val totalRecordCount: Int,
     val cached: Boolean = false,
+    // Emby offsets count the wire rows, including duplicates suppressed for stable UI keys.
+    val sourceCount: Int = items.size,
 ) {
-    val hasMore: Boolean get() = startIndex + items.size < totalRecordCount
+    val nextIndex: Int get() = startIndex + sourceCount
+    val hasMore: Boolean get() = nextIndex > startIndex && nextIndex < totalRecordCount
 }
 
 enum class MediaSectionKind {

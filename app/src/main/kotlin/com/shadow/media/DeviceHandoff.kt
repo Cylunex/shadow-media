@@ -123,18 +123,28 @@ internal class DeviceHandoff(context: Context, private val container: AppContain
     }
 }
 
-@Composable internal fun ConfirmHandoffWhenPlaying(
-    handoff: DeviceHandoff, token: String?, player: androidx.media3.common.Player,
+internal fun AppContainer.videoStarted(state: MainUiState) {
+    state.handoffPlaybackToken?.let(deviceHandoff::started)
+    if (!state.feedMode || state.screen != Screen.PLAYER) return
+    val item = state.selectedItem ?: return
+    if (state.items.getOrNull(state.currentIndex)?.id != item.id) return
+    feedSessionStore.recordSeen(state.session ?: return, state.selectedLibrary?.id ?: return, item.id)
+}
+
+@Composable internal fun ObserveVideoStart(
+    container: AppContainer, state: MainUiState, player: androidx.media3.common.Player,
 ) {
-    if (token == null) return
-    DisposableEffect(player, token) {
+    if (state.handoffPlaybackToken == null && !state.feedMode) return
+    DisposableEffect(player, state.handoffPlaybackToken) {
         val listener = object : androidx.media3.common.Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (isPlaying) handoff.started(token)
+                if (!isPlaying) return
+                player.removeListener(this)
+                container.videoStarted(state)
             }
         }
         player.addListener(listener)
-        if (player.isPlaying) handoff.started(token)
+        listener.onIsPlayingChanged(player.isPlaying)
         onDispose { player.removeListener(listener) }
     }
 }

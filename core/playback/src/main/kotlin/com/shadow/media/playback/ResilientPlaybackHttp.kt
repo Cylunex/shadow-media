@@ -1,7 +1,13 @@
 package com.shadow.media.playback
 
+import com.shadow.media.model.NetworkPolicy
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
+import java.net.UnknownServiceException
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
+import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.Response
@@ -29,12 +35,12 @@ internal class ResilientPlaybackHttpInterceptor(
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()
         if (original.method !in IDEMPOTENT_METHODS) return chain.proceed(original)
+        val canReopen = original.url.sameOriginAs(embyOrigin)
 
-        var lastFailure: IOException? = null
-        repeat(maxAttempts) { zeroBasedAttempt ->
-            val attempt = zeroBasedAttempt + 1
+        var attempt = 1
+        while (true) {
             val startedAt = System.nanoTime()
-            try {
+            val delayMs = try {
                 val response = chain.proceed(original)
                 val trace = PlaybackHttpTrace(
                     resolvedHost = response.request.url.host,
@@ -44,12 +50,9 @@ internal class ResilientPlaybackHttpInterceptor(
                     responseHeadersMs = System.nanoTime().elapsedMillisecondsSince(startedAt),
                 )
                 onTrace(trace)
-                if (!response.shouldRetry(attempt, original.url)) return response
-                val retryDelayMs = response.retryDelayMs(attempt)
-                response.close()
-                if (!chain.call().isCanceled()) Thread.sleep(retryDelayMs)
+                if (!canReopen || !response.shouldRetry(attempt)) return response
+                response.use { it.retryDelayMs(attempt) }
             } catch (error: IOException) {
-                lastFailure = error
                 onTrace(
                     PlaybackHttpTrace(
                         attempt = attempt,
@@ -57,17 +60,40 @@ internal class ResilientPlaybackHttpInterceptor(
                         lastNetworkError = error.javaClass.simpleName,
                     )
                 )
-                if (attempt >= maxAttempts || chain.call().isCanceled()) throw error
-                Thread.sleep(backoffMs(attempt))
+                if (!canReopen || attempt >= maxAttempts || chain.call().isCanceled() ||
+                    generateSequence<Throwable>(error) { it.cause }.take(16).any {
+                        it is SSLException || it is UnknownServiceException ||
+                            (it is InterruptedIOException && it !is SocketTimeoutException)
+                    }) throw error
+                backoffMs(attempt)
             }
+            chain.call().waitForRetry(delayMs)
+            attempt++
         }
-        throw lastFailure ?: IOException("播放链路重试结束但没有收到响应")
     }
 
-    private fun Response.shouldRetry(attempt: Int, originalUrl: HttpUrl): Boolean {
+    // A page change can cancel a call during Retry-After. Do not hold the loader or issue another GET.
+    private fun Call.waitForRetry(delayMs: Long) {
+        var remaining = delayMs
+        while (true) {
+            if (isCanceled()) throw IOException("Canceled")
+            if (NetworkPolicy.offlineOnly) throw IOException("仅离线模式已开启")
+            if (remaining <= 0) return
+            val interval = minOf(remaining, 50L)
+            try {
+                Thread.sleep(interval)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw InterruptedIOException("播放链路重试已中断").apply { initCause(interrupted) }
+            }
+            remaining -= interval
+        }
+    }
+
+    private fun Response.shouldRetry(attempt: Int): Boolean {
         if (attempt >= maxAttempts) return false
         return when (code) {
-            403, 404 -> originalUrl.sameOriginAs(embyOrigin) && !request.url.sameOriginAs(embyOrigin)
+            403, 404 -> !request.url.sameOriginAs(embyOrigin)
             408, 425, 429, 500, 502, 503, 504 -> true
             else -> false
         }

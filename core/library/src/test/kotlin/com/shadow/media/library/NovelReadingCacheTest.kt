@@ -242,7 +242,10 @@ class NovelReadingCacheTest {
             val state = NovelReadingStateEntity(NovelRepository.stateId(novelScope(service.c), "work"), novelScope(service.c), "work", "device",
                 revision = 9, localSequence = 7, localPosition = """{"version_id":"v1","asset_id":"${current.asset.id}","chapter_id":"c0","ratio":0.4}""", requestJson = """{"mutation_id":"frozen"}""", requestSequence = 6)
             repository.dao.putState(state)
+            service.requests.clear()
             repository.cache.prefetch(service.c, current.publication, ordinal = 0)
+            assertEquals(1, service.requests.count { it.endsWith("reading-manifest") })
+            assertEquals(3, service.requests.count { it.endsWith("publication.epub") })
             assertEquals(setOf(0, 2, 3, 4), service.cached)
             assertTrue(repository.cachedContents(current.publication).all { it.getBoolean("readable") })
             assertEquals(state, repository.dao.state(state.id))
@@ -253,11 +256,52 @@ class NovelReadingCacheTest {
             assertEquals(beforeAdjacency, service.requests.size)
             assertNull(repository.cachedChapter("novel:another-account", "work", "v1", "c4"))
             assertEquals(1, repository.downloaded(novelScope(service.c)).size)
-            val count = service.requests.count { it.contains("publication.epub") }
-            repository.cache.prefetch(service.c, current.publication, ordinal = 0)
-            assertEquals(count, service.requests.count { it.contains("publication.epub") })
+            restarted.cache.prefetch(service.c, current.publication, ordinal = 0)
+            assertEquals("A complete local lookahead needs no HTTP requests after restart", beforeAdjacency, service.requests.size)
             assertTrue(service.requests.all { it.startsWith("GET ") })
             assertFalse(service.requests.any { it.contains("/open") || it.contains("progress/") })
+        }
+    }
+
+    @Test fun prefetchRepairsOnlyTheDamagedPackageAndDoesNotSkipGapsOrUseAnotherAccount() = runBlocking {
+        Service(total = 6, sparse = true).use { service ->
+            val repo = repository(service)
+            val current = repo.cache.window(service.c, "work", "v1", 0, 1)
+            val later = repo.cache.window(service.c, "work", "v1", 2, 1)
+            service.requests.clear()
+            val wrong = current.publication.copy(scope = "novel:unrelated")
+            val rejected = runCatching { repo.cache.prefetch(service.c, wrong, ordinal = 0) }.exceptionOrNull()
+            assertTrue(rejected is IllegalArgumentException)
+            assertTrue(service.requests.isEmpty())
+            repo.cache.prefetch(service.c, current.publication, ordinal = 0)
+            assertEquals(setOf(0, 1, 2, 3), service.cached)
+            assertEquals(1, service.requests.count { it.endsWith("reading-manifest") })
+            assertEquals(2, service.requests.count { it.endsWith("publication.epub") })
+            LibraryRepository(RuntimeEnvironment.getApplication()).localFile(later.asset).writeText("damaged")
+            service.requests.clear()
+            repo.cache.prefetch(service.c, current.publication, ordinal = 0)
+            assertEquals(listOf("GET works/work/reading-manifest", "GET works/work/publication.epub"), service.requests.toList())
+            assertNotNull(repo.cachedChapter(current.publication.scope, "work", "v1", "c2"))
+        }
+    }
+
+    @Test fun downloadedLookaheadCrossesWindowsAndVolumeHeadingsWithoutNetwork() = runBlocking {
+        Service(total = 24, volumes = setOf(20), sparse = true).use { service ->
+            val repo = repository(service)
+            val scope = novelScope(service.c)
+            val task = NovelDownloadTask(scope, "work", "v1", "示例")
+            assertEquals(23, downloadNovelContents(repo, service.c, task) {}.completed)
+            val published = requireNotNull(repo.cachedChapter(scope, "work", "v1", "c19"))
+            val publication = requireNotNull(repo.dao.publication(published.asset.id))
+            val last = requireNotNull(repo.cachedChapter(scope, "work", "v1", "c23"))
+            val finalWindow = requireNotNull(repo.dao.publication(last.asset.id))
+            service.requests.clear()
+            var ready = 0
+            repo.cache.prefetch(service.c, publication, ordinal = 19) { ready++ }
+            repo.cache.prefetch(service.c, finalWindow, ordinal = 23) { fail("No adjacent chapter at the end") }
+            assertEquals(1, ready)
+            assertTrue(service.requests.isEmpty())
+            assertNull(repo.dao.state(NovelRepository.stateId(scope, "work")))
         }
     }
 

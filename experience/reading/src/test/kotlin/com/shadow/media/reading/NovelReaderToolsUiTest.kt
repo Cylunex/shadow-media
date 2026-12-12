@@ -452,6 +452,34 @@ class NovelReaderToolsUiTest {
         assertTrue(requests.isEmpty())
     }
 
+    @Test fun pickedDownloadRangeUsesDirectoryPositionsIncludingVolumeHeadings() {
+        handler = { json("""{
+            "schema":"shadow.novel.reading/v1","work_id":"work","version_id":"v1","version_complete":true,
+            "title":"测试书","total":4,"offset":0,"next_offset":null,"items":[
+                {"id":"a","title":"首章","ordinal":10,"readable":true,"href":"chapters/a.xhtml"},
+                {"id":"v","title":"分卷","ordinal":40,"readable":false},
+                {"id":"b","title":"中间章","ordinal":90,"readable":true,"href":"chapters/b.xhtml"},
+                {"id":"c","title":"末章","ordinal":120,"readable":true,"href":"chapters/c.xhtml"}
+            ]}""") }
+        val repo = repository()
+        runBlocking { repo.cache.directory(c, "work", "v1") }
+        compose.setContent { MaterialTheme { Column(Modifier.fillMaxSize()) {
+            NovelDownloadPanel(repo, c, novelScope(c), "work", "v1", 0)
+        } } }
+        waitText("已缓存 4 节目录")
+        compose.onNodeWithText("选择范围").performClick()
+        compose.onNodeWithText("点选起始章").performClick()
+        waitText("中间章")
+        compose.onNodeWithText("分卷").assertDoesNotExist()
+        compose.onNodeWithText("中间章").performClick()
+        compose.onNodeWithText("起始序号").assertTextContains("3")
+        compose.onNodeWithText("点选结束章").performClick()
+        waitText("末章")
+        compose.onNodeWithText("末章").performClick()
+        compose.onNodeWithText("结束序号").assertTextContains("4")
+        assertEquals(1, requests.size)
+    }
+
     @Test fun downloadedFilterSearchesAcrossLocalPagesWithoutNetworkAndCanReturnToFullDirectory() {
         handler = { json("""{"version_id":"v1","total":1,"offset":0,"limit":100,"next_offset":null,"items":[{"id":"remote","title":"联网目录","ordinal":0,"readable":true}]}""") }
         val rows = (1..220).map { JSONObject().put("id", "d$it").put("ordinal", it * 3).put("readable", true).put("title", "本机第${it}章") }

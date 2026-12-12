@@ -26,6 +26,31 @@ data class MusicRow(@Embedded val asset: LibraryAssetEntity,
     val playlistEntryId: String? = null)
 data class MusicGroup(val key: String, val title: String, val count: Int)
 
+// Player metadata deliberately excludes lyrics, playback URIs and account-specific catalog fields.
+data class AudioQueueSource(
+    val id: String, val format: String, val kind: String, val revision: String,
+    val title: String, val coverPath: String, val artist: String,
+    val album: String?, val albumArtist: String?, val track: Int?, val disc: Int?,
+)
+
+private const val CATALOG_ROWS = """
+    FROM library_assets a JOIN music_tracks t ON t.assetId = a.id
+    LEFT JOIN music_listening s ON s.assetId = a.id
+    WHERE a.kind = 'MUSIC'
+      AND (NOT EXISTS(SELECT 1 FROM catalog_entries c WHERE c.assetId = a.id)
+        OR EXISTS(SELECT 1 FROM catalog_entries c WHERE c.assetId = a.id AND c.present = 1)
+        OR a.favorite = 1 OR EXISTS(SELECT 1 FROM music_playlist_entries e WHERE e.assetId = a.id))
+      AND (a.title LIKE :query ESCAPE '\' OR t.artist LIKE :query ESCAPE '\' OR t.album LIKE :query ESCAPE '\')
+      AND (:album = '' OR t.albumKey = :album)
+      AND (:artist = '' OR t.artistKey = :artist)
+      AND (:folder = '' OR t.folder = :folder)
+      AND (:favorite = 0 OR a.favorite = 1)
+      AND (:recent = 0 OR s.lastPlayedAt > 0)
+    ORDER BY CASE WHEN :recent THEN s.lastPlayedAt END DESC,
+      CASE WHEN :album != '' THEN t.disc END, CASE WHEN :album != '' THEN t.track END,
+      a.title COLLATE NOCASE, a.id
+"""
+
 // The same membership, search and order drive the visible rows and the playback queue.
 // A song can occur more than once. Each occurrence has its own stable entryId.
 private const val PLAYLIST_ROWS = """
@@ -45,8 +70,21 @@ interface MusicDao {
     @Upsert suspend fun putTrack(track: MusicTrackEntity)
     @Query("SELECT * FROM music_tracks WHERE assetId = :id") suspend fun track(id: String): MusicTrackEntity?
     @Query("UPDATE music_tracks SET lyrics = :text WHERE assetId = :id AND lyrics = ''") suspend fun fillLyrics(id: String, text: String)
-    @Query("SELECT a.*, t.album, t.albumKey, t.artist, t.artistKey, t.albumArtist, t.disc, t.track, t.durationMs, t.folder, t.lyrics, NULL AS playlistEntryId FROM library_assets a JOIN music_tracks t ON t.assetId = a.id LEFT JOIN music_listening s ON s.assetId = a.id WHERE a.kind = 'MUSIC' AND (NOT EXISTS(SELECT 1 FROM catalog_entries c WHERE c.assetId = a.id) OR EXISTS(SELECT 1 FROM catalog_entries c WHERE c.assetId = a.id AND c.present = 1) OR a.favorite = 1 OR EXISTS(SELECT 1 FROM music_playlist_entries e WHERE e.assetId = a.id)) AND (a.title LIKE :query ESCAPE '\\' OR t.artist LIKE :query ESCAPE '\\' OR t.album LIKE :query ESCAPE '\\') AND (:album = '' OR t.albumKey = :album) AND (:artist = '' OR t.artistKey = :artist) AND (:folder = '' OR t.folder = :folder) AND (:favorite = 0 OR a.favorite = 1) AND (:recent = 0 OR s.lastPlayedAt > 0) ORDER BY CASE WHEN :recent THEN s.lastPlayedAt END DESC, CASE WHEN :album != '' THEN t.disc END, CASE WHEN :album != '' THEN t.track END, a.title COLLATE NOCASE, a.id")
+    @Query("""SELECT a.*, t.album, t.albumKey, t.artist, t.artistKey, t.albumArtist, t.disc, t.track, t.durationMs,
+        t.folder, t.lyrics, NULL AS playlistEntryId """ + CATALOG_ROWS)
     fun page(query: String, album: String, artist: String, folder: String, favorite: Boolean, recent: Boolean): PagingSource<Int, MusicRow>
+    @Query("SELECT a.id " + CATALOG_ROWS + " LIMIT :limit OFFSET :offset")
+    suspend fun catalogQueue(query: String, album: String, artist: String, folder: String, favorite: Boolean,
+        recent: Boolean, limit: Int, offset: Int): List<String>
+
+    @Query("""SELECT a.id, a.format, a.kind, a.revision, a.title, a.coverPath, COALESCE(t.artist, a.author) AS artist,
+        t.album, t.albumArtist, t.track, t.disc
+        FROM library_assets a LEFT JOIN music_tracks t ON a.kind = 'MUSIC' AND a.id = t.assetId
+        WHERE a.kind IN ('MUSIC','AUDIOBOOK','PODCAST') AND a.id IN (:ids)""")
+    suspend fun queueSources(ids: List<String>): List<AudioQueueSource>
+    @Query("SELECT * FROM audio_chapters WHERE assetId IN (:ids) ORDER BY assetId, startMs")
+    suspend fun queueChapters(ids: List<String>): List<AudioChapterEntity>
+
     @Query("""SELECT a.*, t.album, t.albumKey, t.artist, t.artistKey, t.albumArtist, t.disc, t.track, t.durationMs,
         t.folder, t.lyrics, e.entryId AS playlistEntryId """ + PLAYLIST_ROWS)
     fun playlistPage(playlist: String, query: String): PagingSource<Int, MusicRow>

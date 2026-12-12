@@ -1,6 +1,13 @@
 package com.shadow.media
 
 import android.app.Application
+import androidx.room.Room
+import com.shadow.media.database.ShadowMediaDatabase
+import com.shadow.media.database.FeedSeenDao
+import com.shadow.media.database.FeedSeenEntity
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.advanceUntilIdle
+import org.junit.After
 import com.shadow.media.library.*
 import com.shadow.media.model.*
 import org.junit.Assert.*
@@ -13,6 +20,10 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], application = Application::class)
 class DevicePlaybackFeatureTest {
+    private val app get() = RuntimeEnvironment.getApplication()
+    private val database = lazy { Room.inMemoryDatabaseBuilder(app, ShadowMediaDatabase::class.java).build() }
+    @After fun close() { if (database.isInitialized()) database.value.close() }
+
     @Test fun portableHandoffHasNoCredentialsAndSurvivesDifferentLocalConnectionIds() {
         val source = CatalogConnection(id = "one", name = "library", url = "https://example.com/media/",
             kind = CatalogKind.OPDS, token = "test-only-secret")
@@ -50,9 +61,8 @@ class DevicePlaybackFeatureTest {
         assertEquals(MediaHandoff(legacy, 0), legacy.toHandoffUri().toMediaHandoffOrNull())
     }
 
-    @Test fun pagingWritesOnlyCursorUntilQueueChangesAndRestoresDeepItem() {
-        val app = RuntimeEnvironment.getApplication()
-        val store = FeedSessionStore(app)
+    @Test fun pagingWritesOnlyCursorUntilQueueChangesAndRestoresDeepItem() = runTest {
+        val store = FeedSessionStore(app, database.value.feedSeenDao(), this)
         val owner = EmbySession("https://example.com", "demo", "owner", "", "", false)
         fun item(id: String) = MediaItem(id, id, "Movie", null, null, null, null, 0L, false, false)
         store.reconcile(owner, "deep", listOf(item("a"), item("b")))
@@ -61,7 +71,7 @@ class DevicePlaybackFeatureTest {
         val before = queues.all
         store.markCurrent(owner, "deep", "d", 3, FeedPageKey(240)) { error("same page") }
         assertEquals(before, queues.all)
-        val restored = FeedSessionStore(app)
+        val restored = FeedSessionStore(app, database.value.feedSeenDao(), this)
         val previous = requireNotNull(restored.lastFor(owner))
         assertEquals(listOf("c", "d"), previous.orderedItemIds)
         assertEquals("d", previous.currentItemId)
@@ -71,18 +81,74 @@ class DevicePlaybackFeatureTest {
         assertEquals("d", samePage.currentItemId)
     }
 
-    @Test fun feedModesKeepTheirOwnQueuesAndSeenIsScopedToTheAccountAndLibrary() {
-        val store = FeedSessionStore(RuntimeEnvironment.getApplication())
+    @Test fun feedModesKeepTheirOwnQueuesAndSeenIsScopedToTheAccountAndLibrary() = runTest {
+        val store = FeedSessionStore(app, database.value.feedSeenDao(), this)
         val owner = EmbySession("https://example.com", "demo", "owner", "", "", false)
         fun item(id: String, played: Boolean, favorite: Boolean) = MediaItem(id, id, "Movie", null, null, null, null, 0L, played, favorite)
         val items = listOf(item("a", false, true), item("b", true, false), item("c", false, false))
-        assertEquals(listOf("a","b","c"), store.reconcile(owner, "library", items).orderedItemIds)
+        val ids = items.map { it.id }
+        assertEquals(ids, store.reconcile(owner, "library", items).orderedItemIds)
         store.markCurrent(owner, "library", "a", 0)
-        store.setFilter(owner, "library", FeedFilter(FeedOrder.UNWATCHED, true))
-        assertEquals(listOf("c"), store.reconcile(owner, "library", items).orderedItemIds)
-        store.setFilter(owner, "library", FeedFilter(FeedOrder.FAVORITES))
-        assertEquals(listOf("a"), store.reconcile(owner, "library", items).orderedItemIds)
-        assertTrue(store.seen(owner, "other").isEmpty())
-        assertTrue(store.seen(owner.copy(userId = "another"), "library").isEmpty())
+        assertTrue(store.seenInPage(owner, "library", ids).isEmpty())
+        store.recordSeen(owner, "library", "a")
+        store.recordSeen(owner, "library", "a")
+        suspend fun feed(filter: FeedFilter): List<String> {
+            store.setFilter(owner, "library", filter)
+            val page = FeedPagination("library", filter, { store.seenInPage(owner, "library", it) }, 0) {
+                MediaPage(items, 0, items.size)
+            }.next()
+            return store.reconcile(owner, "library", page).orderedItemIds
+        }
+        assertEquals(listOf("c"), feed(FeedFilter(FeedOrder.UNWATCHED, true)))
+        assertEquals(listOf("a"), feed(FeedFilter(FeedOrder.FAVORITES)))
+        assertTrue(store.seenInPage(owner, "other", ids).isEmpty())
+        assertTrue(store.seenInPage(owner.copy(userId = "another"), "library", ids).isEmpty())
+        assertEquals(listOf("a"), requireNotNull(store.lastFor(owner)).orderedItemIds)
+        store.setFilter(owner, "library", FeedFilter())
+        assertEquals(ids, requireNotNull(store.lastFor(owner)).orderedItemIds)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun historyCanStillFilterAndRetryWhenRoomWritesAreTemporarilyUnavailable() = runTest {
+        val owner = EmbySession("https://example.com", "demo", "owner", "", "", false)
+        val dao = database.value.feedSeenDao()
+        var full = true
+        val flaky = object : FeedSeenDao by dao {
+            override suspend fun remember(items: List<FeedSeenEntity>) {
+                if (full) throw android.database.sqlite.SQLiteFullException()
+                dao.remember(items)
+            }
+        }
+        val store = FeedSessionStore(app, flaky, this)
+        val ids = listOf("played", "new")
+        store.recordSeen(owner, "library", "played")
+        advanceUntilIdle()
+        assertTrue(dao.seen(owner.providerId, "library", ids).isEmpty())
+        assertEquals(setOf("played"), store.seenInPage(owner, "library", ids))
+        full = false
+        val restored = FeedSessionStore(app, dao, this)
+        assertEquals(setOf("played"), restored.seenInPage(owner, "library", ids))
+        assertEquals(listOf("played"), dao.seen(owner.providerId, "library", ids))
+    }
+
+    @Test fun olderHistoryIsImportedOnceAndNewViewsDoNotRewriteTheWholeSet() = runTest {
+        val owner = EmbySession("https://example.com", "demo", "owner", "", "", false)
+        val store = FeedSessionStore(app, database.value.feedSeenDao(), this)
+        val legacy = app.getSharedPreferences("feed_sessions", 0)
+        val recent = app.getSharedPreferences("feed_positions", 0)
+        val key = "seen:feed:https://example.com:demo:owner:library"
+        legacy.edit().putStringSet(key, (1..2001).mapTo(hashSetOf()) { it.toString() }).apply()
+        recent.edit().putStringSet(key, setOf("1", "2002")).apply()
+        val page = listOf("1", "2001", "2002", "2003")
+        assertEquals(page.take(3).toSet(), store.seenInPage(owner, "library", page))
+        assertFalse(legacy.contains(key))
+        assertFalse(recent.contains(key))
+        store.recordSeen(owner, "library", "2003")
+        store.recordSeen(owner, "library", "2003")
+        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+        advanceUntilIdle()
+        assertEquals(page.toSet(), store.seenInPage(owner, "library", page))
+        assertFalse(recent.contains(key))
+        assertEquals(setOf("500"), store.seenInPage(owner, "library", listOf("500")))
     }
 }

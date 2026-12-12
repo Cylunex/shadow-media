@@ -34,6 +34,9 @@ class AudiobookService : MediaLibraryService() {
     private lateinit var player: ExoPlayer
     private lateinit var library: LibraryRepository
     private lateinit var queueDao: AudioQueueDao
+    private lateinit var musicDao: MusicDao
+    private lateinit var queueWriter: AudioQueuePersistence.Writer
+    private var queueEntries: List<AudioQueueEntryEntity>? = null
     private lateinit var tree: AudioLibraryTree
     private var session: MediaLibrarySession? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -79,8 +82,11 @@ class AudiobookService : MediaLibraryService() {
     override fun onCreate() {
         super.onCreate()
         library = LibraryRepository(this)
-        queueDao = ShadowMediaDatabase.create(this).audioQueueDao()
-        listening = ListeningTracker(ShadowMediaDatabase.create(this).musicDao())
+        val db = ShadowMediaDatabase.create(this)
+        queueDao = db.audioQueueDao()
+        queueWriter = AudioQueuePersistence.Writer(queueDao)
+        musicDao = db.musicDao()
+        listening = ListeningTracker(musicDao)
         mode = runCatching { AudioMode.valueOf(getSharedPreferences("audio_preferences", MODE_PRIVATE).getString("mode", "AUDIOBOOK")!!) }.getOrDefault(AudioMode.AUDIOBOOK)
         networkMonitor = PlaybackNetworkMonitor(this, recoveryController::setNetworkAvailable)
         scope.launch { recoveryController.state.collect { AudioDiagnostics.recovery.value = it } }
@@ -91,6 +97,7 @@ class AudiobookService : MediaLibraryService() {
             setWakeMode(C.WAKE_MODE_LOCAL)
             addListener(object : Player.Listener {
                 override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                    queueEntries = null
                     if (timeline.isEmpty) clearSleep()
                     currentMediaItem?.audioMode()?.let { active ->
                         if (mode != active) {
@@ -192,7 +199,12 @@ class AudiobookService : MediaLibraryService() {
                 }
             })
         }
-        tree = AudioLibraryTree(ShadowMediaDatabase.create(this)) { asset -> resolveItem(MediaItem.Builder().setMediaId(asset.id).build(), asset) }
+        tree = AudioLibraryTree(db) { ids ->
+            withContext(Dispatchers.Default) {
+                val metadata = musicDao.queueMetadata(ids)
+                ids.mapNotNull { id -> metadata[id]?.let { resolveItem(it) } }
+            }
+        }
         val builder = MediaLibrarySession.Builder(this, player, Callback())
         packageManager.getLaunchIntentForPackage(packageName)?.let {
             builder.setSessionActivity(PendingIntent.getActivity(this, 91, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
@@ -273,64 +285,65 @@ class AudiobookService : MediaLibraryService() {
         }
     }
 
-    private suspend fun resolveItem(item: MediaItem, asset: LibraryAssetEntity?, entryId: String = UUID.randomUUID().toString(), revision: String? = null): MediaItem {
-        if (asset == null) throw QueueEntryUnavailable("音频已从书库移除")
-        if (asset.kind !in AudioMode.entries.map { it.name }) throw QueueEntryUnavailable("条目不是音频")
+    private fun resolveItem(metadata: AudioQueueMetadata?, entryId: String = UUID.randomUUID().toString(), revision: String? = null): MediaItem {
+        val asset = metadata?.source ?: throw QueueEntryUnavailable("音频已从书库移除或分类已变化")
         if (revision != null && asset.revision != revision) throw QueueEntryUnavailable("音频版本已变化")
         // Stable URI only; network resolution stays on the Media3 loader thread.
         val uri = Uri.parse("shadow-audio://${asset.id}/audio.${asset.format}?revision=${Uri.encode(asset.revision)}&entry=$entryId")
         if (uri.scheme !in setOf("content", "file", "shadow-audio")) throw QueueEntryUnavailable("音频资源引用无效")
-        val db = ShadowMediaDatabase.create(this)
-        val chapters = db.chapterDao().chapters(asset.id, asset.revision)
-        val music = if (asset.kind == "MUSIC") db.musicDao().track(asset.id) else null
+        val chapters = metadata.chapters
         val extras = Bundle().apply { putString(ENTRY_ID, entryId); putString(REVISION, asset.revision); putString(MODE, asset.kind)
-            putParcelableArrayList("shadow.audio.chapters", ArrayList(chapters.map { chapter -> Bundle().apply {
+            if (chapters.isNotEmpty()) putParcelableArrayList("shadow.audio.chapters", ArrayList(chapters.map { chapter -> Bundle().apply {
                 putString("id", chapter.chapterId); putString("title", chapter.title); putLong("start", chapter.startMs); putLong("end", chapter.endMs ?: -1)
             } }))
         }
         return MediaItem.Builder().setMediaId(asset.id).setUri(uri).setMediaMetadata(MediaMetadata.Builder()
-            .setTitle(asset.title).setArtist(music?.artist ?: asset.author).setAlbumTitle(music?.album).setAlbumArtist(music?.albumArtist).setTrackNumber(music?.track).setDiscNumber(music?.disc).setIsPlayable(true).setIsBrowsable(false).setMediaType(if (asset.kind == "MUSIC") MediaMetadata.MEDIA_TYPE_MUSIC else MediaMetadata.MEDIA_TYPE_AUDIO_BOOK).setExtras(extras)
+            .setTitle(asset.title).setArtist(asset.artist).setAlbumTitle(asset.album).setAlbumArtist(asset.albumArtist)
+            .setTrackNumber(asset.track).setDiscNumber(asset.disc).setIsPlayable(true).setIsBrowsable(false)
+            .setMediaType(if (asset.kind == "MUSIC") MediaMetadata.MEDIA_TYPE_MUSIC else MediaMetadata.MEDIA_TYPE_AUDIO_BOOK).setExtras(extras)
             .setArtworkUri(asset.coverPath.takeIf(String::isNotBlank)?.let { Uri.fromFile(java.io.File(it)) }).build()).build()
     }
 
     private suspend fun assetMap(ids: List<String>): Map<String, LibraryAssetEntity> =
         ids.distinct().chunked(400).flatMap { library.dao.assetsByIds(it) }.associateBy { it.id }
 
-    private suspend fun resolveItems(items: List<MediaItem>): List<MediaItem> {
-        val assets = assetMap(items.map { it.mediaId })
+    private suspend fun resolveItems(items: List<MediaItem>): List<MediaItem> = withContext(Dispatchers.Default) {
+        val assets = musicDao.queueMetadata(items.map { it.mediaId })
         val resolved = items.map { item ->
             val offlineRevision = item.mediaMetadata.extras?.getString(COMMUTE_REVISION)
-            if (offlineRevision == null) resolveItem(item, assets[item.mediaId])
-            else resolveItem(item, assets[item.mediaId], "offline-" + UUID.randomUUID(), offlineRevision)
+            if (offlineRevision == null) resolveItem(assets[item.mediaId])
+            else resolveItem(assets[item.mediaId], "offline-" + UUID.randomUUID(), offlineRevision)
         }
         require(resolved.map { it.audioMode() }.distinct().size <= 1) { "音乐与听书分别保存队列，请先切换模式" }
-        return resolved
+        resolved
     }
 
     private class QueueEntryUnavailable(message: String) : IllegalArgumentException(message)
     private data class RestoredQueue(val snapshot: AudioQueueSnapshot, val items: List<MediaItem>)
-    private suspend fun loadQueue(targetMode: AudioMode = mode): RestoredQueue {
+    private suspend fun loadQueue(targetMode: AudioMode = mode): RestoredQueue = withContext(Dispatchers.Default) {
         AudioQueuePersistence.flush()
         val saved = queueDao.load(targetMode.name) ?: if (targetMode == AudioMode.AUDIOBOOK) migrateLegacyQueue()
             else AudioQueueSnapshot(AudioQueueEntity(targetMode.name, null, 0, 1f, Player.REPEAT_MODE_OFF, false), emptyList())
-        val assets = assetMap(saved.entries.map { it.assetId })
+        val assets = musicDao.queueMetadata(saved.entries.map { it.assetId })
         val items = mutableMapOf<String, MediaItem>()
         for (entry in saved.entries.sortedBy { it.ordinal }) {
             try {
-                if (assets[entry.assetId]?.kind != targetMode.name) throw QueueEntryUnavailable("音频分类已变化")
-                items[entry.entryId] = resolveItem(MediaItem.Builder().setMediaId(entry.assetId).build(), assets[entry.assetId], entry.entryId, entry.resourceRevision) }
+                val metadata = assets[entry.assetId]
+                if (metadata?.source?.kind != targetMode.name) throw QueueEntryUnavailable("音频分类已变化")
+                items[entry.entryId] = resolveItem(metadata, entry.entryId, entry.resourceRevision)
+            }
             catch (e: CancellationException) { throw e }
             catch (_: QueueEntryUnavailable) { /* Missing/replaced assets are skipped, unreachable sources are kept. */ }
         }
         val normalized = saved.retaining(items.keys)
         if (items.size != saved.entries.size) AudioQueueStatus.message.value = "已跳过移除或版本变化的音频条目"
-        return RestoredQueue(normalized, normalized.entries.map { requireNotNull(items[it.entryId]) })
+        RestoredQueue(normalized, normalized.entries.map { requireNotNull(items[it.entryId]) })
     }
     private suspend fun migrateLegacyQueue(): AudioQueueSnapshot {
         val prefs = getSharedPreferences("audio_queue", MODE_PRIVATE)
         val ids = runCatching { JSONArray(prefs.getString("ids", "[]")) }.getOrElse { JSONArray() }
         val entries = mutableListOf<AudioQueueEntryEntity>()
-        val legacyIds = (0 until ids.length().coerceAtMost(2000)).map { ids.optString(it) }
+        val legacyIds = (0 until ids.length().coerceAtMost(MAX_AUDIO_QUEUE_SIZE)).map { ids.optString(it) }
         val assets = assetMap(legacyIds)
         for (id in legacyIds) {
             val asset = assets[id]?.takeIf { it.kind == "AUDIOBOOK" } ?: continue
@@ -375,11 +388,10 @@ class AudiobookService : MediaLibraryService() {
             player.setPlaybackSpeed(if (music) 1f else restored.snapshot.queue.speed)
         } finally { applyingQueue = wasApplying }
     }
-    private fun persistQueue() {
-        if (!initialized || applyingQueue) return
+    private fun snapshotEntries(): List<AudioQueueEntryEntity>? {
         val items = (0 until player.mediaItemCount).map { player.getMediaItemAt(it) }
         // Never persist MediaSession's unresolved placeholder items.
-        if (items.any { it.entryId() == null }) return
+        if (items.any { it.entryId() == null }) return null
         val timeline = player.currentTimeline
         val order = mutableMapOf<Int, Int>()
         var index = timeline.getFirstWindowIndex(true)
@@ -387,9 +399,15 @@ class AudiobookService : MediaLibraryService() {
             order[index] = order.size
             index = timeline.getNextWindowIndex(index, Player.REPEAT_MODE_OFF, true)
         }
-        val entries = items.mapIndexed { i, item -> AudioQueueEntryEntity(requireNotNull(item.entryId()), mode.name,
+        return items.mapIndexed { i, item -> AudioQueueEntryEntity(requireNotNull(item.entryId()), mode.name,
             item.mediaId, item.resourceRevision(), i, order[i] ?: i) }
-        AudioQueuePersistence.save(queueDao, AudioQueueSnapshot(AudioQueueEntity(mode.name,
+    }
+
+    private fun persistQueue() {
+        if (!initialized || applyingQueue) return
+        // Timeline changes invalidate the immutable list. Position and transport events reuse it.
+        val entries = queueEntries ?: snapshotEntries()?.also { queueEntries = it } ?: return
+        queueWriter.save(AudioQueueSnapshot(AudioQueueEntity(mode.name,
             player.currentMediaItem?.entryId(), if (player.playbackState == Player.STATE_ENDED) 0 else player.currentPosition.coerceAtLeast(0), player.playbackParameters.speed,
             player.repeatMode, player.shuffleModeEnabled), entries))
     }
@@ -493,7 +511,7 @@ class AudiobookService : MediaLibraryService() {
             val request = ++queueRequest
             pendingResumption = null
             return future {
-                require(player.mediaItemCount + mediaItems.size <= 2000) { "播放队列最多容纳 2000 个条目" }
+                require(mediaItems.size <= MAX_AUDIO_QUEUE_SIZE - player.mediaItemCount) { "播放队列最多容纳 $MAX_AUDIO_QUEUE_SIZE 个条目" }
                 val resolved = resolveItems(mediaItems)
                 require(player.mediaItemCount == 0 || resolved.all { it.audioMode() == mode }) { "请先切换音频模式再加入队列" }
                 check(request == queueRequest) { "已切换播放队列" }
@@ -508,7 +526,7 @@ class AudiobookService : MediaLibraryService() {
             saveCurrent(player.playbackState == Player.STATE_ENDED)
             persistQueue()
             return future {
-                require(mediaItems.size <= 2000) { "单次最多播放 2000 个已加载条目" }
+                require(mediaItems.size <= MAX_AUDIO_QUEUE_SIZE) { "单次最多播放 $MAX_AUDIO_QUEUE_SIZE 个已加载条目" }
                 ProgressWriter.flush()
                 val resolved = resolveItems(mediaItems)
                 val index = startIndex.takeIf { it in resolved.indices } ?: 0
@@ -560,6 +578,7 @@ object AudioSleep {
 }
 
 private const val COMMUTE_REVISION = "shadow.audio.commuteRevision"
+const val MAX_AUDIO_QUEUE_SIZE = 2000
 
 object AudiobookController {
     fun playOffline(controller: MediaController, asset: LibraryAssetEntity) {
@@ -575,7 +594,7 @@ object AudiobookController {
         SessionToken(context, ComponentName(context, AudiobookService::class.java))).buildAsync()
 
     fun play(controller: MediaController, ids: List<String>, selected: String, mode: AudioMode = AudioMode.AUDIOBOOK) {
-        require(selected in ids && ids.size <= 2000)
+        require(selected in ids && ids.size <= MAX_AUDIO_QUEUE_SIZE)
         val sameQueue = ids.size == 1 || (0 until controller.mediaItemCount).map { controller.getMediaItemAt(it).mediaId } == ids
         if (mode != AudioMode.MUSIC && sameQueue && controller.currentMediaItem?.mediaId == selected && controller.playbackState in setOf(Player.STATE_READY, Player.STATE_BUFFERING) && controller.playerError == null) {
             controller.play()
@@ -585,7 +604,7 @@ object AudiobookController {
     }
     /** An asset may appear repeatedly in a playlist. Preserve the caller's selected occurrence. */
     fun playAt(controller: MediaController, ids: List<String>, startIndex: Int) {
-        require(startIndex in ids.indices && ids.size <= 2000)
+        require(startIndex in ids.indices && ids.size <= MAX_AUDIO_QUEUE_SIZE)
         // No suspension between the user's request and play: a later pause stays later in the
         // MediaSession command order, even while its onSetMediaItems reads local progress.
         controller.setMediaItems(ids.map { MediaItem.Builder().setMediaId(it).build() }, startIndex, C.TIME_UNSET)
@@ -594,10 +613,12 @@ object AudiobookController {
     fun restoreMode(controller: MediaController, mode: AudioMode) {
         controller.sendCustomCommand(SessionCommand(AudiobookService.SWITCH_MODE, Bundle.EMPTY), Bundle().apply { putString("mode", mode.name) })
     }
-    fun enqueue(controller: MediaController, ids: List<String>, next: Boolean) {
+    fun enqueue(controller: MediaController, ids: List<String>, next: Boolean): Boolean {
+        if (ids.size > MAX_AUDIO_QUEUE_SIZE - controller.mediaItemCount) return false
         val items = ids.map { MediaItem.Builder().setMediaId(it).build() }
         if (next) controller.addMediaItems((controller.currentMediaItemIndex + 1).coerceIn(0, controller.mediaItemCount), items)
         else controller.addMediaItems(items)
+        return true
     }
     fun chapter(controller: MediaController, next: Boolean) {
         controller.sendCustomCommand(SessionCommand(AudiobookService.CHAPTER, Bundle.EMPTY), Bundle().apply { putBoolean("next", next) })

@@ -22,6 +22,16 @@ class EmbyCatalogCacheTest {
         } as LibraryStateDao
         return EmbyCatalogCache(dao) to pages
     }
+    @Test fun cachedPagePreservesSourceCountAndCanReadPreUpgradePayloads() = runBlocking {
+        val (cache, pages) = memory()
+        val card = BaseItemDto("id", "title")
+        cache.write("new", EmbyCatalogSnapshot(listOf(card), total = 9, sourceCount = 3))
+        assertEquals(3, cache.read("new")?.sourceCount)
+        cache.write("old", EmbyCatalogSnapshot(listOf(card), total = 9))
+        assertFalse(pages.getValue("old").payload.contains("sourceCount"))
+        assertEquals(1, cache.read("old")?.sourceCount)
+    }
+
     @Test fun emptyFailureAndOfflineReadsKeepLastMetadataWithoutNetwork() = runBlocking {
         val (cache, _) = memory()
         val original = EmbyCatalogSnapshot(listOf(BaseItemDto("id", "标题")))

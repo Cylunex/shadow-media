@@ -4,7 +4,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -35,7 +35,10 @@ import org.json.JSONObject
 
 internal enum class ContentsPosition { CURRENT_CHAPTER, PAGE_START }
 
-/** Shared by book details and the native reader. Browsing never opens or writes reading progress. */
+/**
+ * Shared by book details and the native reader. Browsing never writes reading progress.
+ * currentOrdinal is the zero-based position in the full directory, including volume headings.
+ */
 @Composable
 fun NovelContentsPanel(
     repository: NovelRepository, connection: CatalogConnection?, workId: String, versionId: String,
@@ -219,7 +222,7 @@ internal fun ColumnScope.NovelContentsBody(
         if (!loading && page != null && entries.isEmpty()) item {
             ReaderEmptyState(Icons.Rounded.SearchOff, "没有匹配的章节", if (localOnly && query.q.isBlank()) "此版本暂无已下载章节。" else if (query.q.isBlank()) "此版本暂无目录，可返回选择其他版本。" else "试试更短的章节名，或清除关键词。")
         }
-        items(entries, key = { it.getString("id") }) { entry ->
+        itemsIndexed(entries, key = { _, row -> row.getString("id") }) { index, entry ->
             val id = entry.getString("id")
             val active = id == currentId
             val readable = entry.optBoolean("readable")
@@ -228,7 +231,14 @@ internal fun ColumnScope.NovelContentsBody(
                 modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
                 color = if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface) {
                 Row(Modifier.heightIn(min = 60.dp).padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("${entry.optInt("ordinal") + 1}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    // Server ordinals may be sparse. A filtered page without row offsets has no reliable book-wide number.
+                    val number = when {
+                        entry.optInt("row_offset", -1) >= 0 -> entry.getInt("row_offset") + 1
+                        localOnly || query.q.isNotBlank() -> null
+                        query.descending -> total - start - index
+                        else -> start + index + 1
+                    }
+                    if (number != null) Text(number.toString(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         entry.optJSONObject("source_meta")?.let { meta ->
                             if (meta.optBoolean("vip")) Text(if (meta.optBoolean("paid")) "VIP · 已购" else "VIP · 正文可用性待获取", style = MaterialTheme.typography.labelSmall)

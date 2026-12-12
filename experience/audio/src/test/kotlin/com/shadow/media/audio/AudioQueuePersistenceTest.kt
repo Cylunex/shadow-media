@@ -56,19 +56,65 @@ class AudioQueuePersistenceTest {
     @Test fun pendingSavesSurviveWriterOwnershipChangesAndFlushBeforeRestore() = runBlocking {
         val dao = MemoryQueueDao()
         val saved = snapshot()
-        AudioQueuePersistence.save(dao, saved)
-        AudioQueuePersistence.save(dao, saved.copy(queue = saved.queue.copy(currentEntryId = "third", positionMs = 45678)))
+        AudioQueuePersistence.Writer(dao).save(saved)
+        AudioQueuePersistence.Writer(dao).save(saved.copy(queue = saved.queue.copy(currentEntryId = "third", positionMs = 45678)))
         AudioQueuePersistence.flush()
+        assertEquals(2, dao.fullReads)
         assertEquals("third", dao.load("AUDIOBOOK")!!.queue.currentEntryId)
         assertEquals(45678L, dao.load("AUDIOBOOK")!!.queue.positionMs)
+    }
+
+    @Test fun positionOnlyChangesAvoidReadingAllEntriesAndDuplicateCallbacksDoNotWrite() = runBlocking {
+        val dao = MemoryQueueDao()
+        val writer = AudioQueuePersistence.Writer(dao)
+        val first = snapshot()
+        writer.save(first)
+        val next = first.copy(queue = first.queue.copy(currentEntryId = "first", positionMs = 5678))
+        repeat(8) { writer.save(next) }
+        AudioQueuePersistence.flush()
+        assertEquals(1, dao.fullReads)
+        assertEquals(2, dao.headerWrites)
+        assertEquals(1, dao.entryWrites)
+        assertEquals(next.queue, dao.queue)
+        val edited = next.retaining(setOf("first", "third"))
+        writer.save(edited)
+        AudioQueuePersistence.flush()
+        assertEquals(2, dao.fullReads)
+        assertEquals(2, dao.entryWrites)
+        assertEquals(edited.entries, dao.entries)
+    }
+
+    @Test fun failedStructuralSaveCannotBeSkippedByTheNextTick() = runBlocking {
+        val dao = MemoryQueueDao()
+        val writer = AudioQueuePersistence.Writer(dao)
+        val original = snapshot()
+        writer.save(original)
+        AudioQueuePersistence.flush()
+        val edited = original.retaining(setOf("first", "second"))
+        dao.failNextRead = true
+        writer.save(edited)
+        AudioQueuePersistence.flush()
+        assertNotNull(AudioQueuePersistence.error.value)
+        writer.save(edited.copy(queue = edited.queue.copy(positionMs = 222)))
+        AudioQueuePersistence.flush()
+        assertNull(AudioQueuePersistence.error.value)
+        assertEquals(edited.entries, dao.entries)
+        assertEquals(222L, dao.queue?.positionMs)
     }
 
     private class MemoryQueueDao : AudioQueueDao {
         var queue: AudioQueueEntity? = null
         var entries = emptyList<AudioQueueEntryEntity>()
         var entryWrites = 0
-        override suspend fun load(id: String) = queue?.let { AudioQueueSnapshot(it, entries) }
-        override suspend fun putQueue(queue: AudioQueueEntity) { this.queue = queue }
+        var fullReads = 0
+        var headerWrites = 0
+        var failNextRead = false
+        override suspend fun load(id: String): AudioQueueSnapshot? {
+            fullReads++
+            if (failNextRead) { failNextRead = false; error("Simulated read failure") }
+            return queue?.let { AudioQueueSnapshot(it, entries) }
+        }
+        override suspend fun putQueue(queue: AudioQueueEntity) { this.queue = queue; headerWrites++ }
         override suspend fun putEntries(entries: List<AudioQueueEntryEntity>) { this.entries = entries; entryWrites++ }
         override suspend fun removeEntries(id: String) { entries = emptyList() }
     }

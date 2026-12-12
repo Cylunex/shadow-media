@@ -210,6 +210,19 @@ class DefaultEmbyRepositoryTest {
     }
 
     @Test
+    fun `server offsets include duplicated rows but cards stay unique`() = runBlocking {
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            jsonResponse(chain, """{"Items":[{"Id":"1","Name":"one"},{"Id":"1","Name":"one"},{"Id":"2","Name":"two"}],"TotalRecordCount":63}""")
+        }.build()
+        val page = repositoryWith(client).browse(SESSION,
+            BrowseRequest("library", setOf("Movie"), startIndex = 60, limit = 3))
+        assertEquals(listOf("1", "2"), page.items.map { it.id })
+        assertEquals(63, page.nextIndex)
+        assertFalse(page.hasMore)
+        assertFalse(com.shadow.media.model.MediaPage(emptyList(), 60, 63).hasMore)
+    }
+
+    @Test
     fun `browse delegates paging search sort and favorite filter to emby`() = runBlocking {
         var capturedUrl: okhttp3.HttpUrl? = null
         val client = OkHttpClient.Builder().addInterceptor { chain ->

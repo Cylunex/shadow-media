@@ -207,13 +207,17 @@ fun LegacyMediaRoot(
 }
 
 @Composable
-private fun ExternalPlayerScreen(state: MainUiState, viewModel: MainViewModel, container: AppContainer) {
-    BackHandler(onBack = viewModel::back)
-    val entry = state.selectedExternalEntry
+private fun ExternalPlayerScreen(
+    state: MainUiState, viewModel: MainViewModel, container: AppContainer,
+    entry: com.shadow.media.model.ExternalMediaEntry? = state.selectedExternalEntry,
+    onEnded: (suspend () -> Unit)? = null,
+) {
+    if (onEnded == null) BackHandler(onBack = viewModel::back)
     if (entry == null) {
         EmptyStatePanel("播放条目已不存在")
         return
     }
+    val cached = entry.url.startsWith("shadow-cached:")
     if (entry.isDiscImage) {
         ExternalIsoPlayerScreen(entry, viewModel, container, state.handoffPlaybackToken)
         return
@@ -227,14 +231,22 @@ private fun ExternalPlayerScreen(state: MainUiState, viewModel: MainViewModel, c
         ExternalPlaybackRuntime(context.applicationContext,
             entry.copy(startPositionMs = decoderResume?.positionMs ?: entry.startPositionMs), container.networkStorageRepository,
             startPlayWhenReady = (decoderResume?.playing ?: entry.playWhenReady) && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED),
-            onTerminalError = { position, playing -> viewModel.externalPlaybackFailed(entry.id, position, playing) })
-            .also { it.player.setPlaybackSpeed(decoderResume?.speed ?: 1f) }
+            onTerminalError = { position, playing -> if (!cached) viewModel.externalPlaybackFailed(entry.id, position, playing) })
+            .also {
+                it.player.setPlaybackSpeed(decoderResume?.speed ?: 1f)
+                if (onEnded != null && state.feedMode) it.player.repeatMode = androidx.media3.common.Player.REPEAT_MODE_ONE
+            }
     }
     val videoControls = LocalVideoControlState.current
     var showHandoff by remember { mutableStateOf(false) }
     var showCast by remember { mutableStateOf(false) }
     val inPip = (context.findActivity() as? MainActivity)?.inPictureInPicture == true
-    ConfirmHandoffWhenPlaying(container.deviceHandoff, state.handoffPlaybackToken, runtime.player)
+    ObserveVideoStart(container, state, runtime.player)
+    var ended by remember(runtime) { mutableStateOf(false) }
+    LaunchedEffect(runtime, ended) {
+        if (ended && runtime.player.playWhenReady && !videoControls.sleepExpired &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) onEnded?.invoke()
+    }
     val playbackError by runtime.error.collectAsStateWithLifecycle()
     val recovery by runtime.recovery.collectAsStateWithLifecycle()
     LaunchedEffect(runtime) {
@@ -248,8 +260,11 @@ private fun ExternalPlayerScreen(state: MainUiState, viewModel: MainViewModel, c
         val listener = object : androidx.media3.common.Player.Listener {
             private val started = android.os.SystemClock.elapsedRealtime()
             private var healthy = false
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                ended = playbackState == androidx.media3.common.Player.STATE_ENDED
+            }
             override fun onRenderedFirstFrame() {
-                if (!healthy) { healthy = true; viewModel.externalPlaybackHealthy(entry, android.os.SystemClock.elapsedRealtime() - started) }
+                if (!cached && !healthy) { healthy = true; viewModel.externalPlaybackHealthy(entry, android.os.SystemClock.elapsedRealtime() - started) }
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (playWhenReady) container.castPlayback.takeReturnPosition(entry.sourceId, entry.id)?.let { if (runtime.player.isCurrentMediaItemSeekable) runtime.player.seekTo(it) }
@@ -276,7 +291,7 @@ private fun ExternalPlayerScreen(state: MainUiState, viewModel: MainViewModel, c
                 Lifecycle.Event.ON_START -> {
                     runtime.setForeground(true)
                     if (resumeAfterBackground && !videoControls.sleepExpired) {
-                        if (backgroundAt > 0 && android.os.SystemClock.elapsedRealtime() - backgroundAt >= 60_000L && entry.sourceId != "local-video")
+                        if (backgroundAt > 0 && android.os.SystemClock.elapsedRealtime() - backgroundAt >= 60_000L && !cached && entry.sourceId != "local-video")
                             viewModel.refreshExternalPlayback(runtime.player.currentPosition, true)
                         runtime.player.play()
                     }
@@ -341,7 +356,7 @@ private fun ExternalPlayerScreen(state: MainUiState, viewModel: MainViewModel, c
             Column(Modifier.weight(1f)) {
                 Text(entry.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    "外部源 · 无 Emby 凭据",
+                    if (cached) "离线副本" else "外部源 · 无 Emby 凭据",
                     color = Color.White.copy(alpha = 0.7f),
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -351,7 +366,7 @@ private fun ExternalPlayerScreen(state: MainUiState, viewModel: MainViewModel, c
             state = recovery, error = playbackError ?: state.errorMessage, onRetry = runtime::retry,
             modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 76.dp, start = 16.dp, end = 16.dp),
         )
-        if (!inPip && !videoControls.locked && (playbackError != null || recovery.phase == com.shadow.media.playback.PlaybackRecoveryPhase.FAILED)) TextButton(
+        if (!cached && !inPip && !videoControls.locked && (playbackError != null || recovery.phase == com.shadow.media.playback.PlaybackRecoveryPhase.FAILED)) TextButton(
             onClick = { viewModel.refreshExternalPlayback(runtime.player.currentPosition, runtime.player.playWhenReady) },
             modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 170.dp),
         ) { Text("重新解析来源") }
@@ -720,6 +735,13 @@ private fun FeedScreen(state: MainUiState, viewModel: MainViewModel, container: 
         val plan = state.playbackPlan?.takeIf {
             page == state.currentIndex && it.itemId == item.id
         }
+        val cached = state.cachedPlaybackEntry?.takeIf { page == state.currentIndex && it.id == item.id }
+        val advance: suspend () -> Unit = advance@{
+            val next = nextPlayableEpisode(plan, page, cached, com.shadow.media.model.NetworkPolicy.offlineOnly,
+                { viewModel.state.value }, { viewModel.offlineVideo(it) != null }) ?: return@advance
+            if (!pagerState.isScrollInProgress && pagerState.settledPage == page && !videoControls.sleepExpired &&
+                lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) pagerState.scrollToPage(next)
+        }
         FeedPage(
             item = item,
             feedPreload = feedPreload,
@@ -737,12 +759,9 @@ private fun FeedScreen(state: MainUiState, viewModel: MainViewModel, container: 
             onResolutionPause = viewModel::toggleResolutionPause,
             onTerminalError = viewModel::recoverPlayback,
             onRetryFeed = viewModel::loadMoreFeed,
-            onEnded = { ended ->
-                val next = viewModel.state.value.nextDetailIndex(ended, page)
-                if (next != null && !pagerState.isScrollInProgress && pagerState.settledPage == page) {
-                    // The same settled-page observer owns both manual and automatic transitions.
-                    pagerState.scrollToPage(next)
-                }
+            onEnded = advance,
+            cachedPlayer = if (cached == null) null else {
+                { ExternalPlayerScreen(state, viewModel, container, cached, advance) }
             },
             onExternalPlaybackStarted = viewModel::externalPlaybackStarted,
             onExternalPlaybackStopped = viewModel::externalPlaybackStopped,
@@ -771,7 +790,8 @@ private fun FeedPage(
     onResolutionPause: () -> Unit,
     onTerminalError: (Long, String) -> Unit,
     onRetryFeed: () -> Unit,
-    onEnded: suspend (PlaybackPlan) -> Unit,
+    onEnded: suspend () -> Unit,
+    cachedPlayer: (@Composable () -> Unit)?,
     onExternalPlaybackStarted: (PlaybackPlan, Long) -> Unit,
     onExternalPlaybackStopped: (PlaybackPlan, Long) -> Unit,
     onSaveMoment: (MediaItem, Long) -> Unit,
@@ -797,7 +817,9 @@ private fun FeedPage(
                 )
             )
         )
-        if (isActive && plan != null) {
+        if (isActive && cachedPlayer != null) {
+            cachedPlayer()
+        } else if (isActive && plan != null) {
             if (plan.isDiscImage()) {
                 IsoPlayer(
                     state = state,
@@ -808,6 +830,7 @@ private fun FeedPage(
                     onTerminalError = onTerminalError,
                     onStarted = onExternalPlaybackStarted,
                     onStopped = onExternalPlaybackStopped,
+                    onEnded = onEnded,
                     onSaveMoment = onSaveMoment,
                     onSaveSegment = onSaveSegment,
                 )
@@ -833,7 +856,7 @@ private fun FeedPage(
             }
         }
 
-        if (!LocalVideoControlState.current.locked && (androidx.compose.ui.platform.LocalContext.current.findActivity() as? MainActivity)?.inPictureInPicture != true) PlayerTopBar(
+        if (cachedPlayer == null && !LocalVideoControlState.current.locked && (androidx.compose.ui.platform.LocalContext.current.findActivity() as? MainActivity)?.inPictureInPicture != true) PlayerTopBar(
             page = page,
             pageCount = pageCount,
             onBack = onBack,
@@ -925,7 +948,7 @@ private fun ActivePlayer(
     container: AppContainer,
     onRetryCurrent: (Long, Boolean) -> Unit,
     onTerminalError: (Long, String) -> Unit,
-    onEnded: suspend (PlaybackPlan) -> Unit,
+    onEnded: suspend () -> Unit,
     onSaveMoment: (MediaItem, Long) -> Unit,
     onSaveSegment: (MediaItem, SegmentType, Long, Long) -> Unit,
 ) {
@@ -953,7 +976,7 @@ private fun ActivePlayer(
             onTerminalError = onTerminalError,
         ).also { it.player.setPlaybackSpeed(decoderResume?.speed ?: 1f) }
     }
-    ConfirmHandoffWhenPlaying(container.deviceHandoff, state.handoffPlaybackToken, runtime.player)
+    ObserveVideoStart(container, state, runtime.player)
     val syncOwner = container.deviceHandoff.accountId
     LaunchedEffect(runtime, syncOwner) {
         if (syncOwner != null) lifecycleOwner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
@@ -974,7 +997,7 @@ private fun ActivePlayer(
         if (ended && runtime.player.playWhenReady && !videoControls.sleepExpired &&
             lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             container.recordEmbyHistory(session, item, runtime.currentPositionMs, runtime.durationMs)
-            onEnded(plan)
+            onEnded()
         }
     }
     DisposableEffect(runtime) {

@@ -87,7 +87,7 @@ class AppContainer(private val application: Application) {
     ), com.shadow.media.network.EmbyCatalogCache(database.libraryStateDao()))
     val playbackOutbox: PlaybackOutbox = PersistentPlaybackOutbox(application, embyRepository)
     private val audioReporter = EmbyAudioReporter(applicationScope, playbackOutbox)
-    val feedSessionStore = FeedSessionStore(application)
+    val feedSessionStore = FeedSessionStore(application, database.feedSeenDao(), applicationScope)
     val externalClient = OkHttpClient.Builder().addInterceptor(com.shadow.media.network.OfflineModeInterceptor())
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)

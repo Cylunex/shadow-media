@@ -48,6 +48,7 @@ class ReaderNarrationService : Service() {
     }
     private var resumeKey: String? = null
     private var offset = 0
+    private var pendingRange: JSONObject? = null
     private var epubText: String? = null
     private var epubBase: Locator? = null
     private val noisy = object : BroadcastReceiver() {
@@ -152,6 +153,7 @@ class ReaderNarrationService : Service() {
             previous?.join()
             snapshot.value = snapshot.value.copy(playing = true)
             updateNotification()
+            var syncNovel = false
             try {
                 while (isActive) {
                     val state = snapshot.value
@@ -165,15 +167,18 @@ class ReaderNarrationService : Service() {
                         val current = chapter ?: source.chapter(item, pub, locator?.optString("href")).also {
                             offset = it.restore(locator); chapter = it
                         }
-                        if (pub != null) novel.beginReading(pub, current.locator(offset))
+                        if (pub != null) {
+                            novel.beginReading(pub, current.locator(offset))
+                            syncNovel = true
+                        }
                         val beganBeforeEnd = offset < current.text.length
                         speech.readText(current.text, offset, onRange = { point ->
-                            snapshot.value = snapshot.value.copy(locator = current.locator(point).toString())
+                            trackRange(point, current.locator(point))
                         }) { point ->
                             offset = point
-                            publish(item.id, current.ref.title, current.locator(point).toString())
-                            val fraction = (current.ref.rowOffset + point.toDouble() / current.text.length.coerceAtLeast(1)) / current.total.coerceAtLeast(1)
-                            ProgressWriter.save(library, requireNotNull(writer), "text", current.locator(point), fraction, false)
+                            val locator = current.locator(point)
+                            publish(item.id, current.ref.title, locator.toString())
+                            saveProgress(locator)
                         }
                         offset = current.text.length
                         val finished = current.locator(offset)
@@ -216,13 +221,13 @@ class ReaderNarrationService : Service() {
                                 return locator.put("speech_offset", point).put("speech_base", element.locator.toJSON())
                             }
                             speech.readText(element.text, start, onRange = { point ->
-                                snapshot.value = snapshot.value.copy(locator = speechLocator(point).toString())
+                                trackRange(point, speechLocator(point))
                             }) { point ->
                                 spoke = true
                                 offset = point
                                 val locator = speechLocator(point)
                                 publish(item.id, element.locator.title ?: item.title, locator.toString())
-                                ProgressWriter.save(library, requireNotNull(writer), "epub", locator, element.locator.locations.totalProgression ?: 0.0, false)
+                                saveProgress(locator)
                             }
                             offset = element.text.length
                             snapshot.value.locator?.let { raw ->
@@ -242,14 +247,18 @@ class ReaderNarrationService : Service() {
             catch (e: Exception) { snapshot.value = snapshot.value.copy(error = e.message ?: "朗读失败，请检查系统语音") }
             finally {
                 if (coroutineContext[Job] == job) {
+                    savePendingRange()
                     snapshot.value = snapshot.value.copy(playing = false)
                     if (wakeLock.isHeld) wakeLock.release()
                     updateNotification()
                     idle?.cancel()
                     idle = scope.launch { delay(5 * 60_000L); finishPlayback() }
                 }
-                withContext(NonCancellable) { ProgressWriter.flush() }
-                NovelRepository.schedule(this@ReaderNarrationService)
+                // Pause cancels this job too. Flush once and only enqueue remote work for Novel sessions.
+                withContext(NonCancellable) {
+                    ProgressWriter.flush()
+                    if (syncNovel) NovelRepository.schedule(this@ReaderNarrationService)
+                }
             }
         }
     }
@@ -259,15 +268,41 @@ class ReaderNarrationService : Service() {
         val id = row.getString("id")
         return NativeChapterRef(id, row.optString("title"), row.getInt("ordinal"), "chapters/$id.xhtml", rowOffset = row.novelRowOffset())
     }
+    // Keep word callbacks in memory. Only checkpoint them when playback is interrupted mid-sentence.
+    private fun trackRange(point: Int, locator: JSONObject) {
+        if (point <= offset) return
+        offset = point
+        pendingRange = locator
+        snapshot.value = snapshot.value.copy(locator = locator.toString())
+    }
+    private fun saveProgress(locator: JSONObject) {
+        val session = requireNotNull(writer)
+        val current = chapter
+        if (current == null) {
+            ProgressWriter.save(library, session, "epub", locator, epubBase?.locations?.totalProgression ?: 0.0)
+        } else {
+            val fraction = (current.ref.rowOffset + offset.toDouble() / current.text.length.coerceAtLeast(1)) / current.total.coerceAtLeast(1)
+            ProgressWriter.save(library, session, "text", locator, fraction)
+        }
+    }
+    private fun savePendingRange() {
+        val locator = pendingRange ?: return
+        saveProgress(locator)
+        rememberLocation(requireNotNull(snapshot.value.assetId), locator.toString())
+    }
     private fun publish(asset: String, title: String, locator: String) {
         wakeLock.acquire(10 * 60_000L)
         snapshot.value = snapshot.value.copy(assetId = asset, locator = locator, title = title,
             voices = speech.availableVoices.map { it.name to it.locale.displayName })
+        rememberLocation(asset, locator)
+        updateNotification()
+    }
+    private fun rememberLocation(asset: String, locator: String) {
+        pendingRange = null
         getSharedPreferences("reader_narration", MODE_PRIVATE).edit().apply {
             putString("last_asset", asset); putString(asset, locator)
             resumeKey?.let { putString("resume:" + it, JSONObject().put("asset", asset).put("locator", JSONObject(locator)).toString()) }
         }.apply()
-        updateNotification()
     }
     private fun step(direction: Int) {
         pause()
@@ -307,11 +342,11 @@ class ReaderNarrationService : Service() {
         }
     }
     private fun pause() {
+        savePendingRange()
         job?.cancel(); speech.stop()
         if (wakeLock.isHeld) wakeLock.release()
         snapshot.value = snapshot.value.copy(playing = false)
         updateNotification()
-        scope.launch { ProgressWriter.flush(); NovelRepository.schedule(this@ReaderNarrationService) }
         idle?.cancel()
         idle = scope.launch { delay(5 * 60_000L); finishPlayback() }
     }
@@ -355,6 +390,7 @@ class ReaderNarrationService : Service() {
     }
     override fun onDestroy() {
         destroying = true
+        savePendingRange()
         unregisterReceiver(noisy); job?.cancel(); timer?.cancel(); idle?.cancel()
         if (wakeLock.isHeld) wakeLock.release()
         speech.close(); media.release(); publication?.close(); scope.cancel()

@@ -14,6 +14,7 @@ import java.security.MessageDigest
 @Serializable internal data class EmbyCatalogSnapshot(
     val items: List<BaseItemDto> = emptyList(), val total: Int = items.size,
     val sections: List<EmbySectionSnapshot> = emptyList(),
+    val sourceCount: Int = items.size,
 )
 @Serializable internal data class EmbySectionSnapshot(val id: String, val title: String, val kind: String, val items: List<BaseItemDto>)
 
@@ -82,10 +83,10 @@ class CachedEmbyRepository(private val remote: EmbyRepository, private val cache
         EmbyCatalogSnapshot(sections = remote.home(session, libraryIds).map { EmbySectionSnapshot(it.id, it.title, it.kind.name, it.items.map(MediaItem::snapshotDto)) })
     }.first)
     private fun browseKey(session: EmbySession, request: BrowseRequest) = cache.key(session, "browse", request.copy(includeItemTypes = request.includeItemTypes.toSortedSet()).toString())
-    override suspend fun cachedBrowse(session: EmbySession, request: BrowseRequest) = cache.read(browseKey(session, request))?.let { MediaPage(userState.overlay(session, it.items.map(BaseItemDto::toModel)), request.startIndex, it.total, cached = true) }
+    override suspend fun cachedBrowse(session: EmbySession, request: BrowseRequest) = cache.read(browseKey(session, request))?.let { MediaPage(userState.overlay(session, it.items.map(BaseItemDto::toModel)), request.startIndex, it.total, cached = true, sourceCount = it.sourceCount) }
     override suspend fun browse(session: EmbySession, request: BrowseRequest): MediaPage {
-        val (snapshot, cached) = cache.fetch(browseKey(session, request)) { remote.browse(session, request).let { EmbyCatalogSnapshot(it.items.map(MediaItem::snapshotDto), it.totalRecordCount) } }
-        return MediaPage(userState.overlay(session, snapshot.items.map(BaseItemDto::toModel)), request.startIndex, snapshot.total, cached)
+        val (snapshot, cached) = cache.fetch(browseKey(session, request)) { remote.browse(session, request).let { EmbyCatalogSnapshot(it.items.map(MediaItem::snapshotDto), it.totalRecordCount, sourceCount = it.sourceCount) } }
+        return MediaPage(userState.overlay(session, snapshot.items.map(BaseItemDto::toModel)), request.startIndex, snapshot.total, cached, snapshot.sourceCount)
     }
     override suspend fun nextUp(session: EmbySession): List<MediaItem> {
         val key = cache.key(session, "next-up")

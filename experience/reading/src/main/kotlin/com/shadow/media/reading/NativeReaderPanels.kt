@@ -46,9 +46,10 @@ internal fun ColumnScope.NativeReaderContentsPanel(
         NovelContentsPanel(novel, runCatching { novel.connection(publication.scope) }.getOrNull(), publication.workId, publication.versionId,
             enabled, onOpen = { row ->
                 val id = row.getString("id")
-                onOpen(NativeChapterRef(id, row.optString("title"), row.getInt("ordinal"), "chapters/$id.xhtml", row.optBoolean("readable")))
+                onOpen(NativeChapterRef(id, row.optString("title"), row.getInt("ordinal"), "chapters/$id.xhtml",
+                    row.optBoolean("readable"), row.novelRowOffset()))
             },
-            modifier = Modifier.weight(1f).fillMaxWidth(), currentId = current.ref.id, currentOrdinal = current.ref.ordinal,
+            modifier = Modifier.weight(1f).fillMaxWidth(), currentId = current.ref.id, currentOrdinal = current.ref.rowOffset,
             downloadedChapters = { novel.cachedContents(publication) }, contentScope = publication.scope)
         return
     }

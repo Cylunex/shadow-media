@@ -84,7 +84,7 @@ class ExternalPlaybackRuntime(
     private val dataSourceFactory = DataSource.Factory {
         DefaultDataSource(context, RoutingDataSource(videoHttp.createDataSource(), networkStorageRepository, subtitleHttp))
     }
-    private val sourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+    private val sourceFactory = DefaultMediaSourceFactory(dataSourceFactory).setLoadErrorHandlingPolicy(VideoLoadErrorPolicy())
     private val savedSubtitle = preferences.subtitle(preferenceKey)
     private var mediaItem = MediaItem.Builder().setUri(entry.url).setMediaId(entry.id).setMimeType(externalVideoMimeType(entry.mimeType))
         .setMediaMetadata(MediaMetadata.Builder().setTitle(entry.title).build())

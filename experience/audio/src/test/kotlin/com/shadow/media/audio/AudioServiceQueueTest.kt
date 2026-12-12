@@ -18,6 +18,8 @@ import com.shadow.media.database.LibraryAssetEntity
 import com.shadow.media.database.AudioQueueEntity
 import com.shadow.media.database.AudioQueueEntryEntity
 import com.shadow.media.database.AudioQueueSnapshot
+import com.shadow.media.database.MusicPlaylistEntity
+import com.shadow.media.database.MusicTrackEntity
 import com.shadow.media.database.ShadowMediaDatabase
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.Dispatchers
@@ -137,6 +139,47 @@ class AudioServiceQueueTest {
         pumpUntil { player.mediaItemCount == 2 }
         assertEquals(1, player.currentMediaItemIndex)
         assertNotEquals(player.getMediaItemAt(0).entryId(), player.currentMediaItem?.entryId())
+    }
+
+    @Test fun `a queue over capacity is rejected before sending an optimistic controller edit`() {
+        select("song")
+        pumpUntil { controller.mediaItemCount == 1 }
+        assertFalse(AudiobookController.enqueue(controller, List(MAX_AUDIO_QUEUE_SIZE) { "song" }, next = true))
+        assertEquals(1, controller.mediaItemCount)
+        assertTrue(AudiobookController.enqueue(controller, listOf("song"), next = true))
+        pumpUntil { player.mediaItemCount == 2 }
+    }
+
+    @Test fun `car browsing pages after missing songs are removed and preserves duplicate entries`() = runBlocking {
+        val tree: AudioLibraryTree = ReflectionHelpers.getField(service, "tree")
+        val dao = ShadowMediaDatabase.create(service).musicDao()
+        dao.putTrack(MusicTrackEntity("song", artist = "100%_Live"))
+        dao.putPlaylist(MusicPlaylistEntity("mix", "Mix", 1))
+        dao.append("mix", listOf("missing", "song", "song", "removed", "song"))
+        val first = tree.children("playlist:mix", 0, 2)
+        assertEquals(listOf("song", "song"), first.map { it.mediaId })
+        assertNotEquals(first[0].entryId(), first[1].entryId())
+        assertEquals(listOf("song"), tree.children("playlist:mix", 1, 2).map { it.mediaId })
+        assertTrue(tree.children("playlist:mix", 2, 2).isEmpty())
+        assertEquals("100%_Live", tree.children("songs", 0, 2, "%_").single().mediaMetadata.artist)
+    }
+
+    @Test fun `reordering duplicate songs and changing position survives switching queues`() {
+        controller.setMediaItems(List(3) { MediaItem.Builder().setMediaId("song").build() }, 1, 1234L)
+        pumpUntil { player.mediaItemCount == 3 && player.currentMediaItemIndex == 1 }
+        val before = (0..2).map { player.getMediaItemAt(it).entryId() }
+        assertEquals(3, before.distinct().size)
+        controller.moveMediaItem(1, 2)
+        pumpUntil { player.currentMediaItemIndex == 2 }
+        // The unprepared placeholder has no seekable duration. Use the queue's indexed seek.
+        controller.seekTo(2, 5678L)
+        pumpUntil { player.currentPosition == 5678L }
+        select("book")
+        switchMode("MUSIC")
+        assertEquals(listOf(before[0], before[2], before[1]), (0..2).map { player.getMediaItemAt(it).entryId() })
+        assertEquals(2, player.currentMediaItemIndex)
+        assertEquals(5678L, player.currentPosition)
+        assertFalse(player.playWhenReady)
     }
 
     @Test fun `restoring a paused queue and sampling idle ticks do not update recently played`() {

@@ -47,6 +47,7 @@ data class MpvIsoPlaybackState(
     val durationMs: Long = 0,
     val isPlaying: Boolean = false,
     val playbackStarted: Boolean = false,
+    val ended: Boolean = false,
     val isBuffering: Boolean = true,
     val isSeekable: Boolean = false,
     val bufferPercent: Int = 0,
@@ -58,6 +59,13 @@ data class MpvIsoPlaybackState(
     val selectedSubtitleTrack: Int = -1,
     val error: String? = null,
 )
+
+/** End-of-file can also be reported for a truncated disc. Do not advance a partial title. */
+internal fun MpvIsoPlaybackState.atEof(playing: Boolean, foreground: Boolean): MpvIsoPlaybackState {
+    val complete = playbackStarted && error == null &&
+        (durationMs <= 0 || positionMs >= durationMs * 0.92)
+    return copy(isPlaying = false, isBuffering = false, ended = complete && playing && foreground)
+}
 
 data class MpvIsoDiagnostics(
     val engine: String = "libmpv + libbluray/libdvdnav",
@@ -156,12 +164,12 @@ class MpvIsoPlaybackRuntime private constructor(
     private var surfaceView: SurfaceView? = null
     private var initialized = false
     private var loaded = false
-    private var started = false
+    @Volatile private var started = false
     private var progressJob: Job? = null
     private var isoUri: String? = null
     private var nativeSurface: Surface? = null
-    private var desiredPlaying = true
-    private var foreground = true
+    @Volatile private var desiredPlaying = true
+    @Volatile private var foreground = true
     private var pausedAt = 0L
     private val recoveryController = PlaybackRecovery(scope, { !com.shadow.media.model.NetworkPolicy.offlineOnly },
         { VideoPreferenceStore.get(appContext).settings.value.retries }) { retryIso() }
@@ -176,7 +184,7 @@ class MpvIsoPlaybackRuntime private constructor(
             MPVLib.command(arrayOf("stop"))
             IsoSessionManager.closeUri(isoUri); isoUri = null
             loaded = false
-            stateFlow.update { it.copy(error = null, isBuffering = true) }
+            stateFlow.update { it.copy(error = null, isBuffering = true, ended = false) }
             diagnosticsFlow.update { it.copy(lastError = null) }
             loadIso(position)
         }.onFailure { fail("重新加载 ISO 失败，请重新解析来源") }
@@ -256,8 +264,7 @@ class MpvIsoPlaybackRuntime private constructor(
         if (!closed.compareAndSet(false, true)) return
         recoveryController.close(); networkMonitor.close()
         progressJob?.cancel()
-        val finalPosition = stateFlow.value.positionMs
-        val shouldReport = started && stoppedReported.compareAndSet(false, true)
+        reportStoppedOnce()
         surfaceView?.holder?.removeCallback(surfaceCallback)
         surfaceView = null
         if (initialized) {
@@ -271,12 +278,7 @@ class MpvIsoPlaybackRuntime private constructor(
         IsoSessionManager.closeUri(isoUri)
         isoUri = null
         playbackClient.closeOwnedConnections()
-        if (shouldReport) {
-            scope.launch(Dispatchers.IO) {
-                runCatching { report(PlaybackEvent.STOPPED, finalPosition, paused = true) }
-                scope.cancel()
-            }
-        } else scope.cancel()
+        scope.cancel()
     }
 
     override fun eventProperty(property: String) = Unit
@@ -339,9 +341,11 @@ class MpvIsoPlaybackRuntime private constructor(
 
     override fun endFile(reason: Int, error: Int, errorText: String?) {
         if (closed.get()) return
-        if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_EOF) {
-            stateFlow.update { it.copy(isPlaying = false, isBuffering = false) }
+        if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_EOF && error >= 0 &&
+            IsoSessionManager.stats(isoUri).lastError == null) {
+            progressJob?.cancel()
             reportStoppedOnce()
+            stateFlow.update { it.atEof(desiredPlaying, foreground) }
             return
         }
         if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_STOP) return
@@ -525,12 +529,16 @@ class MpvIsoPlaybackRuntime private constructor(
 
     private fun reportStoppedOnce() {
         if (!started || !stoppedReported.compareAndSet(false, true)) return
-        scope.launch(Dispatchers.IO) {
-            runCatching { report(PlaybackEvent.STOPPED, stateFlow.value.positionMs, paused = true) }
+        val target = reporter ?: return
+        val snapshot = stateFlow.value
+        // Pager disposal cancels the player scope immediately after EOF. Let the outbox finish this write.
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { target.report(PlaybackEvent.STOPPED, snapshot.positionMs, true, snapshot.isSeekable) }
         }
     }
 
     private fun reportCurrent(event: PlaybackEvent) {
+        if (stoppedReported.get()) return
         val snapshot = stateFlow.value
         scope.launch(Dispatchers.IO) {
             runCatching { report(event, snapshot.positionMs, paused = !snapshot.isPlaying) }

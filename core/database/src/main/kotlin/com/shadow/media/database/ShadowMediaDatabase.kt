@@ -10,6 +10,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 @Database(
     entities = [
         MediaHistoryEntity::class,
+        FeedSeenEntity::class,
         MediaFavoriteEntity::class,
         RecentSearchEntity::class,
         PlaybackMetricEntity::class,
@@ -32,11 +33,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AudioChapterEntity::class, MusicTrackEntity::class, MusicListeningEntity::class, MusicPlaylistEntity::class, MusicPlaylistEntryEntity::class,
         NovelPublicationEntity::class, NovelChapterMembership::class, NovelReadingStateEntity::class, LocalShelfMetadataEntity::class,
     ],
-    version = 12,
+    version = 13,
     exportSchema = true,
 )
 abstract class ShadowMediaDatabase : RoomDatabase() {
     abstract fun dao(): ShadowMediaDao
+    abstract fun feedSeenDao(): FeedSeenDao
     abstract fun libraryDao(): LibraryDao
     abstract fun libraryStateDao(): LibraryStateDao
     abstract fun resourceTaskDao(): ResourceTaskDao
@@ -54,7 +56,15 @@ abstract class ShadowMediaDatabase : RoomDatabase() {
                 context.applicationContext,
                 ShadowMediaDatabase::class.java,
                 "shadow-media.db",
-            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12).build().also { instance = it }
+            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13).build().also { instance = it }
+        }
+
+        val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""CREATE TABLE IF NOT EXISTS feed_seen (
+                    providerId TEXT NOT NULL, libraryId TEXT NOT NULL, itemId TEXT NOT NULL,
+                    PRIMARY KEY(providerId, libraryId, itemId))""")
+            }
         }
 
         val MIGRATION_11_12 = object : Migration(11, 12) {

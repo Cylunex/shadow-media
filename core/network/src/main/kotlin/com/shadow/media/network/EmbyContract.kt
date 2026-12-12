@@ -102,7 +102,7 @@ interface EmbyRepository {
                 startIndex = start, limit = 200))
             val before = items.size
             page.items.forEach { items[it.id] = it }
-            start += page.items.size
+            start = page.nextIndex
         } while (page.hasMore && items.size > before)
         return items.values.toList()
     }

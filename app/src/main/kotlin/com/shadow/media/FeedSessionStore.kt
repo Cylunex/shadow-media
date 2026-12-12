@@ -2,6 +2,16 @@ package com.shadow.media
 
 import androidx.core.content.edit
 import android.content.Context
+import android.database.sqlite.SQLiteException
+import com.shadow.media.database.FeedSeenDao
+import com.shadow.media.database.FeedSeenEntity
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import com.shadow.media.model.MediaPage
@@ -32,10 +42,12 @@ internal fun FeedSessionSnapshot.removing(itemId: String, nowMs: Long): FeedSess
 enum class FeedOrder(val label: String) { RECENT("最近添加"), RANDOM("随机"), UNWATCHED("未看"), FAVORITES("收藏") }
 data class FeedFilter(val order: FeedOrder = FeedOrder.RECENT, val hideSeen: Boolean = false)
 
-class FeedSessionStore(context: Context) {
+class FeedSessionStore(context: Context, private val history: FeedSeenDao, private val scope: CoroutineScope) {
+    private val importing = Mutex()
+    private val pending = ConcurrentHashMap.newKeySet<FeedSeenEntity>()
     private val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
 
-    // Keep frequent cursor/seen writes out of the file holding the ordered ID arrays.
+    // Keep frequent cursor writes out of the file holding the ordered ID arrays.
     private val positions = context.getSharedPreferences("feed_positions", Context.MODE_PRIVATE)
 
     fun filter(session: EmbySession, library: String): FeedFilter {
@@ -50,10 +62,59 @@ class FeedSessionStore(context: Context) {
             putBoolean("hide:" + key, filter.hideSeen)
         }
     }
-    fun seen(session: EmbySession, library: String): Set<String> {
+    /** Idempotent import. Both old locations are retained until Room commits every entry. */
+    private suspend fun importSeen(session: EmbySession, library: String): Set<String> {
         val key = "seen:" + feedKey(session, library)
-        return positions.getStringSet(key, null) ?: preferences.getStringSet(key, emptySet()).orEmpty()
+        if (!positions.contains(key) && !preferences.contains(key)) return emptySet()
+        return importing.withLock {
+            val ids = positions.getStringSet(key, null).orEmpty() + preferences.getStringSet(key, null).orEmpty()
+            val provider = session.providerId
+            try {
+                if (ids.isNotEmpty()) history.remember(ids.map { FeedSeenEntity(provider, library, it) })
+            } catch (_: SQLiteException) {
+                // Keep using the old set while the database is read-only or out of space.
+                return@withLock ids
+            }
+            positions.edit { remove(key) }
+            preferences.edit { remove(key) }
+            emptySet()
+        }
     }
+
+    /** Mark the first actual playback, never a selection that failed to resolve. */
+    internal fun recordSeen(session: EmbySession, library: String, item: String) {
+        val row = FeedSeenEntity(session.providerId, library, item)
+        if (!pending.add(row)) return
+        scope.launch {
+            try {
+                history.remember(listOf(row))
+                importSeen(session, library)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: SQLiteException) {
+                // Leave a retryable record where the legacy importer will pick it up.
+                importing.withLock {
+                    val key = "seen:" + feedKey(session, library)
+                    val retry = positions.getStringSet(key, null).orEmpty() + item
+                    positions.edit { putStringSet(key, retry) }
+                }
+            } finally {
+                pending.remove(row)
+            }
+        }
+    }
+
+    internal suspend fun seenInPage(session: EmbySession, library: String, ids: List<String>): Set<String> =
+        withContext(Dispatchers.IO) {
+            val provider = session.providerId
+            // Snapshot outstanding writes before the query so a concurrent commit cannot fall between the two.
+            val seen = ids.filterTo(mutableSetOf()) { FeedSeenEntity(provider, library, it) in pending }
+            val remaining = importSeen(session, library)
+            if (remaining.isNotEmpty()) ids.filterTo(seen) { it in remaining }
+            if (ids.isNotEmpty()) seen.addAll(history.seen(provider, library, ids))
+            seen
+        }
+
     private fun queueKey(session: EmbySession, library: String): String {
         val filter = filter(session, library)
         val base = feedKey(session, library)
@@ -65,7 +126,7 @@ class FeedSessionStore(context: Context) {
         val pageStart = positions.getInt("page:$key", legacy?.pageStart ?: 0)
         val currentId = positions.getString("item:$key", legacy?.currentItemId)
         val sample = positions.getBoolean("sample:$key", true)
-        return FeedPagination(library, filter, if (filter.hideSeen) seen(session, library) else emptySet(), pageStart, sample) { request ->
+        return FeedPagination(library, filter, { ids -> seenInPage(session, library, ids) }, pageStart, sample) { request ->
             // A fresh random draw need not include the previous item. Resume the cached
             // sample when possible; the stable scan in next() still covers the entire library.
             if (request.sort == MediaSort.RANDOM && currentId != null) {
@@ -95,10 +156,8 @@ class FeedSessionStore(context: Context) {
         randomSample: Boolean = false,
     ): FeedSessionSnapshot {
         val previous = read(session, libraryId)
-        val filter = filter(session, libraryId)
-        val seen = if (filter.hideSeen) seen(session, libraryId) else emptySet()
-        val eligible = items.filter { filter.includes(it, seen) }
-        val available = eligible.mapTo(linkedSetOf(), MediaItem::id)
+        // FeedPagination already applied the filters and page-local history query.
+        val available = items.mapTo(linkedSetOf(), MediaItem::id)
         val ordered = (previous?.orderedItemIds.orEmpty().filterTo(linkedSetOf()) { it in available } + available).toList()
         val currentId = previous?.currentItemId?.takeIf { it in available }
         val currentIndex = currentId?.let(ordered::indexOf)?.coerceAtLeast(0) ?: 0
@@ -119,8 +178,6 @@ class FeedSessionStore(context: Context) {
         page: FeedPageKey = FeedPageKey(0), pageOrder: () -> List<String> = { listOf(itemId) },
     ) {
         val key = queueKey(session, libraryId)
-        val seenKey = "seen:" + feedKey(session, libraryId)
-        val seen = seen(session, libraryId)
         // Only the current page is needed on resume. Crossing a page boundary writes at most
         // PAGE_SIZE ids, even when the current session has visited thousands of videos.
         if (positions.getInt("page:$key", 0) != page.start ||
@@ -130,7 +187,6 @@ class FeedSessionStore(context: Context) {
                 System.currentTimeMillis(), page.start, page.randomSample))
         }
         positions.edit {
-            if (itemId !in seen) putStringSet(seenKey, seen + itemId)
             putString("item:$key", itemId)
             putInt("index:$key", index)
             putInt("page:$key", page.start)

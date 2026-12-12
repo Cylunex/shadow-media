@@ -169,6 +169,7 @@ class DefaultEmbyRepository(
             items = page.items.distinctBy(BaseItemDto::id).map { it.toModel() },
             startIndex = request.startIndex,
             totalRecordCount = page.totalRecordCount,
+            sourceCount = page.items.size,
         )
     }
 

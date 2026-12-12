@@ -136,6 +136,7 @@ data class MainUiState(
     val currentIndex: Int = 0,
     val wallFolders: List<MediaItem> = emptyList(),
     val playbackPlan: PlaybackPlan? = null,
+    val cachedPlaybackEntry: ExternalMediaEntry? = null,
     val playbackStartPositionMs: Long = 0,
     val playbackPlayWhenReady: Boolean = true,
     val playbackResolutionRecovery: PlaybackRecoveryState = PlaybackRecoveryState(),
@@ -150,11 +151,35 @@ data class MainUiState(
 internal val MainUiState.detailQueue: Boolean
     get() = !feedMode && handoffPlaybackToken == null && playerReturnScreen == Screen.DETAIL && selectedSeries != null
 
-internal fun MainUiState.nextDetailIndex(ended: PlaybackPlan, page: Int): Int? {
-    if (!detailQueue || screen != Screen.PLAYER || playbackPlan !== ended || currentIndex != page ||
-        selectedItem?.id != ended.itemId || items.getOrNull(page)?.id != ended.itemId ||
-        pendingDeleteItem != null || isDeleting) return null
+internal fun MainUiState.nextDetailIndex(ended: PlaybackPlan?, page: Int, cached: ExternalMediaEntry? = null): Int? {
+    if (!detailQueue || screen != Screen.PLAYER || currentIndex != page || pendingDeleteItem != null || isDeleting) return null
+    if (playbackPlan !== ended || cachedPlaybackEntry !== cached || (ended != null && cached != null)) return null
+    if (cached != null && cached.sourceId != session?.providerId) return null
+    val id = ended?.itemId ?: cached?.id ?: return null
+    if (selectedItem?.id != id || items.getOrNull(page)?.id != id) return null
     return (page + 1).takeIf { it in items.indices }
+}
+
+/** Only check the file when network playback is forbidden. The queue can change during the lookup. */
+internal suspend fun nextPlayableEpisode(
+    ended: PlaybackPlan?, page: Int, cached: ExternalMediaEntry?, offlineOnly: Boolean,
+    current: () -> MainUiState, downloaded: suspend (MediaKey) -> Boolean,
+): Int? {
+    val before = current()
+    val next = before.nextDetailIndex(ended, page, cached) ?: return null
+    if (!offlineOnly) return next
+    val target = MediaKey(before.session?.providerId ?: return null, before.items[next].id)
+    val available = try {
+        downloaded(target)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        false
+    }
+    if (!available) return null
+    val after = current()
+    if (after.session != before.session || after.items.getOrNull(next)?.id != target.itemId) return null
+    return after.nextDetailIndex(ended, page, cached)
 }
 
 class MainViewModel(
@@ -1099,6 +1124,7 @@ class MainViewModel(
             filter = snapshot.wallFilter, limit = WALL_PAGE_SIZE,
         ))
         val request = wallPagination.request() ?: return
+        val target = WallPage(if (reset) emptyList() else snapshot.wallItems)
         contentRequest = viewModelScope.launch {
             update {
                 if (reset) copy(isLoading = true, isLoadingMore = false, wallHasMore = false, wallItems = emptyList(), errorMessage = null)
@@ -1106,7 +1132,7 @@ class MainViewModel(
             }
             repository.cachedBrowse(session, request)?.let { page ->
                 ensureActive()
-                if (state.value.session == session) update { copy(wallItems = if (reset) page.items else (wallItems + page.items).distinctBy(MediaItem::id), wallTotalCount = page.totalRecordCount, isLoading = false, errorMessage = "正在显示本机目录，联网后可刷新") }
+                if (state.value.session == session) update { copy(wallItems = target.merge(wallItems, page), wallTotalCount = page.totalRecordCount, isLoading = false, errorMessage = "正在显示本机目录，联网后可刷新") }
             }
             runCatching {
                 repository.browse(session, request)
@@ -1116,7 +1142,7 @@ class MainViewModel(
                 wallPagination.advance(page)
                 update {
                     copy(
-                        wallItems = if (reset) page.items else (wallItems + page.items).distinctBy(MediaItem::id),
+                        wallItems = target.merge(wallItems, page),
                         wallTotalCount = page.totalRecordCount,
                         errorMessage = if (page.cached) "正在显示本机目录，联网后可刷新" else null,
                         wallHasMore = page.items.isNotEmpty() && page.hasMore && request.sort != MediaSort.RANDOM,
@@ -1207,7 +1233,7 @@ class MainViewModel(
         val item = snapshot.items.getOrNull(index) ?: return
         if (
             snapshot.screen == Screen.PLAYER && snapshot.currentIndex == index &&
-            (snapshot.playbackPlan?.itemId == item.id || snapshot.isLoading)
+            (snapshot.playbackPlan?.itemId == item.id || snapshot.cachedPlaybackEntry?.id == item.id || snapshot.isLoading)
         ) return
         if (snapshot.feedMode) {
             snapshot.selectedLibrary?.let {
@@ -1331,6 +1357,7 @@ class MainViewModel(
                 selectedItem = item,
                 currentIndex = index,
                 playbackPlan = null,
+                cachedPlaybackEntry = null,
                 playbackStartPositionMs = startPositionMs,
                 playbackPlayWhenReady = playWhenReady,
                 playbackRefreshAttempts = refreshAttempts,
@@ -1352,7 +1379,16 @@ class MainViewModel(
         }
         playbackRequest = viewModelScope.launch {
             try {
-                if (tryOfflineVideo(MediaKey(session.providerId, item.id), startPositionMs)) return@launch
+                val cached = offlineVideo(MediaKey(session.providerId, item.id))
+                ensureActive()
+                if (cached != null) {
+                    // Keep the pager, episode queue and return destination when the bytes are local.
+                    resolutionRecovery.ready()
+                    update { copy(cachedPlaybackEntry = cached.videoEntry(startPositionMs, playbackPlayWhenReady),
+                        isLoading = false, errorMessage = null) }
+                    return@launch
+                }
+                check(!com.shadow.media.model.NetworkPolicy.offlineOnly) { "仅离线模式下没有此视频的副本" }
                 val prepared = if (state.value.feedMode && refreshAttempts == 0) feedPreloader?.preparedPlan(session, item.id) else null
                 val plan = prepared ?: repository.playbackPlan(session, item.id)
                 ensureActive()
@@ -1539,7 +1575,7 @@ class MainViewModel(
         }
     }
 
-    private suspend fun offlineVideo(key: MediaKey) = library?.dao?.assetForKey(key.providerId, key.itemId)?.takeIf {
+    internal suspend fun offlineVideo(key: MediaKey) = library?.dao?.assetForKey(key.providerId, key.itemId)?.takeIf {
         it.kind in setOf("MOVIE", "EPISODE") && com.shadow.media.library.LibraryResources.hasOfflineMedia?.invoke(it) == true
     }
 
@@ -1575,10 +1611,13 @@ class MainViewModel(
             showOfflineVideo(asset, history?.takeUnless { it.completed }?.positionMs ?: 0)
         }
     }
+    private fun com.shadow.media.database.LibraryAssetEntity.videoEntry(positionMs: Long, playing: Boolean = true) =
+        ExternalMediaEntry(id = itemId, sourceId = providerId, title = title, startPositionMs = positionMs,
+            url = "shadow-cached://$id/resource.$format", playWhenReady = playing)
+
     private fun showOfflineVideo(asset: com.shadow.media.database.LibraryAssetEntity, positionMs: Long, token: String? = null) = update {
         copy(screen = Screen.EXTERNAL_PLAYER, handoffPlaybackToken = token, externalPlayerReturnScreen = when (screen) { Screen.PLAYER -> playerReturnScreen; Screen.EXTERNAL_PLAYER -> externalPlayerReturnScreen; else -> screen },
-            selectedExternalEntry = ExternalMediaEntry(id = asset.itemId, sourceId = asset.providerId, title = asset.title,
-                startPositionMs = positionMs, url = "shadow-cached://${asset.id}/resource.${asset.format}"), isLoading = false, errorMessage = null)
+            selectedExternalEntry = asset.videoEntry(positionMs), isLoading = false, errorMessage = null)
     }
 
     fun externalPlaybackFailed(entryId: String, positionMs: Long, playing: Boolean) {
@@ -1613,6 +1652,7 @@ class MainViewModel(
 
     fun refreshExternalPlayback(positionMs: Long, playWhenReady: Boolean, automatic: Boolean = false) {
         val entry = state.value.selectedExternalEntry ?: return
+        if (entry.url.startsWith("shadow-cached:")) return
         val provider = providerRegistry.provider(entry.sourceId) ?: providerRegistry.provider("external:" + entry.sourceId)
         if (automatic && entry.refreshAttempts >= 1 && (provider !is MdcTvBoxProvider || !autoSwitchLines())) return
         val mdc = mdcPlayback?.takeIf { it.entryId == entry.id && it.provider.descriptor.id == entry.sourceId }
@@ -1759,6 +1799,7 @@ class MainViewModel(
                         homeSections = homeSections.map { it.copy(items = it.items.filterNot { entry -> entry.id == item.id }) }.filter { it.items.isNotEmpty() },
                         selectedItem = if (removedActiveItem) null else selectedItem,
                         playbackPlan = if (removedActiveItem) null else playbackPlan,
+                        cachedPlaybackEntry = if (removedActiveItem) null else cachedPlaybackEntry,
                         currentIndex = nextIndex,
                         pendingDeleteItem = null,
                         isDeleting = false,
@@ -1936,7 +1977,7 @@ class MainViewModel(
         contentRequest?.cancel()
         playbackRequest?.cancel()
         liveGuide.cancel()
-        update { copy(isLoading = false, isLoadingMore = false, handoffPlaybackToken = null) }
+        update { copy(isLoading = false, isLoadingMore = false, handoffPlaybackToken = null, cachedPlaybackEntry = null) }
     }
 
     private fun navigate(transform: MainUiState.() -> MainUiState) {

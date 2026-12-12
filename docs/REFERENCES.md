@@ -1,5 +1,7 @@
 # 参考实现与取舍
 
+第二轮对照了 Just Player、mpv-android、Retro Music、AntennaPod、LNReader 和 Readest 等项目，详见[连续播放、缓存与大歌单](PLAYBACK_AND_CACHE_2026_12_12.md)。
+
 十二月对照 Jellyfin Android TV、Mihon、KOReader、Readium、NewPipe 和 Navidrome 做的调整见[播放与续读改进](PLAYBACK_AND_RESUME_2026_12_12.md)。
 
 十一月新增 FnReader、yyx-library、Registrum、Bookshelf、Lumi Books 与 LocalReader 的取舍、

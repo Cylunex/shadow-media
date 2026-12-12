@@ -88,7 +88,7 @@ import com.shadow.media.model.AudioMode
         queueJob?.cancel()
         queueJob = scope.launch {
             try {
-                val queue = model.queue(requested, row)
+                val queue = requested.selection(model.dao, row)
                 if (model.filter.value != requested) return@launch
                 if (queue == null) {
                     model.message.value = "歌曲列表已变化，请重新选择"
@@ -164,7 +164,14 @@ import com.shadow.media.model.AudioMode
                 playlists.forEach { playlist -> TextButton(onClick = { model.addToPlaylist(playlist.id, row.asset.id); selected = null; addPlaylist = false }) { Text(playlist.title) } }
             } else {
                 TextButton(onClick = { play(row); selected = null }) { Text("播放") }
-                listOf(true to "下一首播放", false to "加入队列").forEach { (next, title) -> TextButton(enabled = controller != null && (controller.mediaItemCount == 0 || controller.currentMediaItem?.audioMode() == AudioMode.MUSIC), onClick = { controller?.let { AudiobookController.enqueue(it, listOf(row.asset.id), next) }; selected = null }) { Text(title) } }
+                listOf(true to "下一首播放", false to "加入队列").forEach { (next, title) ->
+                    TextButton(enabled = controller != null && (controller.mediaItemCount == 0 || controller.currentMediaItem?.audioMode() == AudioMode.MUSIC), onClick = {
+                        if (controller != null && !AudiobookController.enqueue(controller, listOf(row.asset.id), next)) {
+                            model.message.value = "播放队列已满，最多 $MAX_AUDIO_QUEUE_SIZE 首。请先移除部分歌曲"
+                        }
+                        selected = null
+                    }) { Text(title) }
+                }
                 TextButton(onClick = { model.favorite(row); selected = null }) { Text(if (row.asset.favorite) "取消收藏" else "收藏") }
                 TextButton(onClick = { scope.launch {
                     try { container.offline.enqueue(row.asset); model.message.value = "已加入离线任务" }
