@@ -19,6 +19,25 @@ class AudioChaptersTest {
         assertEquals("two", chapters.chapterAt(1000)?.title)
         assertNull(chapters.chapterAt(2000))
     }
+    @Test fun previousNeverSkipsShortChaptersAndRestartsOnlyAfterThreeSeconds() {
+        val chapters = normalizeChapters(listOf(
+            AudioChapter("序章", 0), AudioChapter("片头", 500), AudioChapter("正文", 1000),
+        ), 12000)
+        assertNull(chapters.chapterTarget(100, false))
+        assertEquals("序章", chapters.chapterTarget(500, false)?.title)
+        assertEquals("片头", chapters.chapterTarget(1200, false)?.title)
+        assertEquals("片头", chapters.chapterTarget(4000, false)?.title)
+        assertEquals("正文", chapters.chapterTarget(4001, false)?.title)
+        assertEquals("正文", chapters.chapterTarget(999, true)?.title)
+        assertNull(chapters.chapterTarget(1100, true))
+    }
+
+    @Test fun chapterNavigationFromGapUsesTheImmediateNeighbors() {
+        val chapters = listOf(AudioChapter("一", 100, 500), AudioChapter("二", 900, 2000))
+        assertEquals("一", chapters.chapterTarget(600, false)?.title)
+        assertEquals("二", chapters.chapterTarget(600, true)?.title)
+    }
+
     @Test fun `unknown file duration leaves last chapter open`() {
         val chapters = normalizeChapters(listOf(AudioChapter("one", 1000, -1)), null)
         assertNull(chapters.single().endMs)

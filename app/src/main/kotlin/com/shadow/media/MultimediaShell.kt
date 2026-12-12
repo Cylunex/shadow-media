@@ -2,6 +2,8 @@
 @file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package com.shadow.media
 
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import android.content.Intent
 import androidx.compose.foundation.combinedClickable
 import android.content.res.Configuration
@@ -23,6 +25,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -104,7 +108,7 @@ import com.shadow.media.reading.ReaderActivity
     }
     var localVideoScreen by rememberSaveable { mutableStateOf(false) }
     var localLinkUri by rememberSaveable { mutableStateOf<String?>(null) }
-    val localLink = remember(localLinkUri) { localLinkUri?.let { android.net.Uri.parse(it).localMediaLink() } }
+    val localLink = remember(localLinkUri) { localLinkUri?.let { it.toUri().localMediaLink() } }
     var continueScreen by rememberSaveable { mutableStateOf(false) }
     var workAsset by remember { mutableStateOf<LibraryAssetEntity?>(null) }
     var offlineScreen by rememberSaveable { mutableStateOf(false) }
@@ -182,15 +186,19 @@ import com.shadow.media.reading.ReaderActivity
             startImport {
                 var success = 0; val failed = mutableListOf<String>()
                 try {
-                    uris.take(2000).forEachIndexed { index, uri ->
-                        importing = "正在导入 ${index + 1} / ${uris.size}"
+                    val selected = uris.take(2000)
+                    selected.forEachIndexed { index, uri ->
+                        importing = "正在导入 ${index + 1} / ${selected.size}"
                         try {
-                            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             container.library.importDocument(uri); success++
                         } catch (e: CancellationException) { throw e }
                         catch (e: Exception) { failed += e.message ?: "文件不受支持" }
                     }
-                    message = "已导入 $success 个文件" + if (failed.isEmpty()) "" else "，${failed.size} 个失败：${failed.first()}"
+                    message = buildString {
+                        append("已导入 $success 个文件")
+                        if (failed.isNotEmpty()) append("，${failed.size} 个失败：${failed.first()}")
+                        if (uris.size > selected.size) append("，另有 ${uris.size - selected.size} 个超出单次上限，请分批导入")
+                    }
                 } finally { importing = null }
             }
         }
@@ -200,7 +208,6 @@ import com.shadow.media.reading.ReaderActivity
             startImport {
                 importing = "正在保存漫画目录的离线副本"
                 try {
-                    context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     container.library.importImageDirectory(uri)
                     message = "漫画目录已导入，原图片未修改"
                 } catch (e: CancellationException) { throw e }
@@ -217,12 +224,12 @@ import com.shadow.media.reading.ReaderActivity
     fun selectModule(value: MediaModule) {
         if (value == module) return
         resetUtility(); moduleKey = value.name
-        navigationPreferences.edit().putString("module", value.name).apply()
+        navigationPreferences.edit { putString("module", value.name) }
         viewModel.showHome()
     }
     fun selectDestination(value: MediaDestination) {
         resetUtility(); destinationKey = value.name
-        navigationPreferences.edit().putString("tab:${module.name}", value.name).apply()
+        navigationPreferences.edit { putString("tab:${module.name}", value.name) }
         viewModel.showHome()
     }
     fun resumeRow(row: ContinueRow) {
@@ -318,7 +325,7 @@ import com.shadow.media.reading.ReaderActivity
                         onCatalogs = { generalSettings = false; catalogScreen = true; allCatalogs = true }, onNovel = { selectModule(MediaModule.NOVEL); generalSettings = false; novelAccountScreen = true },
                         onOffline = { offlineScreen = true }, onContinue = { continueScreen = true }, onVideos = { localVideoScreen = true })
                     destination == MediaDestination.SETTINGS && !localShelf -> ModuleSettingsScreen(module, showContinue,
-                        onShowContinue = { value -> showContinue = value; navigationPreferences.edit().putBoolean("continue:${module.name}", value).apply() },
+                        onShowContinue = { value -> showContinue = value; navigationPreferences.edit { putBoolean("continue:${module.name}", value) } },
                         onAction = { action ->
                             resetUtility(); viewModel.showHome()
                             when (action) {
@@ -557,7 +564,7 @@ import com.shadow.media.reading.ReaderActivity
         item { Text(if (pendingSync > 0) "待发送进度：$pendingSync 条 · 应用打开时自动重试，已移除账号的记录保留在本机" else "当前没有待发送的进度记录", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         item { Text("界面外观", style = MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf("深色", "浅色", "跟随系统").forEach { value ->
-                FilterChip(theme == value, { theme = value; appearance.edit().putString("theme", value).apply() }, { Text(value) })
+                FilterChip(theme == value, { theme = value; appearance.edit { putString("theme", value) } }, { Text(value) })
             } }
         }
     }
@@ -668,12 +675,12 @@ private fun audioTime(value: Long): String { val seconds = value.coerceAtLeast(0
     var panel by remember { mutableStateOf<String?>(null) }
     var drag by remember(state.currentIndex, state.queue.getOrNull(state.currentIndex)) { mutableStateOf<Float?>(null) }
     LazyColumn(Modifier.fillMaxSize().statusBarsPadding(), contentPadding = PaddingValues(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        item { Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回") }; Text("正在收听", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium); IconButton(onClick = { panel = "队列" }) { Icon(Icons.Rounded.QueueMusic, "播放队列") } } }
+        item { Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回") }; Text("正在收听", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium); IconButton(onClick = { panel = "队列" }) { Icon(Icons.AutoMirrored.Rounded.QueueMusic, "播放队列") } } }
         item { if (item != null) PublicationCover(requireNotNull(item), Modifier.widthIn(max = 360.dp).fillMaxWidth().aspectRatio(1f)) else Icon(Icons.Rounded.Headphones, null, Modifier.size(140.dp)) }
         item { Column(horizontalAlignment = Alignment.CenterHorizontally) { Text(item?.title ?: state.title.ifBlank { "选择一本有声书" }, style = MaterialTheme.typography.headlineSmall, maxLines = 3); Text(item?.author.orEmpty(), color = MaterialTheme.colorScheme.onSurfaceVariant) } }
         if (state.chapters.isNotEmpty()) item {
             TextButton(onClick = { panel = "章节" }) {
-                Icon(Icons.Rounded.FormatListBulleted, null)
+                Icon(Icons.AutoMirrored.Rounded.FormatListBulleted, null)
                 Text("${currentChapter?.title ?: "查看章节"} · ${state.chapters.size} 章", maxLines = 2)
             }
         }

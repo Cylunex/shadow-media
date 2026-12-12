@@ -136,8 +136,11 @@ internal class LiveGuideController(
             val results = batch.map { url ->
                 async {
                     try { liveGuideRepository.load(source.id, url, source.allowInsecureHttp, ids) }
-                    catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { emptyList() }
+                    catch (_: Exception) {
+                        // A feed may time out internally. Propagate cancellation of the whole refresh only.
+                        currentCoroutineContext().ensureActive()
+                        emptyList()
+                    }
                 }
             }.awaitAll()
             for (rows in results) {

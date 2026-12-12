@@ -14,12 +14,13 @@ class ExternalCastProgressTest {
     private val key = version.castKey
     private val remote = CastPlaybackState(positionMs = 43_000, durationMs = 90_000)
 
-    @Test fun rendererResetOnStopPreservesTheExternalPositionButExplicitSeekToZeroWins() {
+    @Test fun rendererResetOnStopPreservesDirectAndTranscodedPositionsButExplicitSeekToZeroWins() {
         val stopped = DlnaPosition(0, 0, "STOPPED", "")
-        assertEquals(remote, remote.pollPosition(stopped, 0, external = true))
-        assertEquals(remote, remote.pollPosition(stopped.copy(transport = "NO_MEDIA_PRESENT"), 0, external = true))
-        assertEquals(0L, remote.pollPosition(stopped.copy(transport = "PAUSED_PLAYBACK"), 0, external = true).positionMs)
-        assertEquals(3_000L, remote.pollPosition(stopped, 3_000, external = false).positionMs)
+        assertEquals(remote, remote.pollPosition(stopped, 0))
+        assertEquals(remote, remote.pollPosition(stopped.copy(transport = "NO_MEDIA_PRESENT"), 0))
+        assertEquals(0L, remote.pollPosition(stopped.copy(transport = "PAUSED_PLAYBACK"), 0).positionMs)
+        assertEquals(remote, remote.pollPosition(stopped, 3_000))
+        assertEquals(3_000L, remote.pollPosition(stopped.copy(transport = "PLAYING"), 3_000).positionMs)
     }
 
     @Test fun extensionlessCastUsesTheRefreshedTypeThenTheOriginalAndFinallyTheFilename() {
@@ -42,12 +43,24 @@ class ExternalCastProgressTest {
         store.start(key)
         store.save(key, remote)
         assertEquals(MediaKey("external:mdc:one", version.id), externalHistoryKey(version.sourceId, version.id))
-        assertNull(store.get(externalHistoryKey(version.sourceId, version.id)))
+        assertNull(store.get(key.copy(sourceId = "external:mdc:one")))
         assertEquals(CastProgress(43_000, 90_000), store.externalProgress(version, 3_000, null, false))
         for (other in listOf(version.copy(sourceId = "mdc:two"), version.copy(id = "film:version:other"))) {
             assertEquals(CastProgress(3_000, 88_000), store.externalProgress(other, 3_000, 88_000, false))
         }
         assertEquals(CastProgress(54_000, 90_000), store.externalProgress(version, 54_000, 90_000, true))
+    }
+
+    @Test fun duplicateQueueEntriesCannotConsumeOrInheritEachOthersCastPosition() {
+        val first = version.copy(queueEntryId = "first")
+        val second = version.copy(queueEntryId = "second")
+        store.start(first.castKey)
+        store.save(first.castKey, remote)
+        store.localPlayer(second.castKey, attached = true)
+        assertNull(store.take(second.castKey))
+        assertNull(store.get(version.castKey))
+        assertEquals(CastProgress(0, null), store.externalProgress(second, 0, null, false))
+        assertEquals(43_000L, store.take(first.castKey))
     }
 
     @Test fun stopKeepsOneReturnSeekForThePausedPageThenLocalPlaybackWins() {
@@ -58,6 +71,16 @@ class ExternalCastProgressTest {
         assertEquals(43_000L, store.take(key))
         assertNull(store.take(key))
         assertEquals(6_000L, store.externalProgress(version, 6_000, null, false).positionMs)
+    }
+
+    @Test fun embyHistoryCapturesTheRendererDurationAndPositionBeforeTheReturnSeek() {
+        val emby = CastKey("emby:one", "movie")
+        store.start(emby)
+        store.save(emby, remote)
+        val captured = store.playbackProgress(emby, 5_000, 10_000)
+        assertEquals(43_000L, store.take(emby))
+        assertEquals(CastProgress(43_000, 90_000), captured)
+        assertEquals(CastProgress(7_000, 10_000), store.playbackProgress(emby, 7_000, 10_000))
     }
 
     @Test fun delayedStopOrFinalPollCannotReArmAConsumedSeek() {
@@ -75,22 +98,22 @@ class ExternalCastProgressTest {
         store.save(key, remote.copy(durationMs = 0))
         store.finish(key)
         val snapshot = store.externalProgress(version, 2_000, 89_000, false)
-        store.externalPlayer(key, attached = false)
-        store.externalPlayer(key, attached = true)
+        store.localPlayer(key, attached = false)
+        store.localPlayer(key, attached = true)
         assertEquals(CastProgress(43_000, 89_000), snapshot)
         assertEquals(CastProgress(0, null), store.externalProgress(version, 0, null, false))
     }
 
     @Test fun castOutlivingThePlayerDropsItsReturnSeekOnceStopped() {
         store.start(key)
-        store.externalPlayer(key, attached = false)
+        store.localPlayer(key, attached = false)
         store.save(key, remote)
         assertEquals(43_000L, store.get(key)?.positionMs)
         store.finish(key)
         assertNull(store.get(key))
         store.start(key)
-        store.externalPlayer(key, attached = false)
-        store.externalPlayer(key, attached = true)
+        store.localPlayer(key, attached = false)
+        store.localPlayer(key, attached = true)
         store.save(key, remote)
         store.finish(key)
         assertEquals(43_000L, store.take(key))
@@ -101,7 +124,7 @@ class ExternalCastProgressTest {
         assertEquals(CastProgress(4_000, 44_000), store.externalProgress(cached, 4_000, 44_000, false))
         store.start(cached.castKey)
         store.save(cached.castKey, remote)
-        store.externalPlayer(key, attached = false)
+        store.localPlayer(key, attached = false)
         assertNull(store.take(key))
         store.finish(cached.castKey)
         assertEquals(43_000L, store.take(cached.castKey))

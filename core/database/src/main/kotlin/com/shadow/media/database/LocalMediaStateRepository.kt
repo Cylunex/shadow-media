@@ -42,7 +42,12 @@ class LocalMediaStateRepository(private val dao: ShadowMediaDao) {
 
     suspend fun recordHistory(item: MediaHistoryEntity) = dao.upsertHistory(item)
 
-    suspend fun history(stableKey: String): MediaHistoryEntity? = dao.history(stableKey)
+    suspend fun history(stableKey: String): MediaHistoryEntity? =
+        if (stableKey.startsWith("tvbox:")) dao.latestHistory(listOf(stableKey, "external:$stableKey"))
+        else dao.history(stableKey)
+
+    suspend fun startedVideoIds(providerId: String, itemIds: List<String>): Set<String> =
+        itemIds.chunked(500).flatMap { page -> dao.startedVideoIds(page.map { "$providerId:$it" }) }.toSet()
 
     fun episodeHistory(providerId: String, seriesId: String) = dao.episodeHistory(providerId, "$seriesId:")
 

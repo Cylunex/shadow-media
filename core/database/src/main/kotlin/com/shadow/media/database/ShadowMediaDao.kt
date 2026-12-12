@@ -24,6 +24,14 @@ interface ShadowMediaDao {
     @Query("SELECT * FROM media_history WHERE stableKey = :stableKey LIMIT 1")
     suspend fun history(stableKey: String): MediaHistoryEntity?
 
+    @Query("""SELECT * FROM media_history WHERE stableKey IN (:keys)
+        ORDER BY lastPlayedAtEpochMs DESC, stableKey DESC LIMIT 1""")
+    suspend fun latestHistory(keys: List<String>): MediaHistoryEntity?
+
+    @Query("""SELECT itemId FROM media_history WHERE stableKey IN (:keys)
+        AND (completed = 1 OR positionMs > 0)""")
+    suspend fun startedVideoIds(keys: List<String>): List<String>
+
     @Query("""SELECT * FROM media_history WHERE providerId = :providerId
         AND substr(itemId, 1, length(:prefix)) = :prefix
         ORDER BY lastPlayedAtEpochMs DESC, itemId""")

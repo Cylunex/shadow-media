@@ -9,6 +9,17 @@ class SafeArchivesTest {
     @Test fun `natural page sorting`() {
         assertEquals(listOf("1.jpg", "2.jpg", "10.jpg"), listOf("10.jpg", "2.jpg", "1.jpg").sortedWith(SafeArchives.naturalOrder))
     }
+    @Test fun nestedPageNamesIgnorePaddingUntilAllChunksAndExtensionsMatch() {
+        val expected = listOf("Vol2/1.jpg", "Vol2/02.jpg", "vol2/2.JPG", "Vol2/002.png",
+            "Vol2/10.jpg", "Vol2a/1.jpg", "Vol10/1.jpg")
+        assertEquals(expected, expected.reversed().sortedWith(SafeArchives.naturalOrder))
+    }
+
+    @Test fun numericPagesAcceptFullWidthDigitsAndVeryLongChapterNumbers() {
+        val expected = listOf("00.jpg", "０.jpg", "２.jpg", "１０.jpg", "9".repeat(200) + ".jpg", "1" + "0".repeat(200) + ".jpg")
+        assertEquals(expected, expected.reversed().sortedWith(SafeArchives.naturalOrder))
+    }
+
     @Test(expected = IllegalArgumentException::class) fun `reject traversal`() { SafeArchives.requireSafeName("../../secret") }
     @Test(expected = IllegalArgumentException::class) fun `bounded stream rejects overflow`() { SafeArchives.readBounded(ByteArray(30).inputStream(), 20) }
     @Test fun `GB18030 is decoded`() { assertEquals("中文小说", TextPublication.decode("中文小说".toByteArray(charset("GB18030")))) }

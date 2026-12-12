@@ -1,6 +1,8 @@
 @file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 package com.shadow.media.audio
 
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
@@ -9,6 +11,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import androidx.media3.common.*
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.PlayerMessage
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder
 import androidx.media3.datasource.DataSource
@@ -52,12 +55,16 @@ class AudiobookService : MediaLibraryService() {
         val position = player.currentPosition.coerceAtLeast(0)
         val playing = player.playWhenReady
         val uri = current.localConfiguration?.uri ?: return
-        player.replaceMediaItem(index, current.buildUpon().setUri(uri.buildUpon().appendQueryParameter("retry", UUID.randomUUID().toString()).build()).build())
+        // Rebuild the source and seek in media time. Retries must not accumulate query parameters.
+        val fresh = uri.buildUpon().encodedQuery(uri.encodedQuery?.substringBefore("&retry="))
+            .appendQueryParameter("retry", UUID.randomUUID().toString()).build()
+        player.replaceMediaItem(index, current.buildUpon().setUri(fresh).build())
         player.prepare(); player.seekTo(position); player.playWhenReady = playing
     }
     private var sleepDeadline = 0L
     private var stopAfterTrack: String? = null
     private var chapterStop: Pair<String, Long>? = null
+    private var chapterMessage: PlayerMessage? = null
     private var jumpToLastChapter: String? = null
     private var mode = AudioMode.AUDIOBOOK
     private val candidates = AudioCandidateSessions()
@@ -110,7 +117,7 @@ class AudiobookService : MediaLibraryService() {
                             repeatMode = Player.REPEAT_MODE_OFF
                             shuffleModeEnabled = false
                         }
-                        getSharedPreferences("audio_preferences", MODE_PRIVATE).edit().putString("mode", active.name).apply()
+                        getSharedPreferences("audio_preferences", MODE_PRIVATE).edit { putString("mode", active.name) }
                     }
                     pendingResumption?.let { restored ->
                         if ((0 until mediaItemCount).map { getMediaItemAt(it).entryId() } == restored.items.map { it.entryId() }) {
@@ -124,7 +131,11 @@ class AudiobookService : MediaLibraryService() {
                         savePosition(oldPosition.mediaItem, oldPosition.positionMs, null,
                             reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION, stopped = true)
                         clearProgressSession()
-                    } else if (reason == Player.DISCONTINUITY_REASON_SEEK) saveCurrent(playbackState == Player.STATE_ENDED)
+                    } else if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                        jumpToLastChapter = null
+                        checkChapterStop()
+                        saveCurrent(playbackState == Player.STATE_ENDED)
+                    }
                 }
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                     val entry = mediaItem?.entryId()
@@ -135,7 +146,11 @@ class AudiobookService : MediaLibraryService() {
                         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) pause()
                         clearSleep()
                     }
-                    if (recoveryEntry != entry) { recoveryController.manualRetry(); recoveryEntry = entry }
+                    if (recoveryEntry != entry) {
+                        pausedAt = 0
+                        recoveryController.manualRetry()
+                        recoveryEntry = entry
+                    }
                     candidates.activate(entry)
                     AudioDiagnostics.format.value = ""
                     listening.sample(this@apply, transition = true)
@@ -151,15 +166,7 @@ class AudiobookService : MediaLibraryService() {
                     val entry = currentMediaItem?.entryId() ?: return
                     val failure = classifyPlaybackFailure(error, LibraryResources.offlineOnly)
                     if (recoveryController.recover(failure)) return
-                    if (candidates.advance(entry)) {
-                        val position = currentPosition
-                        val requestedPlay = playWhenReady
-                        val current = requireNotNull(currentMediaItem)
-                        val uri = current.localConfiguration?.uri ?: return
-                        // A new representation has different byte offsets. Rebuild this source and seek in media time.
-                        replaceMediaItem(currentMediaItemIndex, current.buildUpon().setUri(uri.buildUpon().appendQueryParameter("retry", UUID.randomUUID().toString()).build()).build())
-                        prepare(); seekTo(position); playWhenReady = requestedPlay
-                    }
+                    if (candidates.advance(entry)) retryCurrentAudio()
                 }
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (playbackState == Player.STATE_READY) { recoveryController.ready(); startProgressSession() }
@@ -183,7 +190,7 @@ class AudiobookService : MediaLibraryService() {
                 }
                 override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
                     if (!applyingQueue && mode != AudioMode.MUSIC) currentMediaItem?.mediaId?.let {
-                        getSharedPreferences("audio_preferences", MODE_PRIVATE).edit().putFloat("speed:$it", playbackParameters.speed).apply()
+                        getSharedPreferences("audio_preferences", MODE_PRIVATE).edit { putFloat("speed:$it", playbackParameters.speed) }
                     }
                 }
                 override fun onEvents(player: Player, events: Player.Events) {
@@ -225,9 +232,7 @@ class AudiobookService : MediaLibraryService() {
                 delay(1000)
                 listening.sample(player)
                 updatePreloading()
-                chapterStop?.let { (entry, end) ->
-                    if (entry != player.currentMediaItem?.entryId() || player.currentPosition >= end) { player.pause(); clearSleep() }
-                }
+                checkChapterStop()
                 if (sleepDeadline > 0 && SystemClock.elapsedRealtime() >= sleepDeadline) { player.pause(); clearSleep() }
                 publishSleep()
                 if (player.isPlaying && ++tick % 5 == 0) { startProgressSession(); saveCurrent(); persistQueue() }
@@ -271,7 +276,17 @@ class AudiobookService : MediaLibraryService() {
         LibraryResources.audioEvent?.invoke(AudioProgressSnapshot(item.mediaId, position.coerceAtLeast(0), !player.isPlaying,
             player.isCurrentMediaItemSeekable, player.playbackState == Player.STATE_READY || completed, stopped, requireNotNull(item.entryId())))
     }
+    private fun checkChapterStop() {
+        val (entry, end) = chapterStop ?: return
+        if (entry == player.currentMediaItem?.entryId() && player.currentPosition >= end) {
+            clearSleep()
+            player.pause()
+        }
+    }
+
     private fun clearSleep() {
+        chapterMessage?.cancel()
+        chapterMessage = null
         sleepDeadline = 0; stopAfterTrack = null; chapterStop = null
         if (::player.isInitialized) player.pauseAtEndOfMediaItems = false
         AudioSleep.remaining.value = 0
@@ -289,7 +304,7 @@ class AudiobookService : MediaLibraryService() {
         val asset = metadata?.source ?: throw QueueEntryUnavailable("音频已从书库移除或分类已变化")
         if (revision != null && asset.revision != revision) throw QueueEntryUnavailable("音频版本已变化")
         // Stable URI only; network resolution stays on the Media3 loader thread.
-        val uri = Uri.parse("shadow-audio://${asset.id}/audio.${asset.format}?revision=${Uri.encode(asset.revision)}&entry=$entryId")
+        val uri = "shadow-audio://${asset.id}/audio.${asset.format}?revision=${Uri.encode(asset.revision)}&entry=$entryId".toUri()
         if (uri.scheme !in setOf("content", "file", "shadow-audio")) throw QueueEntryUnavailable("音频资源引用无效")
         val chapters = metadata.chapters
         val extras = Bundle().apply { putString(ENTRY_ID, entryId); putString(REVISION, asset.revision); putString(MODE, asset.kind)
@@ -355,7 +370,7 @@ class AudiobookService : MediaLibraryService() {
         val speed = selected?.let { getSharedPreferences("audio_preferences", MODE_PRIVATE).getFloat("speed:${it.assetId}", 1f) } ?: 1f
         val snapshot = AudioQueueSnapshot(AudioQueueEntity(AUDIOBOOK_QUEUE, selected?.entryId, position, speed, Player.REPEAT_MODE_OFF, false), entries)
         queueDao.save(snapshot)
-        prefs.edit().remove("ids").remove("selected").apply()
+        prefs.edit { remove("ids").remove("selected") }
         return snapshot
     }
     private fun applyQueue(restored: RestoredQueue) {
@@ -365,7 +380,7 @@ class AudiobookService : MediaLibraryService() {
             val queue = restored.snapshot.queue
             mode = AudioMode.valueOf(queue.id)
             player.setAudioAttributes(AudioAttributes.Builder().setContentType(if (mode == AudioMode.MUSIC) C.AUDIO_CONTENT_TYPE_MUSIC else C.AUDIO_CONTENT_TYPE_SPEECH).setUsage(C.USAGE_MEDIA).build(), true)
-            getSharedPreferences("audio_preferences", MODE_PRIVATE).edit().putString("mode", mode.name).apply()
+            getSharedPreferences("audio_preferences", MODE_PRIVATE).edit { putString("mode", mode.name) }
             val index = restored.items.indexOfFirst { it.entryId() == queue.currentEntryId }.coerceAtLeast(0)
             player.setMediaItems(restored.items, index, queue.positionMs)
             restoreParameters(restored)
@@ -457,19 +472,22 @@ class AudiobookService : MediaLibraryService() {
         override fun onCustomCommand(session: MediaSession, controller: MediaSession.ControllerInfo, customCommand: SessionCommand, args: Bundle): ListenableFuture<SessionResult> {
             if (customCommand.customAction == CHAPTER) {
                 val next = args.getBoolean("next")
-                val chapters = player.audioChapters()
-                val position = player.currentPosition
-                val current = chapters.chapterAt(position)
-                val target = if (next) chapters.firstOrNull { it.startMs > (current?.startMs ?: position) }
-                    else chapters.lastOrNull { it.startMs < position - 3000 }
-                chapterStop = null; jumpToLastChapter = null
+                val target = player.audioChapters().chapterTarget(player.currentPosition, next)
+                if (next && target == null && !player.hasNextMediaItem()) {
+                    return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
+                }
+                if (chapterStop != null) clearSleep()
+                jumpToLastChapter = null
                 if (target != null) player.seekTo(target.startMs)
-                else if (next && player.hasNextMediaItem()) player.seekToNextMediaItem()
-                else if (!next && player.hasPreviousMediaItem()) {
+                else if (next) player.seekToNextMediaItem()
+                else if (player.hasPreviousMediaItem()) {
                     val index = player.previousMediaItemIndex
-                    jumpToLastChapter = player.getMediaItemAt(index).entryId()
-                    player.seekTo(index, 0)
-                } else if (!next) player.seekTo(0)
+                    val previous = player.getMediaItemAt(index)
+                    // Server chapters are already in the queue. Embedded chapters arrive on READY.
+                    val last = previous.storedChapters().maxOfOrNull { it.startMs }?.takeIf { it >= 0 }
+                    if (last == null) jumpToLastChapter = previous.entryId()
+                    player.seekTo(index, last ?: 0)
+                } else player.seekTo(0)
                 return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
             }
             if (customCommand.customAction == SWITCH_MODE) {
@@ -497,7 +515,13 @@ class AudiobookService : MediaLibraryService() {
             if (minutes == -2 && chapterEnd == null) return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
             clearSleep()
             if (minutes == -2) {
-                chapterStop = requireNotNull(entry) to requireNotNull(chapterEnd)
+                val end = requireNotNull(chapterEnd)
+                chapterStop = requireNotNull(entry) to end
+                // Schedule in media time so playback speed changes cannot skew the chapter boundary.
+                // The track boundary prevents spillover when this is the final chapter.
+                player.pauseAtEndOfMediaItems = true
+                chapterMessage = player.createMessage { _, _ -> checkChapterStop() }
+                    .setLooper(player.applicationLooper).setPosition(end).send()
             } else if (minutes == -1) {
                 stopAfterTrack = requireNotNull(entry)
                 // Stop at the media boundary, before the next item (or repeat) starts rendering.

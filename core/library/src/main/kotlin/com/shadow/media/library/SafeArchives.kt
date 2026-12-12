@@ -74,18 +74,44 @@ object SafeArchives {
         return factory.newDocumentBuilder().apply { setEntityResolver { _, _ -> throw org.xml.sax.SAXException("外部 XML 资源被阻止") } }.parse(bytes.inputStream())
     }
 
+    // Compare digit runs in place. A long chapter number need never fit into an integer.
     val naturalOrder = Comparator<String> { a, b ->
-        val chunks = Regex("\\d+|\\D+")
-        val left = chunks.findAll(a).map { it.value }.toList()
-        val right = chunks.findAll(b).map { it.value }.toList()
-        var comparison = 0
-        for (index in 0 until minOf(left.size, right.size)) {
-            val l = left[index]; val r = right[index]
-            comparison = if (l.first().isDigit() && r.first().isDigit())
-                l.toBigInteger().compareTo(r.toBigInteger()) else l.compareTo(r, ignoreCase = true)
-            if (comparison != 0) break
+        var i = 0
+        var j = 0
+        while (i < a.length && j < b.length) {
+            val leftNumber = a[i].isDigit()
+            val rightNumber = b[j].isDigit()
+            if (leftNumber != rightNumber) {
+                // Treat non-ASCII digits in the same numeric group as ASCII digits.
+                return@Comparator (if (leftNumber) '0' else a[i]).compareTo(if (rightNumber) '0' else b[j])
+            }
+            if (leftNumber) {
+                while (i < a.length && a[i].digitToIntOrNull() == 0) i++
+                while (j < b.length && b[j].digitToIntOrNull() == 0) j++
+                val startA = i
+                val startB = j
+                while (i < a.length && a[i].isDigit()) i++
+                while (j < b.length && b[j].isDigit()) j++
+                val digits = i - startA
+                if (digits != j - startB) return@Comparator digits.compareTo(j - startB)
+                for (offset in 0 until digits) {
+                    val order = a[startA + offset].digitToInt() - b[startB + offset].digitToInt()
+                    if (order != 0) return@Comparator order
+                }
+            } else {
+                while (i < a.length && j < b.length && !a[i].isDigit() && !b[j].isDigit()) {
+                    val left = a[i++]
+                    val right = b[j++]
+                    if (left != right) {
+                        val order = left.uppercaseChar().lowercaseChar().compareTo(right.uppercaseChar().lowercaseChar())
+                        if (order != 0) return@Comparator order
+                    }
+                }
+                if (i < a.length && !a[i].isDigit()) return@Comparator 1
+                if (j < b.length && !b[j].isDigit()) return@Comparator -1
+            }
         }
-        if (comparison != 0) comparison else left.size.compareTo(right.size).takeIf { it != 0 } ?: a.compareTo(b)
+        if (i != a.length) 1 else if (j != b.length) -1 else a.compareTo(b)
     }
 }
 

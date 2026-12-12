@@ -255,12 +255,12 @@ private fun ExternalPlayerScreen(
     }
     val playbackError by runtime.error.collectAsStateWithLifecycle()
     val recovery by runtime.recovery.collectAsStateWithLifecycle()
-    fun currentExternalPosition() = container.castPlayback.returnedPosition(entry.sourceId, entry.id)
+    fun currentExternalPosition() = container.castPlayback.returnedPosition(entry.castKey)
         ?: runtime.player.currentPosition.coerceAtLeast(0L)
     fun resumeFromCast() {
         val player = runtime.player
         if (!player.playWhenReady || player.playbackState != androidx.media3.common.Player.STATE_READY) return
-        container.castPlayback.takeReturnPosition(entry.sourceId, entry.id)?.let { position ->
+        container.castPlayback.takeReturnPosition(entry.castKey)?.let { position ->
             if (player.isCurrentMediaItemSeekable) player.seekTo(position)
         }
     }
@@ -292,7 +292,7 @@ private fun ExternalPlayerScreen(
     val focusRequester = remember(runtime) { FocusRequester() }
     LaunchedEffect(runtime) { runCatching { focusRequester.requestFocus() } }
     DisposableEffect(runtime, lifecycleOwner) {
-        container.castPlayback.returnPositions.externalPlayer(entry.castKey, attached = true)
+        container.castPlayback.returnPositions.localPlayer(entry.castKey, attached = true)
         resumeFromCast()
         var resumeAfterBackground = false
         var backgroundAt = 0L
@@ -326,7 +326,7 @@ private fun ExternalPlayerScreen(
                 runtime.player.currentPosition.coerceAtLeast(0L),
                 runtime.player.duration.takeIf { it > 0 },
             )
-            container.castPlayback.returnPositions.externalPlayer(entry.castKey, attached = false)
+            container.castPlayback.returnPositions.localPlayer(entry.castKey, attached = false)
             runtime.close()
         }
     }
@@ -995,11 +995,18 @@ private fun ActivePlayer(
         ).also { it.player.setPlaybackSpeed(decoderResume?.speed ?: 1f) }
     }
     ObserveVideoStart(container, state, runtime.player)
+    val castKey = remember(session.providerId, item.id) { CastKey(session.providerId, item.id) }
+    fun currentEmbyPosition() = container.castPlayback.returnedPosition(castKey) ?: runtime.currentPositionMs
+    fun resumeFromCast() {
+        if (runtime.player.playWhenReady && runtime.player.playbackState == androidx.media3.common.Player.STATE_READY) {
+            container.castPlayback.takeReturnPosition(castKey)?.let(runtime::seekTo)
+        }
+    }
     val syncOwner = container.deviceHandoff.accountId
     LaunchedEffect(runtime, syncOwner) {
         if (syncOwner != null) lifecycleOwner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
             while (true) {
-                container.deviceHandoff.observe(session.providerId, item.id, item.name, runtime.currentPositionMs)
+                container.deviceHandoff.observe(session.providerId, item.id, item.name, currentEmbyPosition())
                 delay(3000)
             }
         }
@@ -1022,9 +1029,10 @@ private fun ActivePlayer(
         val listener = object : androidx.media3.common.Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 ended = playbackState == androidx.media3.common.Player.STATE_ENDED
+                if (playbackState == androidx.media3.common.Player.STATE_READY) resumeFromCast()
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                if (playWhenReady) container.castPlayback.takeReturnPosition(session.providerId, item.id)?.let(runtime::seekTo)
+                if (playWhenReady) resumeFromCast()
             }
         }
         runtime.player.addListener(listener)
@@ -1035,6 +1043,8 @@ private fun ActivePlayer(
     LaunchedEffect(runtime) { runCatching { focusRequester.requestFocus() } }
 
     DisposableEffect(runtime, lifecycleOwner) {
+        container.castPlayback.returnPositions.localPlayer(castKey, attached = true)
+        resumeFromCast()
         var resumeAfterBackground = false
         var backgroundAt = 0L
         runtime.setForeground(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
@@ -1062,6 +1072,7 @@ private fun ActivePlayer(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             container.recordEmbyHistory(session, item, runtime.currentPositionMs, runtime.durationMs)
+            container.castPlayback.returnPositions.localPlayer(castKey, attached = false)
             runtime.close()
         }
     }
@@ -1192,7 +1203,7 @@ private fun ActivePlayer(
                     })
             })
         if (showHandoff) DeviceHandoffPanel(container.deviceHandoff, null,
-            { container.deviceHandoff.playback(session.providerId, item.id, item.name, runtime.currentPositionMs) }, { showHandoff = false })
+            { container.deviceHandoff.playback(session.providerId, item.id, item.name, currentEmbyPosition()) }, { showHandoff = false })
         VideoPlayerFeatures(runtime.player, onHandoff = { showHandoff = true }, onCast = { showCast = true }, position = { runtime.currentPositionMs },
             duration = { runtime.durationMs }, canSeek = { runtime.isSeekSupported }, seek = runtime::seekTo,
             preferenceKey = "${session.providerId}:${plan.itemId}", onDecoderChange = { mode ->

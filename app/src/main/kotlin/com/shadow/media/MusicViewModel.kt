@@ -74,15 +74,28 @@ class MusicViewModel(private val container: AppContainer) : ViewModel() {
         job = viewModelScope.launch {
             working.value = true
             try { block() } catch (e: CancellationException) { throw e }
+            catch (_: SecurityException) { message.value = "未获得文件读取权限，请重新选择文件或目录" }
             catch (e: Exception) { message.value = e.message?.takeIf { !it.contains("http", true) } ?: "操作失败，请检查来源连接或文件授权" }
             finally { working.value = false }
         }
     }
     fun cancel() { job?.cancel() }
     fun importFiles(uris: List<Uri>) = work {
+        val files = uris.distinct()
         var imported = 0
-        for (uri in uris) { container.music.importDocument(uri); imported++ }
-        message.value = "已导入 $imported 首歌曲"
+        for (uri in files) {
+            currentCoroutineContext().ensureActive()
+            try {
+                container.music.importDocument(uri)
+                imported++
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // A missing or unreadable document should not prevent importing the rest.
+            }
+        }
+        message.value = "已导入 $imported 首歌曲" + if (imported == files.size) "" else
+            "，${files.size - imported} 个文件失败，请检查格式和读取权限"
     }
     fun importFolder(uri: Uri) = work {
         val count = container.music.importDirectory(uri) { message.value = "已索引 $it 首歌曲" }

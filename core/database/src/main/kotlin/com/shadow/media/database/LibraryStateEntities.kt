@@ -26,6 +26,14 @@ private const val CONTINUE_ROWS = LOGICAL_LIBRARY_PROGRESS + """
 , video_history AS (
  SELECT h.*, CASE WHEN h.providerId LIKE 'external:tvbox:%' THEN substr(h.providerId, 10)
                   ELSE h.providerId END AS sourceProviderId FROM media_history h
+ WHERE (h.providerId NOT LIKE 'external:tvbox:%' AND h.providerId NOT LIKE 'tvbox:%')
+    OR NOT EXISTS (
+        SELECT 1 FROM media_history other
+        WHERE other.stableKey = CASE WHEN h.providerId LIKE 'external:tvbox:%' THEN substr(h.stableKey, 10)
+                                     ELSE 'external:' || h.stableKey END
+          AND (other.lastPlayedAtEpochMs > h.lastPlayedAtEpochMs
+               OR (other.lastPlayedAtEpochMs = h.lastPlayedAtEpochMs AND other.stableKey > h.stableKey))
+    )
 ), continue_rows AS (
  SELECT 'library:' || a.id AS rowId, a.id AS assetId, a.providerId, a.itemId, a.title, a.kind,
         NULL AS positionMs, NULL AS durationMs, a.progression, a.updatedAt

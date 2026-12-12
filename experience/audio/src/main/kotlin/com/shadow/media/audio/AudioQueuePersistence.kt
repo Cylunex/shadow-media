@@ -1,5 +1,7 @@
 package com.shadow.media.audio
 
+import androidx.media3.common.Player
+import com.shadow.media.model.AudioMode
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,11 +52,15 @@ internal object AudioQueuePersistence {
 internal fun AudioQueueSnapshot.retaining(validEntryIds: Set<String>): AudioQueueSnapshot {
     val ordered = entries.sortedBy { it.ordinal }
     val retained = ordered.filter { it.entryId in validEntryIds }
-    val original = ordered.indexOfFirst { it.entryId == queue.currentEntryId }
-    val current = retained.firstOrNull { it.entryId == queue.currentEntryId }
-        ?: ordered.drop(original.coerceAtLeast(0)).firstOrNull { it.entryId in validEntryIds }
-        ?: retained.lastOrNull()
-    val shuffle = retained.sortedBy { it.shuffleOrdinal }.mapIndexed { i, entry -> entry.entryId to i }.toMap()
+    val shuffled = ordered.sortedBy { it.shuffleOrdinal }
+    // Legacy listening queues may carry music controls, but always resume sequentially.
+    val useShuffle = queue.id == AudioMode.MUSIC.name && queue.shuffleEnabled
+    val playback = if (useShuffle) shuffled else ordered
+    val original = playback.indexOfFirst { it.entryId == queue.currentEntryId }.coerceAtLeast(0)
+    val current = playback.asSequence().drop(original).firstOrNull { it.entryId in validEntryIds }
+        ?: if (useShuffle && queue.repeatMode == Player.REPEAT_MODE_ALL) playback.firstOrNull { it.entryId in validEntryIds }
+        else playback.lastOrNull { it.entryId in validEntryIds }
+    val shuffle = shuffled.filter { it.entryId in validEntryIds }.mapIndexed { i, entry -> entry.entryId to i }.toMap()
     return AudioQueueSnapshot(queue.copy(currentEntryId = current?.entryId,
         positionMs = if (current?.entryId == queue.currentEntryId) queue.positionMs.coerceAtLeast(0) else 0,
         speed = queue.speed.takeIf { it.isFinite() && it in 0.5f..3f } ?: 1f,

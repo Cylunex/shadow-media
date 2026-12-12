@@ -71,6 +71,36 @@ class LiveGuideControllerTest {
         } finally { db.close() }
     }
 
+    @Test fun individualFeedTimeoutKeepsOtherSourcesAndCancellingRefreshStopsPendingFeeds() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), ShadowMediaDatabase::class.java).build()
+        try {
+            val local = LocalMediaStateRepository(db.dao())
+            val started = CompletableDeferred<Unit>()
+            val cancelled = CompletableDeferred<Unit>()
+            val repository = object : LiveGuideRepository {
+                override suspend fun load(sourceId: String, url: String, allowInsecureHttp: Boolean,
+                    channelIds: Set<String>?): List<LiveProgram> {
+                    if (url.endsWith("/b.xml")) withTimeout(10) { awaitCancellation() }
+                    if (url.endsWith("/pending.xml")) {
+                        started.complete(Unit)
+                        try { awaitCancellation() } finally { cancelled.complete(Unit) }
+                    }
+                    return listOf(program("a", "正常节目", 0))
+                }
+            }
+            val controller = LiveGuideController(this, local, repository)
+            controller.load(source, lines)
+            val first = withTimeout(8000) { controller.state.first { !it.isLoadingGuide } }
+            assertEquals("正常节目", first.livePrograms.getValue("a").single().title)
+            assertTrue(first.liveGuideMessage!!.contains("部分来源"))
+            controller.load(source, listOf(lines.first().copy(epgUrl = "https://example.com/pending.xml")))
+            withTimeout(8000) { started.await() }
+            controller.clear()
+            withTimeout(8000) { cancelled.await() }
+            assertEquals(LiveGuideUiState(), controller.state.value)
+        } finally { db.close() }
+    }
+
     @Test fun boundedDownloadsKeepSubscriptionPriorityAndAnIdenticalRefreshSkipsRewritingRoom() = runBlocking {
         val db = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), ShadowMediaDatabase::class.java)
             .allowMainThreadQueries().build()

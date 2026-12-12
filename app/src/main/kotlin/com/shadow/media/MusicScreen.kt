@@ -1,7 +1,6 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 package com.shadow.media
 
-import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,7 +20,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -39,7 +37,6 @@ import com.shadow.media.database.*
 import com.shadow.media.model.AudioMode
 
 @Composable fun MusicScreen(container: AppContainer, controller: MediaController?, onPlaying: () -> Unit, rootSection: String? = null) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val model: MusicViewModel = viewModel(factory = remember(container) { object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T = MusicViewModel(container) as T
@@ -74,11 +71,10 @@ import com.shadow.media.model.AudioMode
     var exportPlaylist by remember { mutableStateOf<MusicPlaylistEntity?>(null) }
     var editingPlaylist by remember { mutableStateOf<MusicPlaylistEntity?>(null) }
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        uris.forEach { context.contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         if (uris.isNotEmpty()) model.importFiles(uris)
     }
     val directory = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        uri?.let { context.contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION); model.importFolder(it) }
+        uri?.let(model::importFolder)
     }
     var queueJob by remember { mutableStateOf<Job?>(null) }
     fun play(row: MusicRow? = null, index: Int = 0) {

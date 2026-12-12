@@ -17,6 +17,8 @@ import androidx.paging.*
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemKey
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
@@ -91,36 +93,42 @@ private fun continueKind(kind: String) = when (kind) {
             dao.continuing(visible, module.assetKinds.toList())
         }.flow }
     }.collectAsLazyPagingItems()
-    var nextEpisodes by remember { mutableStateOf(emptyList<Pair<EmbySession, MediaItem>>()) }
-    var nextLoading by remember { mutableStateOf(true) }
-    var nextFailure by remember { mutableStateOf(false) }
-    suspend fun loadFollowing() {
-        nextLoading = true
-        nextFailure = false
-        val result = mutableListOf<Pair<EmbySession, MediaItem>>()
-        for (account in container.sessionStore.loadAll()) {
-            try {
-                val next = container.embyRepository.nextUp(account)
-                val resume = container.embyRepository.browse(account, BrowseRequest("", setOf("Episode"), filter = MediaFilter.RESUMABLE, limit = 200)).items
-                for (item in mergeContinueAndNextUp(resume, next).filter { it.nextUp }) {
-                    val history = container.localMediaState.history("${account.providerId}:${item.id}")
-                    if (history?.completed != true && (history?.positionMs ?: 0) <= 0) result += account to item
-                }
-            } catch (e: CancellationException) { throw e } catch (_: Exception) { nextFailure = true }
-        }
-        nextEpisodes = result
-        nextLoading = false
+    val accounts = remember(module, state.session, state.savedSessions) {
+        followingAccounts(module, state).associateBy { it.providerId }
     }
-    val showNext = module == null || module == MediaModule.VIDEO
-    LaunchedEffect(module) { if (showNext) loadFollowing() else { nextEpisodes = emptyList(); nextLoading = false } }
+    val following = remember(accounts) { mutableStateMapOf<String, List<MediaItem>?>() }
+    var retry by remember(accounts) { mutableIntStateOf(0) }
+    LaunchedEffect(accounts, retry) {
+        val limit = Semaphore(3)
+        accounts.forEach { (id, account) ->
+            if (following[id] == null) launch {
+                following[id] = limit.withPermit {
+                    try {
+                        withTimeoutOrNull(15_000) {
+                            loadFollowingEpisodes(account, container.embyRepository, container.localMediaState)
+                        }
+                    } catch (_: Exception) {
+                        ensureActive()
+                        null
+                    }
+                }
+            }
+        }
+    }
+    val nextLoading = following.size < accounts.size
+    val nextFailure = following.values.any { it == null }
+    val nextEpisodes = accounts.flatMap { (id, account) -> following[id].orEmpty().map { account to it } }
     var association by remember { mutableStateOf<LibraryAssetEntity?>(null) }
     Column(Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 20.dp)) {
         Row { TextButton(onClick = onBack) { Text("返回") }; Text(module?.let { "${it.title}继续记录" } ?: "继续播放与阅读", Modifier.padding(12.dp), style = MaterialTheme.typography.headlineSmall) }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
-            if (showNext) item {
+            if (accounts.isNotEmpty()) item {
                 Text("下一集", style = MaterialTheme.typography.titleMedium)
                 if (nextLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
-                if (nextFailure) TextButton(onClick = { scope.launch { loadFollowing() } }) { Text("部分来源加载失败，重试") }
+                if (nextFailure && !nextLoading) TextButton(onClick = {
+                    following.filterValues { it == null }.keys.forEach(following::remove)
+                    retry++
+                }) { Text("下一集加载失败，重试") }
             }
             items(nextEpisodes, key = { (account, item) -> "next:${account.providerId}:${item.id}" }) { (account, item) ->
                 Card { Column(Modifier.fillMaxWidth().padding(16.dp)) {
@@ -130,7 +138,13 @@ private fun continueKind(kind: String) = when (kind) {
                     TextButton(onClick = { onContinue(ContinueRow("next:${account.providerId}:${item.id}", null, account.providerId, item.id, item.name, "EPISODE", 0, item.runTimeTicks?.div(10000), 0.0, 0)) }) { Text("播放下一集") }
                 } }
             }
-            if (rows.itemCount == 0 && nextEpisodes.isEmpty() && !nextLoading) item { Text("打开内容后，继续位置会显示在这里。") }
+            when (rows.loadState.refresh) {
+                is LoadState.Error -> item { TextButton(onClick = rows::retry) { Text("继续记录读取失败，重试") } }
+                is LoadState.Loading -> if (!nextLoading && rows.itemCount == 0) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                is LoadState.NotLoading -> if (rows.itemCount == 0 && nextEpisodes.isEmpty() && !nextLoading && !nextFailure) {
+                    item { Text("打开内容后，继续位置会显示在这里。") }
+                }
+            }
             items(rows.itemCount, key = rows.itemKey { it.rowId }) { index ->
                 val row = rows[index] ?: return@items
                 val fraction = row.progression

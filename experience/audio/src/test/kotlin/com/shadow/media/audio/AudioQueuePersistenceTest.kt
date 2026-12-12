@@ -1,5 +1,6 @@
 package com.shadow.media.audio
 
+import androidx.media3.common.Player
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -23,6 +24,35 @@ class AudioQueuePersistenceTest {
         assertEquals(0L, restored.queue.positionMs)
         assertEquals(listOf(1, 0), restored.entries.map { it.shuffleOrdinal })
     }
+    @Test fun missingSongResumesTheNextShuffleOccurrenceWithoutReorderingThePlaylist() {
+        val base = snapshot()
+        val saved = AudioQueueSnapshot(
+            base.queue.copy(id = "MUSIC", currentEntryId = "third"),
+            base.entries.map { it.copy(queueId = "MUSIC") },
+        )
+        val valid = setOf("first", "second")
+        val restored = saved.retaining(valid)
+        // Playback order was second -> third -> first. The two surviving entries share one asset.
+        assertEquals("first", restored.queue.currentEntryId)
+        assertEquals(0L, restored.queue.positionMs)
+        assertEquals(listOf("first", "second"), restored.entries.map { it.entryId })
+        assertEquals(listOf(1, 0), restored.entries.map { it.shuffleOrdinal })
+        assertEquals("second", saved.copy(queue = saved.queue.copy(shuffleEnabled = false)).retaining(valid).queue.currentEntryId)
+        assertEquals("second", base.copy(queue = base.queue.copy(currentEntryId = "third")).retaining(valid).queue.currentEntryId)
+    }
+
+    @Test fun removingLastShuffledOccurrenceWrapsOnlyWhenRepeatingThePlaylist() {
+        val base = snapshot()
+        val saved = AudioQueueSnapshot(
+            base.queue.copy(id = "MUSIC", currentEntryId = "first", repeatMode = Player.REPEAT_MODE_ALL),
+            base.entries.map { it.copy(queueId = "MUSIC") },
+        )
+        val valid = setOf("second", "third")
+        assertEquals("second", saved.retaining(valid).queue.currentEntryId)
+        val once = saved.copy(queue = saved.queue.copy(repeatMode = Player.REPEAT_MODE_OFF))
+        assertEquals("third", once.retaining(valid).queue.currentEntryId)
+    }
+
     @Test fun missingPredecessorDoesNotResetCurrentTrackPosition() {
         val restored = snapshot().retaining(setOf("second", "third"))
         assertEquals("second", restored.queue.currentEntryId)

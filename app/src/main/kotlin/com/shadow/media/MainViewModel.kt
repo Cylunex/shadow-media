@@ -44,6 +44,7 @@ import com.shadow.media.network.PlaybackOutbox
 import com.shadow.media.network.PlaybackReport
 import com.shadow.media.network.SessionStore
 import com.shadow.media.database.LocalMediaStateRepository
+import com.shadow.media.database.LibraryAssetEntity
 import com.shadow.media.model.FeatureId
 import com.shadow.media.model.MediaDetail
 import com.shadow.media.model.MediaKey
@@ -147,6 +148,16 @@ data class MainUiState(
     val isDeleting: Boolean = false,
     val isLoading: Boolean = false,
     val errorMessage: String? = null,
+)
+
+internal suspend fun LocalMediaStateRepository.resumePosition(key: MediaKey): Long =
+    history(key.stableId)?.takeUnless { it.completed }?.positionMs?.coerceAtLeast(0L) ?: 0L
+
+internal fun LibraryAssetEntity.videoEntry(
+    positionMs: Long, playing: Boolean = true, queueEntryId: String? = null,
+) = ExternalMediaEntry(
+    id = itemId, sourceId = providerId, title = title, startPositionMs = positionMs.coerceAtLeast(0L),
+    url = "shadow-cached://$id/resource.$format", playWhenReady = playing, queueEntryId = queueEntryId,
 )
 
 internal val MainUiState.detailQueue: Boolean
@@ -500,7 +511,7 @@ class MainViewModel(
         val plan = if (cached == null) repository.playbackPlan(session, item.id) else null
         acceptHandoff(attempt, session.takeIf { cached == null })
         if (cached != null) {
-            showOfflineVideo(cached, position, attempt.token)
+            openExternalVideo(cached.videoEntry(position), attempt.token)
             return
         }
         if (state.value.session != session) restoreSession(session, sessionStore.loadAll())
@@ -876,17 +887,36 @@ class MainViewModel(
     }
 
     fun playUnifiedItem(item: UnifiedMediaItem, queueEntryId: String? = null, playWhenReady: Boolean = true,
-        useSavedPosition: Boolean = true) {
+        useSavedPosition: Boolean = true, onQueueFailure: (() -> Unit)? = null) {
         if (com.shadow.media.model.contentKind(item.type) in setOf(com.shadow.media.model.ContentKind.FOLDER, com.shadow.media.model.ContentKind.SERIES)) {
             openUnifiedItem(item); return
         }
         cancelContentRequests()
         contentRequest = viewModelScope.launch {
-            if (!tryOfflineVideo(item.key, item.progressMs)) playUnifiedOnline(item, queueEntryId, playWhenReady, useSavedPosition)
+            try {
+                val cached = offlineVideo(item.key)
+                if (cached != null) {
+                    val position = if (useSavedPosition && item.progressMs == 0L && queueEntryId == null) {
+                        localMediaState.resumePosition(item.key)
+                    } else item.progressMs
+                    ensureActive()
+                    openExternalVideo(cached.videoEntry(position, playWhenReady, queueEntryId))
+                } else {
+                    ensureActive()
+                    playUnifiedOnline(item, queueEntryId, playWhenReady, useSavedPosition, onQueueFailure)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                ensureActive()
+                onQueueFailure?.invoke()
+                showError(e)
+            }
         }
     }
     private fun playUnifiedOnline(
         item: UnifiedMediaItem, queueEntryId: String? = null, playWhenReady: Boolean = true, useSavedPosition: Boolean = true,
+        onQueueFailure: (() -> Unit)? = null,
     ) {
         cancelContentRequests()
         if (com.shadow.media.model.contentKind(item.type) in setOf(
@@ -894,7 +924,11 @@ class MainViewModel(
             update { copy(pendingPublication = item) }
             return
         }
-        val provider = providerRegistry.provider(item.key.providerId) ?: return
+        val provider = providerRegistry.provider(item.key.providerId) ?: run {
+            onQueueFailure?.invoke()
+            showError(IllegalStateException("来源已断开，请重新连接"))
+            return
+        }
         if (provider is MdcMediaProvider) {
             contentRequest = viewModelScope.launch {
                 update { copy(isLoading = true, errorMessage = null) }
@@ -953,6 +987,7 @@ class MainViewModel(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 ensureActive()
+                onQueueFailure?.invoke()
                 if (provider is MdcTvBoxProvider) localMediaState.recordSiteResult(item.key.providerId, item.key.itemId.substringBefore(':'), false, null)
                 showError(e)
             }
@@ -971,8 +1006,7 @@ class MainViewModel(
         if (provider is MdcTvBoxProvider) lineHealth?.recordResolve(
             item.key.providerId, item.key.itemId.substringBefore(':'), android.os.SystemClock.elapsedRealtime() - resolveStarted)
         val position = if (useSavedPosition && (provider is MdcTvBoxProvider || item.key.providerId.startsWith("tvbox:")) && item.progressMs == 0L) {
-            localMediaState.history(externalHistoryKey(item.key.providerId, item.key.itemId).stableId)
-                ?.takeUnless { it.completed }?.positionMs ?: 0L
+            localMediaState.resumePosition(item.key)
         } else item.progressMs
         return ExternalMediaEntry(
             queueEntryId = queueEntryId, playWhenReady = playWhenReady,
@@ -1610,45 +1644,35 @@ class MainViewModel(
         it.kind in setOf("MOVIE", "EPISODE") && com.shadow.media.library.LibraryResources.hasOfflineMedia?.invoke(it) == true
     }
 
-    private suspend fun tryOfflineVideo(key: MediaKey, positionMs: Long): Boolean {
-        val asset = offlineVideo(key) ?: return false
-        showOfflineVideo(asset, positionMs)
-        return true
-    }
-    fun continueLegacy(row: com.shadow.media.database.ContinueRow) {
+    fun continueLegacy(row: com.shadow.media.database.ContinueRow) =
+        resumeVideo(MediaKey(row.providerId, row.itemId), row.positionMs ?: 0)
+
+    fun continueLibraryVideo(asset: LibraryAssetEntity) = resumeVideo(MediaKey(asset.providerId, asset.itemId))
+
+    fun playOfflineAsset(asset: LibraryAssetEntity) = resumeVideo(MediaKey(asset.providerId, asset.itemId), offline = asset)
+
+    private fun resumeVideo(key: MediaKey, positionMs: Long? = null, offline: LibraryAssetEntity? = null) {
         cancelContentRequests()
         contentRequest = viewModelScope.launch {
-            val key = MediaKey(row.providerId, row.itemId)
             try {
-                if (tryOfflineVideo(key, row.positionMs ?: 0)) return@launch
+                val position = positionMs ?: localMediaState.resumePosition(key)
+                val cached = offline ?: offlineVideo(key)
+                ensureActive()
+                if (cached != null) {
+                    openExternalVideo(cached.videoEntry(position))
+                    return@launch
+                }
                 val provider = requireNotNull(providerRegistry.provider(key.providerId)) { "来源已断开，请重新连接" }
                 val item = provider.detail(key).item
                 ensureActive()
-                playUnifiedOnline(item.copy(progressMs = row.positionMs ?: 0))
-            } catch (e: CancellationException) { throw e } catch (e: Exception) { showError(e) }
+                playUnifiedOnline(item.copy(progressMs = position))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                ensureActive()
+                showError(e)
+            }
         }
-    }
-    fun continueLibraryVideo(asset: com.shadow.media.database.LibraryAssetEntity) {
-        viewModelScope.launch {
-            val history = localMediaState.history("${asset.providerId}:${asset.itemId}")
-            continueLegacy(com.shadow.media.database.ContinueRow("", null, asset.providerId, asset.itemId, asset.title, asset.kind,
-                history?.takeUnless { it.completed }?.positionMs ?: 0, history?.durationMs, null, 0))
-        }
-    }
-    fun playOfflineAsset(asset: com.shadow.media.database.LibraryAssetEntity) {
-        cancelContentRequests()
-        contentRequest = viewModelScope.launch {
-            val history = localMediaState.history("${asset.providerId}:${asset.itemId}")
-            showOfflineVideo(asset, history?.takeUnless { it.completed }?.positionMs ?: 0)
-        }
-    }
-    private fun com.shadow.media.database.LibraryAssetEntity.videoEntry(positionMs: Long, playing: Boolean = true) =
-        ExternalMediaEntry(id = itemId, sourceId = providerId, title = title, startPositionMs = positionMs,
-            url = "shadow-cached://$id/resource.$format", playWhenReady = playing)
-
-    private fun showOfflineVideo(asset: com.shadow.media.database.LibraryAssetEntity, positionMs: Long, token: String? = null) = update {
-        copy(screen = Screen.EXTERNAL_PLAYER, handoffPlaybackToken = token, externalPlayerReturnScreen = when (screen) { Screen.PLAYER -> playerReturnScreen; Screen.EXTERNAL_PLAYER -> externalPlayerReturnScreen; else -> screen },
-            selectedExternalEntry = asset.videoEntry(positionMs), isLoading = false, errorMessage = null)
     }
 
     fun externalPlaybackFailed(entryId: String, positionMs: Long, playing: Boolean) {

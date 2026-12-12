@@ -1,12 +1,10 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 package com.shadow.media.reading
 
-import android.graphics.Bitmap
+import androidx.core.content.edit
 import android.graphics.PointF
-import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Bundle
-import android.os.ParcelFileDescriptor
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -27,7 +25,6 @@ import androidx.lifecycle.lifecycleScope
 import com.davemorrissey.labs.subscaleview.ImageSource
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import java.io.File
-import java.util.zip.ZipFile
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -51,7 +48,9 @@ class ComicActivity : ComponentActivity() {
     private var reflowBlock = 0
     private var cropBorders by mutableStateOf(false)
     private var stripReachedEnd: Boolean? = null
-    private var reflowReachedEnd = false
+    private var reflowReachedEnd: Boolean? = null
+    private val loadedPages = mutableMapOf<Int, SubsamplingScaleImageView>()
+    private val visiblePages = mutableSetOf<Int>()
     private var textSize by mutableFloatStateOf(20f)
     private val adjacentCache = ComicAdjacentCache(::preparePage)
     private var sourceAdapter: ComicSourceAdapter? = null
@@ -59,6 +58,7 @@ class ComicActivity : ComponentActivity() {
     private var progressSession: ProgressSession? = null
     private var lastSavedPage = -1
     private var lastSaveTime = 0L
+    private var lastCompleted = false
     private var restoreEpoch by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -82,7 +82,6 @@ class ComicActivity : ComponentActivity() {
                 reflowBlock = (saved?.getInt("reflowBlock") ?: progress?.optInt("reflowBlock") ?: 0).coerceAtLeast(0)
                 currentPage = initialPage; currentOffset = initialOffset
                 sourceAdapter = source; asset = item; pages = manifest
-                save()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { error = e.message ?: "页面读取失败" }
         }
@@ -91,16 +90,14 @@ class ComicActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) { outState.putString("revision", asset?.revision); outState.putString("mode", mode); outState.putInt("page", currentPage); outState.putInt("reflowBlock", reflowBlock); outState.putFloat("offset", currentOffset); super.onSaveInstanceState(outState) }
     private fun save(force: Boolean = false) {
         val item = asset ?: return
-        if (mode == "长图" && stripReachedEnd == null) return
         val page = currentPage; val offset = currentOffset
+        val completed = if (mode == "REFLOW") {
+            val atBottom = reflowReachedEnd ?: return
+            page == pages.lastIndex && atBottom
+        } else comicImageCompletion(page, pages.size, mode, stripReachedEnd, loadedPages.keys) ?: return
         val now = android.os.SystemClock.elapsedRealtime()
-        if (!force && page == lastSavedPage && now - lastSaveTime < 250) return
-        lastSavedPage = page; lastSaveTime = now
-        val completed = when (mode) {
-            "长图" -> stripReachedEnd == true
-            "REFLOW" -> page == pages.lastIndex && reflowReachedEnd
-            else -> comicSpreadCompleted(page, pages.size, mode)
-        }
+        if (!force && page == lastSavedPage && completed == lastCompleted && now - lastSaveTime < 250) return
+        lastSavedPage = page; lastSaveTime = now; lastCompleted = completed
         ProgressWriter.save(library, progressSession ?: return, "page", JSONObject().put("chapterId", item.id).put("pageIndex", page).put("offset", offset).put("reflowBlock", reflowBlock),
             if (completed) 1.0 else (page + offset.toDouble()) / pages.size.coerceAtLeast(1), completed = completed)
     }
@@ -121,15 +118,20 @@ class ComicActivity : ComponentActivity() {
                 pager.scrollToPage(spreadFor(currentPage).coerceAtMost(pager.pageCount - 1))
                 snapshotFlow { pager.settledPage }.distinctUntilChanged().collect { page ->
                     val index = firstInSpread(page)
-                    if (spreadFor(currentPage) != page) { currentPage = index; currentOffset = 0f; reflowBlock = 0; reflowReachedEnd = false; save() }
+                    if (spreadFor(currentPage) != page) { currentPage = index; currentOffset = 0f; reflowBlock = 0; reflowReachedEnd = null; save() }
                 }
             }
-            LaunchedEffect(currentPage, perSpread, mode, pages) {
-                if (mode == "REFLOW" || currentPage + perSpread !in pages.indices) return@LaunchedEffect
+            LaunchedEffect(currentPage, mode, pages) {
+                val next = nextComicPage(currentPage, pages.size, mode) ?: return@LaunchedEffect
                 delay(350)
-                if (!ResourceDevicePolicy.backgroundAllowed(this@ComicActivity)) return@LaunchedEffect
-                if (asset?.format == "komga" && getSystemService(android.net.ConnectivityManager::class.java).isActiveNetworkMetered) return@LaunchedEffect
-                try { withContext(Dispatchers.IO) { adjacentCache.warm(currentPage + perSpread) } }
+                if (next in visiblePages) return@LaunchedEffect
+                try {
+                    withContext(Dispatchers.IO) {
+                        if (!ResourceDevicePolicy.backgroundAllowed(this@ComicActivity)) return@withContext
+                        if (asset?.format == "komga" && getSystemService(android.net.ConnectivityManager::class.java).isActiveNetworkMetered) return@withContext
+                        adjacentCache.warm(next)
+                    }
+                }
                 catch (e: CancellationException) { throw e }
                 catch (_: Exception) { /* Visible page can retry independently. */ }
             }
@@ -140,10 +142,10 @@ class ComicActivity : ComponentActivity() {
                 IconButton(onClick = { settings = true }) { Icon(Icons.Rounded.Tune, "阅读方向与模式") }
             }) }, bottomBar = {
                 Column(Modifier.navigationBarsPadding().padding(horizontal = 20.dp)) {
-                    if (pages.isNotEmpty()) Slider(value = currentPage.toFloat(), onValueChange = { target ->
+                    if (pages.size > 1) Slider(value = currentPage.toFloat(), onValueChange = { target ->
                         if (mode == "长图") { initialPage = target.toInt(); initialOffset = 0f; restoreEpoch++ }
                         else scope.launch { pager.scrollToPage(spreadFor(target.toInt())) }
-                    }, valueRange = 0f..(pages.size - 1).coerceAtLeast(1).toFloat())
+                    }, valueRange = 0f..pages.lastIndex.toFloat())
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("${if (pages.isEmpty()) 0 else currentPage + 1} / ${pages.size}")
                         TextButton(onClick = { scope.launch { asset?.let { library.bookmark(it.id, JSONObject().put("pageIndex", currentPage).put("offset", currentOffset).put("reflowBlock", reflowBlock).toString(), "第 ${currentPage + 1} 页") } } }) { Text("添加书签") }
@@ -170,19 +172,19 @@ class ComicActivity : ComponentActivity() {
             }
             if (settings) AlertDialog(onDismissRequest = { settings = false }, title = { Text("阅读模式") }, text = {
                 Column { listOf("LTR" to "从左向右", "RTL" to "从右向左", "长图" to "条漫 · 连续上下滚动", "双页" to "双页对开", "双页RTL" to "双页右开").forEach { (key, label) ->
-                    TextButton(onClick = { initialPage = currentPage; initialOffset = currentOffset; stripReachedEnd = null; mode = key; restoreEpoch++; save(force = true); getPreferences(MODE_PRIVATE).edit().putString("mode:" + asset?.id, key).apply(); settings = false }) { Text(label) }
+                    TextButton(onClick = { initialPage = currentPage; initialOffset = currentOffset; stripReachedEnd = null; mode = key; restoreEpoch++; save(force = true); getPreferences(MODE_PRIVATE).edit { putString("mode:" + asset?.id, key) }; settings = false }) { Text(label) }
                 }
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                     Checkbox(cropBorders, onCheckedChange = {
                         initialPage = currentPage; initialOffset = currentOffset
                         cropBorders = it; restoreEpoch++
-                        getPreferences(MODE_PRIVATE).edit().putBoolean("crop:" + asset?.id, it).apply()
+                        getPreferences(MODE_PRIVATE).edit { putBoolean("crop:" + asset?.id, it) }
                     })
                     Text("自动裁白边")
                 }
                 if (asset?.format == "pdf" && android.os.Build.VERSION.SDK_INT >= 35) TextButton(onClick = {
-                    initialPage = currentPage; initialOffset = currentOffset; mode = "REFLOW"; restoreEpoch++
-                    getPreferences(MODE_PRIVATE).edit().putString("mode:" + asset?.id, mode).apply()
+                    initialPage = currentPage; initialOffset = currentOffset; reflowReachedEnd = null; mode = "REFLOW"; restoreEpoch++
+                    getPreferences(MODE_PRIVATE).edit { putString("mode:" + asset?.id, mode) }
                     save(force = true); settings = false
                 }) { Text("文字重排（实验）") }
                 }
@@ -199,8 +201,11 @@ class ComicActivity : ComponentActivity() {
                                     val target = (value?.optInt("pageIndex") ?: 0).coerceIn(pages.indices)
                                     initialPage = target; initialOffset = (value?.optDouble("offset", 0.0)?.toFloat() ?: 0f).coerceIn(0f, 1f)
                                     reflowBlock = value?.optInt("reflowBlock", 0)?.coerceAtLeast(0) ?: 0
+                                    stripReachedEnd = null; reflowReachedEnd = null
                                     currentPage = target; currentOffset = initialOffset; restoreEpoch++
-                                    pager.scrollToPage(spreadFor(target)); save(force = true); marksVisible = false
+                                    marksVisible = false
+                                    if (mode != "长图") pager.scrollToPage(spreadFor(target))
+                                    save(force = true)
                                 } }, Modifier.weight(1f)) { Text(mark.note) }
                                 IconButton(onClick = { scope.launch { library.dao.removeAnnotation(mark.id) } }) { Icon(Icons.Rounded.DeleteOutline, "删除书签") }
                             }
@@ -223,11 +228,19 @@ class ComicActivity : ComponentActivity() {
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { failure = "本页无法提取文字，请查看原页" }
         }
-        LaunchedEffect(blocks, restoreEpoch) {
+        val active = index == currentPage
+        LaunchedEffect(blocks, restoreEpoch, active) {
             val rows = blocks ?: return@LaunchedEffect
-            if (index == currentPage && rows.isNotEmpty()) list.scrollToItem(reflowBlock.coerceIn(rows.indices))
-            snapshotFlow { list.firstVisibleItemIndex to (list.layoutInfo.totalItemsCount > 0 && !list.canScrollForward) }.distinctUntilChanged().collect { (block, end) ->
-                if (index == currentPage) { reflowBlock = block; reflowReachedEnd = end; save(force = true) }
+            if (!active || rows.isEmpty()) return@LaunchedEffect
+            list.scrollToItem(reflowBlock.coerceIn(rows.indices))
+            snapshotFlow {
+                if (list.layoutInfo.visibleItemsInfo.isEmpty()) null else list.firstVisibleItemIndex to !list.canScrollForward
+            }.collect { position ->
+                if (position != null && index == currentPage) {
+                    reflowBlock = position.first
+                    reflowReachedEnd = position.second
+                    save(force = true)
+                }
             }
         }
         Column(modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp)) {
@@ -295,69 +308,81 @@ class ComicActivity : ComponentActivity() {
     }
 
     @Composable private fun PageImage(index: Int, modifier: Modifier, strip: Boolean = false, onAspect: (Float) -> Unit = {}) {
-        var local by remember(index, asset?.revision) { mutableStateOf<File?>(null) }
-        var failure by remember(index) { mutableStateOf<String?>(null) }
         var retry by remember(index) { mutableIntStateOf(0) }
-        var crop by remember(index, asset?.revision, cropBorders) { mutableStateOf<android.graphics.Rect?>(null) }
+        val local = remember(index, asset?.revision, retry) { mutableStateOf<File?>(null) }
+        var failure by remember(local) { mutableStateOf<String?>(null) }
+        var crop by remember(local) { mutableStateOf<android.graphics.Rect?>(null) }
+        DisposableEffect(local) {
+            visiblePages += index
+            onDispose {
+                visiblePages -= index
+                local.value?.delete()
+            }
+        }
         LaunchedEffect(index, asset?.revision, retry, cropBorders) {
             failure = null
+            // Changing the crop only needs the current raster, including for PDF and Komga.
+            val retained = local.value
             var prepared: File? = null
             try {
                 val (ratio, region) = withContext(Dispatchers.IO) {
-                    prepared = adjacentCache.take(index)
+                    val file = retained?.takeIf { it.isFile } ?: adjacentCache.take(index).also { prepared = it }
                     val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    android.graphics.BitmapFactory.decodeFile(requireNotNull(prepared).path, bounds)
-                    val region = if (cropBorders) comicContentRegion(requireNotNull(prepared), bounds.outWidth, bounds.outHeight) else null
+                    android.graphics.BitmapFactory.decodeFile(file.path, bounds)
+                    val region = if (cropBorders) comicContentRegion(file, bounds.outWidth, bounds.outHeight) else null
                     val ratio = if (region != null) region.height().toFloat() / region.width()
                         else if (bounds.outWidth > 0) bounds.outHeight.toFloat() / bounds.outWidth else 1.5f
                     ratio to region
                 }
                 crop = region
                 onAspect(ratio)
-                local = prepared; prepared = null
+                prepared?.let { local.value = it; prepared = null }
             }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { onAspect(-1f); failure = "第 ${index + 1} 页读取失败" }
             finally { prepared?.delete() }
         }
         Box(modifier) {
-            val image = local
-            if (image != null) key(image.path, mode, restoreEpoch, crop) {
+            val image = local.value
+            if (image != null) key(image.path, mode, crop) {
                 AndroidView(factory = { context -> SubsamplingScaleImageView(context).apply {
                     setMaxTileSize(1024)
                     if (strip) { isPanEnabled = false; isZoomEnabled = false }
                     setMinimumScaleType(if (mode == "长图") SubsamplingScaleImageView.SCALE_TYPE_START else SubsamplingScaleImageView.SCALE_TYPE_CENTER_INSIDE)
                     setOnImageEventListener(object : SubsamplingScaleImageView.DefaultOnImageEventListener() {
-                        override fun onReady() {
-                            if (mode == "长图" && !strip) {
-                                val scale = width.toFloat() / sWidth.coerceAtLeast(1)
-                                val offset = if (index == initialPage) initialOffset else 0f
-                                setScaleAndCenter(scale, PointF(sWidth / 2f, (height / (2 * scale) + offset * (sHeight - height / scale)).coerceAtLeast(0f)))
-                                if (index == currentPage && sHeight * scale <= height) { currentOffset = 1f; save(force = true) }
-                            }
+                        override fun onImageLoaded() {
+                            loadedPages[index] = this@apply
+                            if (strip || comicSpreadIndex(index, mode) == comicSpreadIndex(currentPage, mode)) save()
                         }
                         override fun onImageLoadError(e: Exception) { failure = "图片格式损坏或设备不支持" }
+                        override fun onTileLoadError(e: Exception) { failure = "页面局部解码失败" }
                     })
                     setOnStateChangedListener(object : SubsamplingScaleImageView.OnStateChangedListener {
                         override fun onScaleChanged(newScale: Float, origin: Int) {}
                         override fun onCenterChanged(newCenter: PointF, origin: Int) {
                             if (!strip && index == currentPage && scale > 0 && origin != 0) {
                                 val visible = height / scale
-                                currentOffset = if (sHeight <= visible) 1f else ((newCenter.y - visible / 2) / (sHeight - visible)).coerceIn(0f, 1f)
-                                save()
+                                if (sHeight > visible) {
+                                    currentOffset = ((newCenter.y - visible / 2) / (sHeight - visible)).coerceIn(0f, 1f)
+                                    save()
+                                }
                             }
                         }
                     })
                     setImage(ImageSource.uri(Uri.fromFile(image)).apply { crop?.let { region(it) } })
-                } }, modifier = Modifier.fillMaxSize(), onRelease = { it.recycle() })
+                } }, modifier = Modifier.fillMaxSize(), onRelease = { view ->
+                    if (loadedPages[index] === view) loadedPages.remove(index)
+                    view.setOnImageEventListener(null)
+                    view.setOnStateChangedListener(null)
+                    view.recycle()
+                })
             }
             if (failure != null) Column(Modifier.padding(16.dp)) {
                 Text(failure!!)
-                TextButton(onClick = { local = null; retry++ }) { Text("重试本页") }
+                TextButton(onClick = { retry++ }) { Text("重试本页") }
             }
             else if (image == null) CircularProgressIndicator(Modifier.padding(16.dp))
         }
-        DisposableEffect(local) { val ownedFile = local; onDispose { ownedFile?.delete() } }
     }
 
     private suspend fun preparePage(index: Int, priority: ResourcePriority): File = ResourceScheduler.process.run(priority) {

@@ -14,6 +14,7 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.ListenableFuture
+import com.shadow.media.database.AudioChapterEntity
 import com.shadow.media.database.LibraryAssetEntity
 import com.shadow.media.database.AudioQueueEntity
 import com.shadow.media.database.AudioQueueEntryEntity
@@ -328,6 +329,82 @@ class AudioServiceQueueTest {
             player.stop()
         }
     }
+
+    @Test fun previousChapterUsesThePriorTracksStoredTimestampWithoutPreparingIt() {
+        bookChapters(0, 500, 5000)
+        controller.setMediaItems(List(2) { MediaItem.Builder().setMediaId("book").build() }, 1, 600)
+        pumpUntil { player.mediaItemCount == 2 && player.currentMediaItemIndex == 1 }
+        chapter(false)
+        assertEquals(1, player.currentMediaItemIndex)
+        assertEquals(0L, player.currentPosition)
+        chapter(false)
+        assertEquals(0, player.currentMediaItemIndex)
+        assertEquals(5000L, player.currentPosition)
+        assertEquals(Player.STATE_IDLE, player.playbackState)
+        chapter(true)
+        assertEquals(1, player.currentMediaItemIndex)
+        assertEquals(0L, player.currentPosition)
+    }
+
+    @Test fun chapterTimerReactsToSeekAndDisarmsItsBoundaryOnManualNavigation() {
+        bookChapters(0, 1000)
+        select("book")
+        assertEquals(SessionResult.RESULT_SUCCESS, sleep(-2).resultCode)
+        assertTrue(player.pauseAtEndOfMediaItems)
+        controller.seekTo(0, 500)
+        pumpUntil { player.currentPosition == 500L }
+        assertEquals(-2L, AudioSleep.remainingMs.value)
+        controller.seekTo(0, 1500)
+        pumpUntil { player.currentPosition == 1500L }
+        assertEquals(0L, AudioSleep.remainingMs.value)
+        assertFalse(player.pauseAtEndOfMediaItems)
+        assertEquals(SessionResult.RESULT_SUCCESS, sleep(-2).resultCode)
+        assertEquals(SessionError.ERROR_NOT_SUPPORTED, chapter(true).resultCode)
+        assertEquals(-2L, AudioSleep.remainingMs.value)
+        chapter(false)
+        assertEquals(0L, AudioSleep.remainingMs.value)
+        assertFalse(player.pauseAtEndOfMediaItems)
+    }
+
+    @Test fun chapterEndStopsBeforeTheNextTrackStarts() {
+        bookChapters(0)
+        controller.setMediaItems(List(2) { MediaItem.Builder().setMediaId("book").build() }, 0, 0)
+        pumpUntil { player.mediaItemCount == 2 }
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
+        player.setMediaSources((0..1).map { index ->
+            val item = player.getMediaItemAt(index)
+            SilenceMediaSource(100_000).apply { updateMediaItem(item) }
+        })
+        assertEquals(SessionResult.RESULT_SUCCESS, sleep(-2).resultCode)
+        player.prepare()
+        player.play()
+        pumpUntil(advanceTime = true) { !player.playWhenReady }
+        assertNull(player.playerError)
+        assertEquals(0, player.currentMediaItemIndex)
+        assertEquals(0L, AudioSleep.remainingMs.value)
+        assertFalse(player.pauseAtEndOfMediaItems)
+    }
+
+    @Test fun changingTrackDoesNotCarryOverAnOldPausedConnection() {
+        controller.setMediaItems(List(2) { MediaItem.Builder().setMediaId("song").build() }, 0, 0)
+        pumpUntil { player.mediaItemCount == 2 }
+        player.play()
+        player.pause()
+        assertTrue(ReflectionHelpers.getField<Long>(service, "pausedAt") > 0)
+        controller.seekToNextMediaItem()
+        pumpUntil { player.currentMediaItemIndex == 1 }
+        assertEquals(0L, ReflectionHelpers.getField<Long>(service, "pausedAt"))
+    }
+
+    private fun bookChapters(vararg starts: Long) = runBlocking {
+        ShadowMediaDatabase.create(service).chapterDao().replace("book", starts.mapIndexed { i, start ->
+            AudioChapterEntity("book", i.toString(), "", "book", "第 $i 章", start, starts.getOrNull(i + 1) ?: 10_000L)
+        })
+    }
+
+    private fun chapter(next: Boolean) = await(controller.sendCustomCommand(SessionCommand(AudiobookService.CHAPTER, Bundle.EMPTY),
+        Bundle().apply { putBoolean("next", next) }))
 
     private fun select(id: String) {
         controller.setMediaItems(listOf(MediaItem.Builder().setMediaId(id).build()), 0, 0)

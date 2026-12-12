@@ -82,7 +82,12 @@ internal fun VideoPlayerFeatures(
         val brightness = window?.attributes?.screenBrightness
         val hadKeepAwake = window?.attributes?.flags?.and(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val listener = object : Player.Listener { override fun onTracksChanged(tracks: androidx.media3.common.Tracks) { trackRevision++ } }
+        val listener = object : Player.Listener {
+            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) { trackRevision++ }
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (playWhenReady) state.sleepExpired = false
+            }
+        }
         player.addListener(listener)
         onDispose {
             player.removeListener(listener)

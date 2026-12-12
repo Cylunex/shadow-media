@@ -1,7 +1,6 @@
 package com.shadow.media
 
 import android.Manifest
-import android.content.Intent
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -13,15 +12,17 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.shadow.media.model.UnifiedMediaItem
+import com.shadow.media.library.VideoQueueStore
 
 @Composable
 internal fun LocalVideosScreen(container: AppContainer, viewModel: MainViewModel, onBack: () -> Unit, onContinue: () -> Unit) {
     BackHandler(onBack = onBack)
-    val context = LocalContext.current
     val repository = container.localVideos
     val scope = rememberCoroutineScope()
     val queue by container.videoQueue.queue.collectAsStateWithLifecycle()
@@ -31,34 +32,44 @@ internal fun LocalVideosScreen(container: AppContainer, viewModel: MainViewModel
     var busy by remember { mutableStateOf(false) }
     var url by remember { mutableStateOf("") }
     var query by remember { mutableStateOf("") }
-    fun run(block: suspend () -> Unit) {
+    val visible = remember(videos, query) {
+        if (query.isBlank()) videos else videos.filter { it.title.contains(query.trim(), true) }
+    }
+    suspend fun reload() {
+        val available = repository.videos()
+        withContext(Dispatchers.Default) { container.videoQueue.restore(available) }
+        videos = available
+        folders = repository.folders()
+    }
+    suspend fun attempt(block: suspend () -> Unit) {
+        try { block() }
+        catch (e: CancellationException) { throw e }
+        catch (_: SecurityException) { message = "文件夹读取权限失效，请重新选择" }
+        catch (e: Exception) { message = e.message ?: "无法读取视频" }
+    }
+    fun runAction(refreshList: Boolean = true, block: suspend () -> Unit) {
         scope.launch {
-            busy = true
-            try { block(); message = null }
-            catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { message = e.message ?: "无法读取视频" }
-            finally { videos = repository.videos(); folders = repository.folders(); busy = false }
+            if (refreshList) busy = true
+            message = null
+            try {
+                attempt(block)
+                if (refreshList) attempt { reload() }
+            } finally { if (refreshList) busy = false }
         }
     }
-    LaunchedEffect(Unit) { videos = repository.videos(); container.videoQueue.restore(videos); run { repository.refresh(); container.videoQueue.restore(repository.videos()) } }
+    LaunchedEffect(Unit) { runAction { reload(); repository.refresh() } }
     val documents = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        run {
-            uris.forEach { context.contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-            repository.addDocuments(uris)
-        }
+        if (uris.isNotEmpty()) runAction { repository.addDocuments(uris) }
     }
     val folder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) run {
-            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            repository.addFolder(uri)
-        }
+        if (uri != null) runAction { repository.addFolder(uri) }
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-        if (grants.values.any { it }) run { repository.refresh() } else message = "可以通过选择视频或添加文件夹播放，无需扫描权限"
+        if (grants.values.any { it }) runAction { repository.refresh() } else message = "可以通过选择视频或添加文件夹播放，无需扫描权限"
     }
     LazyColumn(Modifier.fillMaxSize().statusBarsPadding(), contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { TextButton(onClick = onBack) { Text("返回") }; Text("本机视频与链接", style = MaterialTheme.typography.headlineMedium) }
-        item { Row { TextButton(onClick = onContinue) { Text("继续观看") }; TextButton(enabled = !busy, onClick = { run { repository.refresh() } }) { Text("刷新") } } }
+        item { Row { TextButton(onClick = onContinue) { Text("继续观看") }; TextButton(enabled = !busy, onClick = { runAction { repository.refresh() } }) { Text("刷新") } } }
         item { Row {
             TextButton(enabled = !busy, onClick = { permission.launch(when {
                 Build.VERSION.SDK_INT >= 34 -> arrayOf(Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
@@ -69,14 +80,14 @@ internal fun LocalVideosScreen(container: AppContainer, viewModel: MainViewModel
             TextButton(enabled = !busy, onClick = { folder.launch(null) }) { Text("添加文件夹") }
         } }
         item { Text("文件夹内同名 SRT / ASS / VTT 字幕会自动加载。单独选择视频时，可在播放器中手动选择字幕。", style = MaterialTheme.typography.bodySmall) }
-        items(folders, key = { it }) { uri -> Row { Text("已添加：${android.net.Uri.decode(uri.substringAfterLast('/'))}", Modifier.weight(1f)); TextButton(enabled = !busy, onClick = { run { repository.removeFolder(uri) } }) { Text("移除") } } }
+        items(folders, key = { it }) { uri -> Row { Text("已添加：${android.net.Uri.decode(uri.substringAfterLast('/'))}", Modifier.weight(1f)); TextButton(enabled = !busy, onClick = { runAction { repository.removeFolder(uri) } }) { Text("移除") } } }
         item { OutlinedTextField(url, { url = it }, label = { Text("视频链接 / m3u8 直播流") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            Button(enabled = !busy && url.isNotBlank(), onClick = { run { val video = repository.addLink(url); url = ""; viewModel.playUnifiedItem(video) } }) { Text("播放链接") } }
+            Button(enabled = !busy && url.isNotBlank(), onClick = { runAction { val video = repository.addLink(url); url = ""; viewModel.playUnifiedItem(video) } }) { Text("播放链接") } }
         item {
             Row {
-                TextButton(enabled = videos.isNotEmpty(), onClick = {
-                    val selected = videos.filter { it.title.contains(query, true) }
-                    if (selected.isNotEmpty()) { val started = container.videoQueue.start(selected); viewModel.playUnifiedItem(selected.first(), started.currentEntryId) }
+                TextButton(enabled = visible.isNotEmpty(), onClick = {
+                    val started = container.videoQueue.start(visible)
+                    viewModel.playUnifiedItem(visible.first(), started.currentEntryId)
                 }) { Text("按当前列表连续播放") }
                 if (queue.current != null) TextButton(onClick = {
                     val restored = container.videoQueue.activate()
@@ -87,16 +98,23 @@ internal fun LocalVideosScreen(container: AppContainer, viewModel: MainViewModel
         item { OutlinedTextField(query, { query = it }, label = { Text("搜索视频") }, singleLine = true, modifier = Modifier.fillMaxWidth()) }
         if (busy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         message?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
-        items(videos.filter { it.title.contains(query, true) }, key = { it.key.stableId }) { video ->
+        if (videos.size > VideoQueueStore.MAX_ENTRIES) item {
+            Text("连续播放最多 ${VideoQueueStore.MAX_ENTRIES} 条，可先搜索缩小范围。")
+        }
+        if (videos.isNotEmpty() && visible.isEmpty()) item { Text("没有匹配的视频") }
+        items(visible, key = { it.key.stableId }) { video ->
             Card(onClick = {
-                scope.launch {
+                runAction(refreshList = false) {
                     val history = container.localMediaState.history(video.key.stableId)
                     val started = container.videoQueue.start(listOf(video))
                     viewModel.playUnifiedItem(video.copy(progressMs = history?.takeUnless { it.completed }?.positionMs ?: 0), started.currentEntryId)
                 }
             }) { Column(Modifier.fillMaxWidth().padding(16.dp)) { Text(video.title); Text(video.subtitle.orEmpty(), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { container.videoQueue.append(video) }) { Text("加入队列") }
-                TextButton(onClick = { scope.launch {
+                val full = queue.entries.size >= VideoQueueStore.MAX_ENTRIES
+                TextButton(enabled = !full, onClick = { container.videoQueue.append(video) }) {
+                    Text(if (full) "队列已满" else "加入队列")
+                }
+                TextButton(onClick = { runAction(refreshList = false) {
                     val siblings = repository.siblings(video.key)
                     val index = siblings.indexOfFirst { it.key == video.key }
                     if (index >= 0) { val started = container.videoQueue.start(siblings, index); viewModel.playUnifiedItem(video, started.currentEntryId) }

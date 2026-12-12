@@ -1,6 +1,9 @@
 package com.shadow.media.library
 
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
@@ -47,23 +50,31 @@ class LibraryRepository(context: Context) {
         val temp = File.createTempFile("resource-", ".part", folder(asset.id))
         return try {
             ResourceDownloader().download(candidate, temp, onProgress = onProgress)
-            importPrepared(asset.id, asset.providerId, asset.itemId, "${asset.title}.${asset.format}", asset.format, temp)
+            installPrepared(asset.id, asset.providerId, asset.itemId, "${asset.title}.${asset.format}", asset.format, temp)
         } finally { temp.delete() }
     }
 
-    suspend fun importDocument(uri: Uri, audioMode: AudioMode? = null): LibraryAssetEntity = withContext(Dispatchers.IO) {
+    suspend fun importDocument(uri: Uri, audioMode: AudioMode? = null): LibraryAssetEntity =
+        importDocument(uri, audioMode, null)
+
+    internal suspend fun importMusicFile(file: TreeDocument): LibraryAssetEntity =
+        importDocument(file.uri, AudioMode.MUSIC, file.name)
+
+    private suspend fun importDocument(uri: Uri, audioMode: AudioMode?, treeName: String?): LibraryAssetEntity = withContext(Dispatchers.IO) {
         require(uri.scheme == "content") { "请使用系统文件选择器" }
-        val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+        val name = treeName ?: context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0) else null
         } ?: uri.lastPathSegment ?: "未命名"
         val format = name.substringAfterLast('.', "").lowercase()
         val inferred = contentKindForFile(name)
-        val kind = if (inferred == ContentKind.AUDIOBOOK && audioMode != null) ContentKind.valueOf(audioMode.name) else inferred
+        require(audioMode == null || inferred.isAudio()) { "请选择音频文件" }
+        val kind = if (audioMode != null) ContentKind.valueOf(audioMode.name) else inferred
         require(kind in setOf(ContentKind.BOOK, ContentKind.COMIC, ContentKind.AUDIOBOOK, ContentKind.MUSIC, ContentKind.PODCAST)) { "支持 EPUB、TXT、PDF、CBZ 和常见音频文件" }
         val id = digest("local:${uri}")
         val folder = folder(id)
         // Audio stays in the user-selected storage; large audiobooks need not be copied.
         if (kind.isAudio()) {
+            if (treeName == null) context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             dao.asset(id)?.let { old ->
                 if (audioMode == null || old.kind == kind.name) return@withContext old
                 dao.resetProgress(id)
@@ -77,6 +88,7 @@ class LibraryRepository(context: Context) {
             val input = context.contentResolver.openInputStream(uri) ?: throw IOException("文件权限已失效")
             input.use { stream -> temp.outputStream().use { output ->
                 val buffer = ByteArray(64 * 1024)
+                val space = DownloadSpaceGuard(folder)
                 var total = 0L
                 while (true) {
                     ensureActive()
@@ -84,11 +96,11 @@ class LibraryRepository(context: Context) {
                     if (count < 0) break
                     total += count
                     require(total <= 1024L * 1024 * 1024) { "单本图书超过 1 GiB，请通过分页服务读取" }
-                    require(folder.usableSpace > 32 * 1024 * 1024) { "存储空间不足" }
+                    require(space.allowsWrite(count)) { "存储空间不足" }
                     output.write(buffer, 0, count)
                 }
             } }
-            importPrepared(id, "local", uri.toString(), name, format, temp)
+            installPrepared(id, "local", uri.toString(), name, format, temp)
         } finally { temp.delete() }
     }
 
@@ -96,47 +108,30 @@ class LibraryRepository(context: Context) {
     suspend fun importImageDirectory(uri: Uri): LibraryAssetEntity = withContext(Dispatchers.IO) {
         val directory = requireNotNull(DocumentFile.fromTreeUri(context, uri)) { "目录授权无效" }
         require(directory.isDirectory) { "请选择漫画图片所在目录" }
-        val files = directory.listFiles().filter { it.isFile && (it.name?.substringAfterLast('.')?.lowercase() in setOf("jpg", "jpeg", "png", "webp") || it.name == "ComicInfo.xml") }
-        require(files.any { it.name != "ComicInfo.xml" }) { "此目录没有图片，请直接选择图片所在的章节目录" }
-        require(files.size <= 30000) { "单章页面过多，请分章导入" }
+        val files = context.contentResolver.comicFiles(directory.uri)
         val id = digest("local-directory:$uri")
         val temp = File.createTempFile("directory-", ".part", folder(id))
         try {
-            var total = 0L
-            java.util.zip.ZipOutputStream(temp.outputStream()).use { zip ->
-                zip.setLevel(0)
-                files.forEach { document ->
-                    ensureActive()
-                    val name = requireNotNull(document.name)
-                    require('/' !in name && '\\' !in name && ':' !in name && name !in setOf(".", ".."))
-                    zip.putNextEntry(java.util.zip.ZipEntry(name))
-                    requireNotNull(context.contentResolver.openInputStream(document.uri)).use { input ->
-                        val buffer = ByteArray(64 * 1024); var size = 0L
-                        while (true) {
-                            ensureActive(); val n = input.read(buffer); if (n < 0) break
-                            size += n; total += n
-                            require(size <= SafeArchives.MAX_ENTRY_BYTES && total <= 1024L * 1024 * 1024) { "漫画超过单页 64 MiB 或单章 1 GiB 限制" }
-                            require(temp.parentFile!!.usableSpace > 32 * 1024 * 1024) { "存储空间不足" }
-                            zip.write(buffer, 0, n)
-                        }
-                    }
-                    zip.closeEntry()
-                }
-            }
-            importPrepared(id, "local", uri.toString(), "${directory.name ?: "漫画"}.cbz", "cbz", temp)
+            writeComicArchive(files, temp, context.contentResolver::openInputStream)
+            installPrepared(id, "local", uri.toString(), "${directory.name ?: "漫画"}.cbz", "cbz", temp)
         } finally { temp.delete() }
     }
 
     fun textEncoding(id: String): String = context.getSharedPreferences("text_encoding", Context.MODE_PRIVATE).getString(id, "自动") ?: "自动"
     suspend fun setTextEncoding(id: String, encoding: String) {
         require(encoding in setOf("自动", "UTF-8", "GB18030", "Big5", "UTF-16LE", "UTF-16BE"))
-        context.getSharedPreferences("text_encoding", Context.MODE_PRIVATE).edit().putString(id, encoding).apply()
+        context.getSharedPreferences("text_encoding", Context.MODE_PRIVATE).edit { putString(id, encoding) }
         // Different decoding can change chapter boundaries; don't reuse incompatible coordinates.
         dao.resetProgress(id)
     }
 
     /** Only the caller's scoped downloader may supply this file. No URL/headers are persisted. */
-    suspend fun importPrepared(id: String, providerId: String, itemId: String, name: String, format: String, input: File): LibraryAssetEntity = withContext(Dispatchers.IO) {
+    suspend fun importPrepared(id: String, providerId: String, itemId: String, name: String, format: String, input: File): LibraryAssetEntity =
+        installPrepared(id, providerId, itemId, name, format, input, ownedTemporary = false)
+
+    private suspend fun installPrepared(
+        id: String, providerId: String, itemId: String, name: String, format: String, input: File, ownedTemporary: Boolean = true,
+    ): LibraryAssetEntity = withContext(Dispatchers.IO) {
         val kind = contentKindForFile("item.$format")
         require(kind in setOf(ContentKind.BOOK, ContentKind.COMIC, ContentKind.AUDIOBOOK, ContentKind.MUSIC, ContentKind.PODCAST)) { "此资源格式不支持导入本地书库" }
         if (format in setOf("epub", "cbz", "zip")) SafeArchives.validate(input)
@@ -179,24 +174,35 @@ class LibraryRepository(context: Context) {
         }
         // Repair a damaged local cache with the verified incoming bytes, preserving its identity/locator.
         if (!target.exists() || fileDigest(target) != revision) {
-            val staging = File.createTempFile("install-", ".part", folder(id))
-            try {
-                input.inputStream().use { stream -> staging.outputStream().use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        ensureActive(); val count = stream.read(buffer); if (count < 0) break
-                        require(staging.parentFile!!.usableSpace > 32L * 1024 * 1024) { "存储空间不足" }
-                        output.write(buffer, 0, count)
-                    }
-                } }
-                ensureActive()
-                check(staging.renameTo(target)) { "无法安装图书副本，旧版本未修改" }
-            } finally { staging.delete() }
+            ensureActive()
+            // Only files created by this repository for this import can be consumed by a rename.
+            if (ownedTemporary) {
+                check(input.parentFile == target.parentFile && input.extension == "part")
+                check(input.renameTo(target)) { "无法安装图书副本，旧版本未修改" }
+            } else copyPrepared(input, target)
         }
         val old = dao.asset(id)
         val storedKind = old?.kind?.takeIf { contentKind(it).isAudio() && kind.isAudio() } ?: kind.name
         LibraryAssetEntity(id, providerId, itemId, title, author.ifBlank { old?.author.orEmpty() }, storedKind, format,
             Uri.fromFile(target).toString(), cover.ifBlank { old?.coverPath.orEmpty() }, revision, old?.addedAt ?: System.currentTimeMillis(), old?.favorite ?: false).also { dao.installAsset(it) }
+    }
+
+    private suspend fun copyPrepared(input: File, target: File) {
+        val directory = requireNotNull(target.parentFile)
+        val staging = File.createTempFile("install-", ".part", directory)
+        val space = DownloadSpaceGuard(directory)
+        try {
+            input.inputStream().use { stream -> staging.outputStream().use { output ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive(); val count = stream.read(buffer); if (count < 0) break
+                    require(space.allowsWrite(count)) { "存储空间不足" }
+                    output.write(buffer, 0, count)
+                }
+            } }
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            check(staging.renameTo(target)) { "无法安装图书副本，旧版本未修改" }
+        } finally { staging.delete() }
     }
 
     suspend fun publicationFile(asset: LibraryAssetEntity): File = withContext(Dispatchers.IO) {
@@ -220,7 +226,7 @@ class LibraryRepository(context: Context) {
     }
 
     fun localFile(asset: LibraryAssetEntity): File {
-        val uri = Uri.parse(asset.localUri)
+        val uri = asset.localUri.toUri()
         require(uri.scheme == "file") { "此文件尚未保存到本机" }
         return File(requireNotNull(uri.path)).canonicalFile.also {
             require(it.path.startsWith(root.canonicalPath + File.separator) && it.isFile) { "本地副本不存在，请重新导入" }
@@ -292,7 +298,7 @@ class LibraryRepository(context: Context) {
     companion object {
         fun digest(value: String): String = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
         fun comicPages(file: File): List<String> = ZipFile(file).use { zip ->
-            zip.entries().asSequence().filter { !it.isDirectory && it.name.substringAfterLast('.').lowercase() in setOf("jpg", "jpeg", "png", "webp", "avif") }
+            zip.entries().asSequence().filter { !it.isDirectory && it.name.substringAfterLast('.').lowercase() in comicImageExtensions }
                 .map { it.name }.filterNot { it.startsWith("__MACOSX/") }.sortedWith(SafeArchives.naturalOrder).toList()
         }
     }

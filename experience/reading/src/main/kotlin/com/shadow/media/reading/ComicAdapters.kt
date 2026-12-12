@@ -1,5 +1,6 @@
 package com.shadow.media.reading
 
+import androidx.core.graphics.createBitmap
 import android.graphics.Bitmap
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
@@ -32,13 +33,14 @@ internal class LibraryComicSource(private val asset: LibraryAssetEntity, private
         else ZipFile(source).use { zip ->
             val entry = requireNotNull(zip.getEntry(id))
             require(entry.size in 1..SafeArchives.MAX_ENTRY_BYTES)
+            val space = DownloadSpaceGuard(requireNotNull(target.parentFile))
             zip.getInputStream(entry).use { input -> target.outputStream().use { output ->
                 val buffer = ByteArray(32 * 1024); var total = 0L
                 while (true) {
                     currentCoroutineContext().ensureActive()
                     val n = input.read(buffer); if (n < 0) break
                     total += n; require(total <= SafeArchives.MAX_ENTRY_BYTES)
-                    require(target.parentFile!!.usableSpace > 32L * 1024 * 1024) { "页面缓存空间不足" }
+                    require(space.allowsWrite(n)) { "页面缓存空间不足" }
                     output.write(buffer, 0, n)
                 }
             } }
@@ -56,7 +58,7 @@ internal class PlatformComicRenderer : ComicRenderAdapter {
         PdfRenderer(ParcelFileDescriptor.open(resource.file, ParcelFileDescriptor.MODE_READ_ONLY)).use { renderer ->
             renderer.openPage(resource.index).use { page ->
                 val ratio = minOf(2048f / page.width, 2048f / page.height, 2f)
-                val bitmap = Bitmap.createBitmap((page.width * ratio).toInt().coerceAtLeast(1), (page.height * ratio).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+                val bitmap = createBitmap((page.width * ratio).toInt().coerceAtLeast(1), (page.height * ratio).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
                 try {
                     bitmap.eraseColor(android.graphics.Color.WHITE)
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
