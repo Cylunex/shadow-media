@@ -142,7 +142,12 @@ internal fun MdcTvBoxScreen(
     var sitesLoading by remember { mutableStateOf(true) }
     val loading = sitesLoading || (site.isNotEmpty() && request != null && pageError == null)
     val currentGroup = groups.firstOrNull { it.id == warehouse }
-    val visibleSites = currentGroup?.sites?.mapNotNull { id -> sites.firstOrNull { it.id == id } } ?: sites
+    val visibleSites = remember(sites, warehouse, currentGroup) {
+        if (warehouse.isBlank()) sites else {
+            val byId = sites.associateBy { it.id }
+            currentGroup?.sites.orEmpty().distinct().mapNotNull(byId::get)
+        }
+    }
     var error by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(provider, reload) {
@@ -180,12 +185,12 @@ internal fun MdcTvBoxScreen(
     LaunchedEffect(pages) { scroll.scrollToItem(0) }
     LaunchedEffect(pages, request, visibleSites, sitesLoading) {
         val token = request ?: return@LaunchedEffect
-        if (site.isEmpty() || sitesLoading) return@LaunchedEffect
+        if (site.isEmpty() || sitesLoading || visibleSites.none { it.id == site }) return@LaunchedEffect
         partial = null
         pageError = null
         pages.lastRequested = token
         try {
-            val result = if (everywhere && query.isNotBlank()) provider.searchSites(visibleSites, query, token) { partial = it }
+            val result = if (everywhere && query.isNotBlank()) provider.searchSites(visibleSites, query, token, pages.cursors) { partial = it }
             else provider.items(site, category, token, query)
             ensureActive()
             pages.record(token, result)
@@ -220,7 +225,7 @@ internal fun MdcTvBoxScreen(
             item(span = { GridItemSpan(maxLineSpan) }) { Column { connectionSelector() } }
             error?.let { message -> item(span = { GridItemSpan(maxLineSpan) }) { Text(message, color = MaterialTheme.colorScheme.error) } }
             if (sites.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { Column {
-                if (groups.isNotEmpty()) ChoiceMenu(currentGroup?.name ?: "全部仓库",
+                if (groups.isNotEmpty() || warehouse.isNotBlank()) ChoiceMenu(currentGroup?.name ?: if (warehouse.isBlank()) "全部仓库" else "仓库不可用",
                     listOf(MdcTvBoxChoice("", "全部仓库")) + groups.map { MdcTvBoxChoice(it.id, it.name) }) {
                     warehouse = it; category = ""
                 }
@@ -245,7 +250,7 @@ internal fun MdcTvBoxScreen(
                     Text("第 $token 页未响应站点：${sites.joinToString("、")} · 重试")
                 }
             } }
-            if (!loading && pageError == null && pages.isEmptyResult) item(span = { GridItemSpan(maxLineSpan) }) { Text("没有找到影片") }
+            if (!loading && pageError == null && pages.isEmptyResult && pages.next == null) item(span = { GridItemSpan(maxLineSpan) }) { Text("没有找到影片") }
             items((pages.items + partial?.items.orEmpty()).distinctBy { it.key }, key = { it.key.stableId }) { item ->
                 androidx.compose.material3.Card(onClick = { viewModel.openUnifiedItem(item) }, modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -262,7 +267,11 @@ internal fun MdcTvBoxScreen(
                 when {
                     failure != null -> TextButton(onClick = { request = pages.lastRequested }) { Text("$failure · 重试") }
                     pages.lastPage != null -> TextButton(enabled = next != null && request == null, onClick = { request = next }) {
-                        Text(if (next == null) "已到第 ${pages.lastPage} 页 · 全部加载完成" else "已到第 ${pages.lastPage} 页 · 加载更多")
+                        Text(when {
+                            next != null -> "已到第 ${pages.lastPage} 页 · 加载更多"
+                            pages.failed.isNotEmpty() -> "部分站点待重试"
+                            else -> "已到第 ${pages.lastPage} 页 · 全部加载完成"
+                        })
                     }
                 }
             }
@@ -271,10 +280,11 @@ internal fun MdcTvBoxScreen(
 }
 
 internal class TvBoxPages {
+    val cursors = MdcSiteCursors()
     private var results by mutableStateOf<Map<String, UnifiedMediaPage>>(emptyMap())
     var lastRequested = "1"
     val lastPage get() = results.keys.lastOrNull()
-    val next get() = results.values.lastOrNull()?.nextPageToken?.takeUnless(results::containsKey)
+    val next get() = cursors.next ?: results.values.lastOrNull()?.nextPageToken?.takeUnless(results::containsKey)
     val items by androidx.compose.runtime.derivedStateOf { results.values.flatMap { it.items }.distinctBy { it.key } }
     val failed by androidx.compose.runtime.derivedStateOf { results.filterValues { it.failedSources.isNotEmpty() }.mapValues { it.value.failedSources } }
     val isEmptyResult get() = results.isNotEmpty() && items.isEmpty() && failed.isEmpty()
@@ -283,7 +293,7 @@ internal class TvBoxPages {
 
     fun record(token: String, page: UnifiedMediaPage) {
         val old = results[token]
-        val rows = if (old != null && page.failedSources.isNotEmpty()) (page.items + old.items).distinctBy { it.key } else page.items
+        val rows = if (old == null) page.items else (old.items + page.items).distinctBy { it.key }
         val previousKeys = results.filterKeys { it != token }.values.flatMap { it.items }.mapTo(hashSetOf()) { it.key }
         results = results + (token to page.copy(items = rows))
         if (token == lastPage) allowAutoLoad = page.failedSources.isEmpty() && rows.any { it.key !in previousKeys }

@@ -78,11 +78,14 @@ private fun MdcCatalogState.Browse(
     val tvbox = remember(provider) { provider?.let(::MdcTvBoxProvider) }
     var showTvBox by rememberSaveable { mutableStateOf(false) }
     var features by remember(tvbox) { mutableStateOf<Set<String>?>(null) }
-    LaunchedEffect(tvbox) {
+    var featureAttempt by remember(tvbox) { mutableIntStateOf(0) }
+    var featureFailure by remember(tvbox) { mutableStateOf(false) }
+    LaunchedEffect(tvbox, featureAttempt) {
         if (tvbox != null) {
-            features = try { tvbox.features() }
+            featureFailure = false
+            try { features = tvbox.features() }
             catch (e: CancellationException) { throw e }
-            catch (_: Exception) { emptySet() }
+            catch (_: Exception) { featureFailure = true }
         }
     }
     val supportsTvBox = "tvbox_v1" in features.orEmpty()
@@ -258,6 +261,7 @@ private fun MdcCatalogState.Browse(
                 preferences.edit { putBoolean("list_layout", listLayout) }
             }) { Text(if (listLayout) "海报视图" else "列表视图") } })
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (featureFailure) TextButton(onClick = { featureAttempt++ }) { Text("片库功能读取失败，重试") }
         error?.let { Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error) }
         if (connection != null && workId == null) {
             LazyRow(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 16.dp),
@@ -274,8 +278,9 @@ private fun MdcCatalogState.Browse(
         }
         val list = mode == "works" && listLayout && connection != null && workId == null
         if (mode == "playlists" && playlistProvider != null && workId == null) {
-            if (features == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-            else key(playlistShelf) { MdcPlaylistPanel(playlistProvider, playlistShelf, modernLists, selectedPlaylist,
+            if (features == null) {
+                if (!featureFailure) LinearProgressIndicator(Modifier.fillMaxWidth())
+            } else key(playlistShelf) { MdcPlaylistPanel(playlistProvider, playlistShelf, modernLists, selectedPlaylist,
                 if (selectedPlaylist.isBlank()) directoryText else memberText,
                 changeText = { if (selectedPlaylist.isBlank()) directoryText = it else memberText = it },
                 select = { selectedPlaylist = it }, scroll = libraryScroll, loader = loader, list = listLayout,

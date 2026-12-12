@@ -1,19 +1,16 @@
 #!/usr/bin/env python3
 """Test Media against a sibling Shadow Novel checkout using a disposable, loopback-only library."""
 import argparse
-from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
-import time
 
 import httpx
-import uvicorn
+
+from isolated_server import serve
 
 MEDIA = Path(__file__).resolve().parents[1]
 
@@ -45,26 +42,6 @@ def create_library(novel, root):
     init_db()
     ScanService().full_scan()
     return app
-
-
-@contextmanager
-def serve(app):
-    with socket.socket(socket.AF_INET) as listener:
-        listener.bind(("127.0.0.1", 0))
-        host, port = listener.getsockname()
-        server = uvicorn.Server(uvicorn.Config(app, lifespan="off", access_log=False, log_level="warning"))
-        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-        thread.start()
-        try:
-            deadline = time.monotonic() + 10
-            while not server.started:
-                if not thread.is_alive() or time.monotonic() >= deadline:
-                    raise RuntimeError("Isolated Novel did not start")
-                time.sleep(0.05)
-            yield f"http://{host}:{port}/"
-        finally:
-            server.should_exit = True
-            thread.join(timeout=10)
 
 
 def validate(client, url, root, args):

@@ -14,8 +14,8 @@ android {
         applicationId = "com.shadow.media"
         minSdk = 26
         targetSdk = 36
-        versionCode = 52
-        versionName = "1.1.33"
+        versionCode = 53
+        versionName = "1.1.34"
     }
 
     buildFeatures {
@@ -96,6 +96,7 @@ dependencies {
 }
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    inputs.property("mdcValidationUrl", providers.environmentVariable("MDC_VALIDATION_URL").orElse(""))
     inputs.property("nativeReaderScreenshots", providers.environmentVariable("NATIVE_READER_SCREENSHOTS").orElse(""))
 }
 

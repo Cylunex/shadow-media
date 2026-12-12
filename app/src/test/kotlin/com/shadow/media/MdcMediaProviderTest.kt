@@ -4,6 +4,9 @@ import com.shadow.media.library.CatalogConnection
 import com.shadow.media.library.CatalogKind
 import com.shadow.media.model.MediaKey
 import com.shadow.media.provider.ProviderBrowseRequest
+import com.shadow.media.provider.ProviderSearchRequest
+import com.shadow.media.model.UnifiedPlaybackRequest
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -21,6 +24,62 @@ import org.robolectric.RobolectricTestRunner
 @org.robolectric.annotation.Config(sdk = [28], application = android.app.Application::class)
 @RunWith(RobolectricTestRunner::class)
 class MdcMediaProviderTest {
+    @Test fun actorAndWarehouseDiscoveryShareOneSuccessfulRequestAfterTransientFailure() = runBlocking {
+        MockWebServer().use { server ->
+            val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
+                url = server.url("/").toString(), allowHttp = true), OkHttpClient())
+            server.enqueue(MockResponse().setResponseCode(503))
+            assertTrue(runCatching { provider.features() }.isFailure)
+            server.enqueue(MockResponse().setBody("""{"api_version":1,"features":["catalog","playback_plan","people_cards_paged","tvbox_v1"]}"""))
+            server.enqueue(MockResponse().setBody("""{"items":[]}"""))
+            val actor = async { provider.peoplePage("Demo") }
+            val warehouse = async { MdcTvBoxProvider(provider).supported() }
+            assertTrue(warehouse.await())
+            assertTrue(actor.await().items.isEmpty())
+            provider.checkConnection()
+            assertEquals(3, server.requestCount)
+            assertEquals(listOf("capabilities", "capabilities", "people-cards"),
+                List(3) { server.takeRequest().requestUrl!!.pathSegments.last() })
+        }
+    }
+
+    @Test fun unifiedSearchHonorsTheMdcQueryLimitAndStopsARepeatedCursor() = runBlocking {
+        MockWebServer().use { server ->
+            val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
+                url = server.url("/").toString(), allowHttp = true), OkHttpClient())
+            server.enqueue(MockResponse().setBody("""{"next_cursor":"same","items":[]}"""))
+            val page = provider.search(ProviderSearchRequest("  " + "字".repeat(250), pageToken = "same"))
+            assertNull(page.nextPageToken)
+            assertEquals("字".repeat(200), server.takeRequest().requestUrl!!.queryParameter("q"))
+        }
+    }
+
+    @Test fun playbackAndBindingsRejectAnotherLibraryAndKeepSubtitlesOffTheVideoHost() = runBlocking {
+        MockWebServer().use { server ->
+            val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
+                url = server.url("/novel/services/mdc/").toString(), allowHttp = true, token = "REPLACE_TOKEN"), OkHttpClient())
+            val other = MediaKey("mdc:other", "work")
+            assertTrue(runCatching { provider.resolve(UnifiedPlaybackRequest(other)) }.exceptionOrNull() is IllegalArgumentException)
+            assertTrue(runCatching { provider.candidates(other, "A") }.exceptionOrNull() is IllegalArgumentException)
+            assertTrue(runCatching { provider.bind(other, "item") }.exceptionOrNull() is IllegalArgumentException)
+            assertEquals(0, server.requestCount)
+            val path = "/api/media/v1/works/work/subtitles/" + "a".repeat(32)
+            server.enqueue(MockResponse().setBody("""{"sources":[
+                {"version_id":"other","url":"https://example.com/other","playable_in_app":true},
+                {"version_id":"cut","url":"https://example.com/cut","playable_in_app":true,"probe_ok":null}
+            ],"subtitles":[{"url":"$path","label":"Demo"}]}"""))
+            val key = MediaKey(provider.descriptor.id, "work:version:cut")
+            val video = provider.resolve(UnifiedPlaybackRequest(key)).single()
+            assertEquals("https://example.com/cut", video.url)
+            assertTrue(video.requiredHeaders.isEmpty())
+            assertNull(video.credentialOrigin)
+            assertEquals("cut", server.takeRequest().requestUrl!!.queryParameter("version_id"))
+            val track = video.subtitles.single()
+            assertEquals(server.url("/novel/services/mdc$path").toString(), track.uri)
+            assertEquals("Bearer REPLACE_TOKEN", track.requestHeaders["Authorization"])
+        }
+    }
+
     @Test fun cancellingASlowCatalogueRequestAllowsImmediateReload() = runBlocking {
         MockWebServer().use { server ->
             val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,

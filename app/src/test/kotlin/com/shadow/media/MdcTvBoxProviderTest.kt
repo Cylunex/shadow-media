@@ -90,6 +90,44 @@ class MdcTvBoxProviderTest {
         }
     }
 
+    @Test fun warehouseRetryOnlyReopensTheFailedStationAndKeepsItsOwnNextPage() = kotlinx.coroutines.runBlocking {
+        MockWebServer().use { server ->
+            val recovered = java.util.concurrent.atomic.AtomicBoolean()
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    val url = requireNotNull(request.requestUrl)
+                    val site = url.pathSegments.dropLast(1).last()
+                    val page = url.queryParameter("page")
+                    if (site == "late" && !recovered.getAndSet(true)) return MockResponse().setResponseCode(503)
+                    val next = if (page == "1" && site != "short") "2" else "null"
+                    return MockResponse().setBody("""{"items":[{"site_id":"$site","id":"$page","title":"$site"}],"next_page":$next}""")
+                }
+            }
+            val provider = MdcTvBoxProvider(MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
+                url = server.url("/").toString(), allowHttp = true), OkHttpClient()))
+            val sites = listOf("short", "long", "late", "long").map { MdcTvBoxChoice(it, "同名站") }
+            val pages = TvBoxPages()
+            suspend fun load(token: String) {
+                pages.record(token, provider.searchSites(sites, "Demo", token, pages.cursors) {})
+            }
+            load("1")
+            assertEquals(3, server.requestCount)
+            assertEquals(listOf("同名站"), pages.failed["1"])
+            assertEquals("2", pages.next)
+            load("2")
+            assertEquals(4, server.requestCount)
+            assertEquals(null, pages.next)
+            load("1")
+            assertEquals(5, server.requestCount)
+            assertTrue(pages.failed.isEmpty())
+            assertEquals("3", pages.next)
+            load("3")
+            assertEquals(null, pages.next)
+            assertEquals(6, server.requestCount)
+            assertEquals(setOf("short:1", "long:1", "long:2", "late:1", "late:2"), pages.items.map { it.key.itemId }.toSet())
+        }
+    }
+
     @Test fun crossSiteSearchPublishesEachStationAndRetainsPartialResults() = kotlinx.coroutines.runBlocking {
         MockWebServer().use { server ->
             server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
@@ -100,7 +138,7 @@ class MdcTvBoxProviderTest {
             val provider = MdcTvBoxProvider(MdcMediaProvider(c, OkHttpClient()))
             val updates = mutableListOf<UnifiedMediaPage>()
             val page = provider.searchSites(listOf(MdcTvBoxChoice("good","正常站"), MdcTvBoxChoice("bad","离线站")),
-                "Demo", "1", updates::add)
+                "Demo", "1", onPartial = updates::add)
             assertEquals(2, updates.size)
             assertEquals(listOf("离线站"), page.failedSources)
             assertEquals("Demo", page.items.single().title)

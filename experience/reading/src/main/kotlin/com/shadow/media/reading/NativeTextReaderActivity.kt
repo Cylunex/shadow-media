@@ -417,7 +417,7 @@ class NativeTextReaderActivity : ComponentActivity() {
     private fun resolve(remote: Boolean) = navigate {
         val pub = requireNotNull(publication)
         if (remote) {
-            val prepared = novel.useRemote(pub.scope, pub.workId)
+            val prepared = novel.useRemote(pub.scope, pub.workId, session)
             open(prepared.asset, prepared.locator?.let(::JSONObject))
         } else { novel.keepLocal(pub.scope, pub.workId); busy = false; view?.isEnabled = true }
     }

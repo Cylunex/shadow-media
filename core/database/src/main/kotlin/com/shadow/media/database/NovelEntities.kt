@@ -25,6 +25,13 @@ data class NovelChapterMembership(
 
 data class NovelChapterAsset(val chapterId: String, val assetId: String)
 
+data class NovelOfflineWindow(
+    @Embedded val asset: LibraryAssetEntity,
+    val workId: String, val versionId: String, val mappingJson: String, val lastRead: Long?,
+)
+
+data class NovelSavedLocation(val workId: String, val localPosition: String)
+
 data class NovelResumeWindow(@Embedded val publication: NovelPublicationEntity, val locatorJson: String?, val lastRead: Long?)
 
 /** A frozen request and the newest locator are independent durable slots. */
@@ -46,6 +53,14 @@ data class NovelReadingStateEntity(
     @Query("SELECT * FROM novel_publications WHERE scope = :scope AND workId = :work AND versionId = :version LIMIT 1")
     suspend fun publication(scope: String, work: String, version: String): NovelPublicationEntity?
     @Query("SELECT * FROM novel_publications WHERE scope = :scope") suspend fun publications(scope: String): List<NovelPublicationEntity>
+    @Query("""SELECT a.*, p.workId, p.versionId, p.mappingJson, r.updatedAt AS lastRead
+        FROM novel_publications p
+        JOIN library_assets a ON a.id = p.assetId AND a.providerId = p.scope
+        LEFT JOIN progress_records r ON r.assetId = p.assetId
+        WHERE p.scope = :scope""")
+    suspend fun offlineWindows(scope: String): List<NovelOfflineWindow>
+    @Query("SELECT workId, localPosition FROM novel_reading_states WHERE scope = :scope AND localPosition != ''")
+    suspend fun savedLocations(scope: String): List<NovelSavedLocation>
     @Query("""SELECT p.*, r.locatorJson, r.updatedAt AS lastRead FROM novel_publications p
         LEFT JOIN progress_records r ON r.assetId = p.assetId
         WHERE p.scope = :scope AND p.workId = :work AND (:version IS NULL OR p.versionId = :version)""")

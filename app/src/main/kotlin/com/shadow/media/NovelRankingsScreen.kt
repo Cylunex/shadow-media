@@ -17,7 +17,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.shadow.media.library.*
 import kotlinx.coroutines.*
-import org.json.JSONArray
 import org.json.JSONObject
 
 internal class NovelRankingPickerState(val sourcesOnly: Boolean = false, val initialPage: NovelRankingEntries? = null) {
@@ -76,9 +75,19 @@ internal class NovelRankingPickerState(val sourcesOnly: Boolean = false, val ini
     val external = boards.filter { it.providerId == provider }
     val editable = !LibraryResources.offlineOnly && page?.has("_cached_at") != true
 
-    suspend fun fetch(selected: NovelRankingSelection, offset: Int = 0): JSONObject {
+    suspend fun fetch(selected: NovelRankingSelection, previous: JSONObject? = null): JSONObject {
+        val offset = if (previous == null) 0 else previous.nextNovelOffset() ?: return previous
         val (path, query) = selected.request(offset)
-        return repository.get(connection, path, query)
+        val next = repository.get(connection, path, query)
+        if (previous != null && !sameNovelRankingSnapshot(previous, next, selected.local)) {
+            val latest = fetch(selected)
+            listState.scrollToItem(0)
+            notice = "榜单已更新，已返回最新榜单开头"
+            return latest
+        }
+        return next.mergeNovelPage(offset, previous?.novelObjects("items").orEmpty()) {
+            if (selected.local) it.getJSONObject("work").getString("id") else it.getInt("index").toString()
+        }
     }
     val pendingRefresh = remember(connection) { mutableStateMapOf<NovelRankingSelection, String>() }
     suspend fun refreshBoard(selected: NovelRankingSelection) {
@@ -239,17 +248,9 @@ internal class NovelRankingPickerState(val sourcesOnly: Boolean = false, val ini
                     }
                 }
             }
-            if ((page?.novelObjects("items")?.size ?: 0) < (page?.optInt("total") ?: 0)) item {
+            if (page?.nextNovelOffset() != null) item {
                 OutlinedButton(enabled = !loading && !working, modifier = Modifier.fillMaxWidth(), onClick = { operation {
-                    val previous = requireNotNull(page)
-                    val next = fetch(selection, previous.novelObjects("items").size)
-                    if (!sameNovelRankingSnapshot(previous, next, selection.local)) {
-                        val latest = fetch(selection); listState.scrollToItem(0); snapshot = NovelRankingPage(selection, latest)
-                        notice = "榜单已更新，已返回最新榜单开头"
-                    } else {
-                        next.put("items", JSONArray().also { result -> (previous.novelObjects("items") + next.novelObjects("items")).forEach(result::put) })
-                        snapshot = NovelRankingPage(selection, next)
-                    }
+                    snapshot = NovelRankingPage(selection, fetch(selection, page))
                 } }) { Text("加载更多") }
             }
             if (selection.local && index != null && boards.isEmpty() && sourceEntries?.items.isNullOrEmpty() && indexError == null) item {

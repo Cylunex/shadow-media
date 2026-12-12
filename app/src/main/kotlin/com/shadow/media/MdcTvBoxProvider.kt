@@ -47,13 +47,7 @@ internal class MdcTvBoxProvider(val mdc: MdcMediaProvider) : MediaProvider {
     val connection get() = mdc.connection
     val includeInSearch get() = mdc.connection.includeInSearch
 
-    private var features: Set<String>? = null
-
-    internal suspend fun features(): Set<String> {
-        features?.let { return it }
-        val values = mdc.api("capabilities").getJSONArray("features")
-        return (0 until values.length()).map { values.optString(it) }.toSet().also { features = it }
-    }
+    internal suspend fun features(): Set<String> = mdc.features()
 
     internal suspend fun supported(): Boolean = "tvbox_v1" in features()
 
@@ -73,7 +67,7 @@ internal class MdcTvBoxProvider(val mdc: MdcMediaProvider) : MediaProvider {
     suspend fun categories(site: String): List<MdcTvBoxChoice> = choices(mdc.api("tvbox/sites/$site/categories"))
 
     suspend fun items(site: String, category: String, page: String, query: String = ""): UnifiedMediaPage =
-        parsePage(mdc.api("tvbox/sites/$site/items", mapOf("category" to category, "page" to page, "q" to query)
+        parsePage(mdc.api("tvbox/sites/$site/items", mapOf("category" to category, "page" to page, "q" to query.trim().take(200))
             .filterValues(String::isNotBlank)))
 
     override suspend fun home(): List<ProviderSection> = emptyList()
@@ -84,37 +78,42 @@ internal class MdcTvBoxProvider(val mdc: MdcMediaProvider) : MediaProvider {
     }
 
     override suspend fun search(request: ProviderSearchRequest): UnifiedMediaPage {
-        if (!supported()) return UnifiedMediaPage(emptyList())
+        if (request.query.isBlank() || !supported()) return UnifiedMediaPage(emptyList())
         return searchGroup(request.query, request.pageToken ?: "1", "")
     }
 
     suspend fun searchGroup(query: String, page: String, group: String): UnifiedMediaPage =
-        parsePage(mdc.api("tvbox/search", mapOf("q" to query, "page" to page, "group_id" to group)
+        parsePage(mdc.api("tvbox/search", mapOf("q" to query.trim().take(200), "page" to page, "group_id" to group)
             .filterValues(String::isNotBlank)))
 
     suspend fun searchSites(sites: List<MdcTvBoxChoice>, query: String, page: String,
-        onPartial: (UnifiedMediaPage) -> Unit): UnifiedMediaPage = coroutineScope {
+        cursors: MdcSiteCursors = MdcSiteCursors(), onPartial: (UnifiedMediaPage) -> Unit): UnifiedMediaPage = coroutineScope {
         val limit = Semaphore(4)
-        val completed = Channel<Pair<MdcTvBoxChoice, UnifiedMediaPage?>>(Channel.UNLIMITED)
-        sites.forEach { site -> launch {
-            val result = limit.requestSite { items(site.id, "", page, query) }
-            completed.send(site to result)
+        val completed = Channel<Pair<MdcSiteCursors.Request, UnifiedMediaPage?>>(Channel.UNLIMITED)
+        val requests = cursors.requests(sites, page)
+        requests.forEach { request -> launch {
+            val result = limit.requestSite { items(request.site.id, "", request.page.toString(), query) }
+            completed.send(request to result)
         } }
         val hits = linkedMapOf<MediaKey, UnifiedMediaItem>()
         val failed = linkedSetOf<String>()
-        val currentPage = page.toIntOrNull() ?: 1
-        var next: Int? = null
-        fun snapshot() = UnifiedMediaPage(hits.values.toList(), next?.toString(), failedSources = failed.toList())
-        repeat(sites.size) {
-            val (site, result) = completed.receive()
-            if (result == null) failed += site.name else {
-                result.items.forEach { hits[it.key] = it }
-                failed += result.failedSources
-                result.nextPageToken?.toIntOrNull()?.takeIf { it > currentPage }?.let { next = minOf(next ?: it, it) }
+        val pending = mutableListOf<MdcSiteCursors.Request>()
+        fun snapshot() = UnifiedMediaPage(hits.values.toList(), failedSources = failed.toList())
+        repeat(requests.size) {
+            val (request, result) = completed.receive()
+            result?.items?.forEach { hits[it.key] = it }
+            if (result == null || result.failedSources.isNotEmpty()) {
+                if (result == null) failed += request.site.name else failed += result.failedSources
+                pending += request.copy(failedBatch = page)
+            } else {
+                val next = result.nextPageToken?.toIntOrNull()
+                if (next != null && next > request.page) pending += request.copy(page = next, failedBatch = null)
             }
             onPartial(snapshot())
         }
-        snapshot()
+        ensureActive()
+        cursors.complete(page, requests, pending)
+        snapshot().copy(nextPageToken = cursors.next)
     }
 
     override suspend fun detail(key: MediaKey): MediaDetail {
@@ -226,5 +225,27 @@ internal class MdcTvBoxProvider(val mdc: MdcMediaProvider) : MediaProvider {
 
     private companion object {
         val SAFE_ID = Regex("[a-zA-Z0-9_-]+")
+    }
+}
+
+/** The warehouse footer counts batches. Each site can independently fail, finish or skip a page. */
+internal class MdcSiteCursors {
+    data class Request(val site: MdcTvBoxChoice, val page: Int, val failedBatch: String? = null)
+
+    private val remaining = linkedMapOf<String, Request>()
+    private var latestBatch = 0
+    val next get() = (latestBatch + 1).takeIf { remaining.values.any { it.failedBatch == null } }?.toString()
+
+    fun requests(sites: List<MdcTvBoxChoice>, batch: String): List<Request> {
+        val number = batch.toInt()
+        if (latestBatch == 0) return sites.distinctBy { it.id }.map { Request(it, number) }
+        val retry = batch.takeIf { number <= latestBatch }
+        return remaining.values.filter { it.failedBatch == retry }
+    }
+
+    fun complete(batch: String, requests: List<Request>, pending: List<Request>) {
+        latestBatch = maxOf(latestBatch, batch.toInt())
+        requests.forEach { remaining.remove(it.site.id) }
+        pending.forEach { remaining[it.site.id] = it }
     }
 }

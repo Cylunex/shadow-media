@@ -165,6 +165,26 @@ class NovelSyncTest {
             assertEquals(8, JSONObject(conflict.conflictJson).getJSONObject("current").getInt("revision")); assertEquals(1, server.requestCount)
         } finally { db.close(); server.shutdown() }
     }
+    @Test fun unrelated409DoesNotOfferAnInvalidCloudPositionChoice() = runBlocking {
+        val db = database()
+        try {
+            MockWebServer().use { server ->
+                val c = connection(server)
+                val initial = state(c)
+                db.novelDao().putState(initial)
+                server.enqueue(MockResponse().setResponseCode(409).setBody("""{"detail":{"code":"idempotency_conflict"}}"""))
+                val repository = NovelRepository(RuntimeEnvironment.getApplication(), api = NovelApi(), database = db, connectionLoader = { listOf(c) })
+                assertTrue(repository.sync())
+                val saved = requireNotNull(db.novelDao().state(initial.id))
+                assertTrue(saved.pending)
+                assertTrue(saved.requestJson.isNotEmpty())
+                assertTrue(saved.conflictJson.isEmpty())
+                assertEquals(initial.localPosition, saved.localPosition)
+                assertTrue(saved.message.contains("409"))
+            }
+        } finally { db.close() }
+    }
+
     @Test fun nativeReaderCharacterAnchorIsWrittenAtomicallyAndSyncedWithoutWindowCoordinates() = runBlocking {
         val server = MockWebServer(); server.start()
         val context = RuntimeEnvironment.getApplication()

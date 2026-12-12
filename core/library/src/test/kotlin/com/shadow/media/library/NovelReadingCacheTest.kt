@@ -245,6 +245,67 @@ class NovelReadingCacheTest {
         }
     }
 
+    @Test fun adoptingCloudInTheSameWindowFencesOlderCallbacksAndKeepsTheReaderWritable() = runBlocking {
+        Service().use { service ->
+            val repo = repository(service)
+            val library = LibraryRepository(RuntimeEnvironment.getApplication())
+            val scope = novelScope(service.c)
+            val id = NovelRepository.stateId(scope, "work")
+            service.remotePosition = remote(1, 4)
+            val window = repo.cache.window(service.c, "work", "v1", 0, 3)
+            val prepared = repo.prepare(service.c, "work")
+            assertEquals(window.asset.id, prepared.asset.id)
+            val reader = ProgressWriter.begin(library, prepared.asset)
+            val old = JSONObject(prepared.locator!!)
+            ProgressWriter.save(library, reader, "text", old, .2)
+            ProgressWriter.flush()
+            val stale = reader.snapshot()
+            service.remotePosition = remote(2, 5)
+            assertTrue(repo.sync())
+            assertTrue(repo.dao.state(id)!!.pending)
+            val adopted = repo.useRemote(scope, "work", reader)
+            assertEquals(window.asset.id, adopted.asset.id)
+            assertFalse(repo.dao.state(id)!!.pending)
+            library.saveProgress(stale, "text", old, .2)
+            val record = requireNotNull(library.dao.progress(window.asset.id))
+            assertEquals(2.5 / service.total, record.progression!!, 1e-6)
+            assertEquals("chapters/c2.xhtml", JSONObject(record.locatorJson).getString("href"))
+            val next = JSONObject(adopted.locator!!)
+            next.getJSONObject("locations").put("progression", .75)
+            ProgressWriter.save(library, reader, "text", next, .4)
+            ProgressWriter.flush()
+            assertTrue(repo.dao.state(id)!!.pending)
+            assertTrue(repo.sync())
+            val sent = JSONObject(service.progressBodies.last())
+            assertEquals("c2", sent.getString("chapter_id"))
+            assertEquals(.75, sent.getDouble("ratio"), 1e-6)
+            assertEquals(5L, sent.getLong("expected_revision"))
+            assertFalse(repo.dao.state(id)!!.pending)
+        }
+    }
+
+    @Test fun offlineSummaryCountsOverlappingChaptersOnceAndSkipsMissingFilesAndOtherAccounts() = runBlocking {
+        Service().use { service ->
+            val repo = repository(service)
+            val library = LibraryRepository(RuntimeEnvironment.getApplication())
+            val scope = novelScope(service.c)
+            val first = repo.cache.window(service.c, "work", "v1", 0, 3)
+            val other = repo.cache.window(service.c, "work", "v1", 2, 2)
+            val missing = repo.cache.window(service.c, "work", "v1", 6, 1)
+            assertTrue(library.localFile(missing.asset).delete())
+            repo.dao.putState(NovelReadingStateEntity(NovelRepository.stateId(scope, "work"), scope, "work", "device",
+                localPosition = remote(3, 1).put("asset_id", other.asset.id).toString()))
+            service.requests.clear()
+            val result = repo.downloadedVersions(scope).single()
+            assertEquals(other.asset.id, result.asset.id)
+            assertEquals(setOf("c0", "c1", "c2", "c3"), result.chapters)
+            assertEquals("c3", result.currentChapter)
+            assertEquals(library.localFile(first.asset).length() + library.localFile(other.asset).length(), result.bytes)
+            assertTrue(repo.downloadedVersions("novel:other").isEmpty())
+            assertTrue(service.requests.isEmpty())
+        }
+    }
+
     @Test fun offlineHistoryOnlyShowsActualReadsForThisAccountAndFollowsReplacementPackages() = runBlocking {
         Service().use { service ->
             val repo = repository(service)

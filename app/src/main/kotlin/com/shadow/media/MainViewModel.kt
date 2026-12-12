@@ -8,6 +8,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.conflate
@@ -221,6 +224,7 @@ class MainViewModel(
     private val retryLimit: () -> Int = { 2 },
     private val mdcConnections: () -> List<com.shadow.media.library.CatalogConnection> = { emptyList() },
     private val sharedMdcConnections: () -> List<com.shadow.media.library.CatalogConnection> = { emptyList() },
+    private val sharedMdcAccounts: Flow<List<String>> = emptyFlow(),
     private val discoverSharedMdc: suspend (Boolean) -> List<String> = { emptyList() },
     private val sharedMdcToken: (suspend (com.shadow.media.library.CatalogConnection, String?) -> String)? = null,
 ) : ViewModel() {
@@ -282,6 +286,11 @@ class MainViewModel(
             ))
         }
         syncProviders()
+        sharedMdcAccounts.collectLatest { accounts ->
+            // Remove signed-out services immediately, even if a different account is offline.
+            syncMdcProviders(knownMdcConnections())
+            if (accounts.isNotEmpty() && !com.shadow.media.model.NetworkPolicy.offlineOnly) discoverMdcConnections()
+        }
         }
         viewModelScope.launch {
             handoffInbox.intents.collect { uri ->
@@ -536,7 +545,7 @@ class MainViewModel(
         catch (e: CancellationException) { throw e }
         catch (e: IllegalStateException) { listOf(e.message ?: "统一账号") }
         val known = knownMdcConnections()
-        syncProviders(known)
+        syncMdcProviders(known)
         return known.copy(failedAccounts = (known.failedAccounts + failed).distinct())
     }
 
@@ -1783,16 +1792,27 @@ class MainViewModel(
 
     fun refreshProviderConnections() = syncProviders()
 
+    /** A shared-account change need not reparse every subscription or reopen every storage provider. */
+    private suspend fun syncMdcProviders(mdc: MdcDiscovery) {
+        val providers = providerRegistry.providers.first()
+        val existing = providers.filterIsInstance<MdcMediaProvider>().map { it.connection }
+        if (existing == mdc.connections) return
+        val updated = providers.filterNot { it is MdcMediaProvider || it is MdcTvBoxProvider } + mdcProviders(mdc)
+        providerRegistry.replace(updated)
+        update { copy(providerDescriptors = updated.map { it.descriptor }) }
+    }
+
+    private fun mdcProviders(mdc: MdcDiscovery) = mdc.connections.flatMap {
+        val provider = mdcProvider(it)
+        listOf(provider, MdcTvBoxProvider(provider))
+    }
+
     private fun syncProviders(mdc: MdcDiscovery = knownMdcConnections()) {
         val storedNetworkConnections = networkStorage.loadNetworkStorageConnections().orEmpty()
         val subscriptions = runCatching { externalSourceStore.loadImports() }
         val providers = buildList {
             addAll(nativeProviders())
-            mdc.connections.forEach {
-                val provider = mdcProvider(it)
-                add(provider)
-                add(MdcTvBoxProvider(provider))
-            }
+            addAll(mdcProviders(mdc))
             library?.let { add(com.shadow.media.library.LibraryMediaProvider(it)) }
             sessionStore.loadAll().distinctBy { it.providerId }.forEach { add(EmbyMediaProvider(it, repository)) }
             storedNetworkConnections.forEach { connection ->
@@ -2079,6 +2099,7 @@ class MainViewModel(
                         retryLimit = { container.videoPreferences.settings.value.retries },
                         mdcConnections = container.mdcConnections::load,
                         sharedMdcConnections = container.sharedMdc::connections,
+                        sharedMdcAccounts = container.sharedMdc.accountChanges,
                         discoverSharedMdc = container.sharedMdc::discover,
                         sharedMdcToken = container.sharedMdc::token,
                     ) as T

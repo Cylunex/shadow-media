@@ -10,6 +10,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -90,7 +92,7 @@ internal class MdcMediaProvider(
 
     override val descriptor = ProviderDescriptor(
         "mdc:${connection.id}", connection.name, ProviderKind.DECLARATIVE_HTTP,
-        setOf(ProviderCapability.BROWSE, ProviderCapability.SEARCH, ProviderCapability.PLAYBACK),
+        setOf(ProviderCapability.BROWSE, ProviderCapability.SEARCH, ProviderCapability.DETAIL, ProviderCapability.PLAYBACK),
     )
 
     suspend fun api(path: String, query: Map<String, String> = emptyMap(), post: Boolean = false, body: JSONObject? = null): JSONObject =
@@ -128,11 +130,26 @@ internal class MdcMediaProvider(
         val TVBOX_STREAM = Regex("/api/media/v1/tvbox/stream/[a-zA-Z0-9_-]{32}/[a-zA-Z0-9_-]{16}")
     }
 
+    private data class Capabilities(val version: Int?, val features: Set<String>)
+    private val featureLock = Mutex()
+    private var knownCapabilities: Capabilities? = null
+
+    /** One successful discovery per connection, shared by the catalog, actors and TVBox. */
+    private suspend fun capabilities(): Capabilities = featureLock.withLock {
+        knownCapabilities?.let { return@withLock it }
+        val response = api("capabilities")
+        val version = if (response.has("api_version")) response.getInt("api_version") else null
+        check(version == null || version == 1) { "MDC 接口版本不兼容" }
+        val values = response.getJSONArray("features")
+        val features = (0 until values.length()).map { values.getString(it) }.toSet()
+        Capabilities(version, features).also { knownCapabilities = it }
+    }
+
+    internal suspend fun features(): Set<String> = capabilities().features
+
     suspend fun checkConnection() {
-        val capabilities = api("capabilities")
-        check(capabilities.getInt("api_version") == 1) { "MDC 接口版本不兼容" }
-        val values = capabilities.optJSONArray("features")
-        val features = if (values == null) emptySet() else (0 until values.length()).map { values.getString(it) }.toSet()
+        val (version, features) = capabilities()
+        check(version == 1) { "MDC 接口版本不兼容" }
         check("catalog" in features && "playback_plan" in features) { "请先更新 MDC 服务以使用统一片库" }
     }
 
@@ -165,15 +182,11 @@ internal class MdcMediaProvider(
     }
 
     internal data class PeopleBatch(val items: List<MdcPerson>, val next: String?)
-    private var peoplePaging: Boolean? = null
 
     suspend fun peoplePage(query: String, cursor: String? = null, sort: String = "works"): PeopleBatch {
         require(sort == "works" || sort == "name")
         val term = query.trim().take(200)
-        val supported = peoplePaging ?: api("capabilities").optJSONArray("features")?.let { values ->
-            (0 until values.length()).any { values.optString(it) == "people_cards_paged" }
-        }.also { peoplePaging = it } ?: false
-        if (!supported) {
+        if ("people_cards_paged" !in features()) {
             val matches = people().filter { person ->
                 (listOf(person.name) + person.aliases).any { it.contains(term, ignoreCase = true) }
             }
@@ -277,12 +290,12 @@ internal class MdcMediaProvider(
     override suspend fun search(request: ProviderSearchRequest) = page(request.query, request.pageToken, request.pageSize)
     private suspend fun page(query: String, cursor: String?, size: Int): UnifiedMediaPage {
         val result = api("works", buildMap {
-            put("q", query); put("limit", size.coerceIn(1, 100).toString())
+            put("q", query.trim().take(200)); put("limit", size.coerceIn(1, 100).toString())
             cursor?.let { put("cursor", it) }
         })
         val rows = result.getJSONArray("items")
         return UnifiedMediaPage((0 until rows.length()).map { item(rows.getJSONObject(it)) },
-            nextPageToken = result.optString("next_cursor").takeUnless { it.isBlank() || it == "null" })
+            nextPageToken = result.optString("next_cursor").takeUnless { it.isBlank() || it == "null" || it == cursor })
     }
     override suspend fun detail(key: MediaKey): MediaDetail {
         require(key.providerId == descriptor.id)
@@ -294,9 +307,10 @@ internal class MdcMediaProvider(
         return result.getString("server_id") to result.getString("item_id")
     }
     suspend fun candidates(key: MediaKey, query: String): List<Pair<String, String>> {
+        require(key.providerId == descriptor.id)
         val result = withContext(Dispatchers.IO) {
             val url = connection.base().newBuilder().addPathSegments("api/media/v1/works/${key.itemId}/emby-candidates")
-                .addQueryParameter("q", query).build()
+                .addQueryParameter("q", query.trim().take(200)).build()
             execute(Request.Builder().url(url).build()) {
                 check(it.isSuccessful) { "无法读取 Emby 候选（${it.code}）" }
                 org.json.JSONArray(it.body?.string().orEmpty())
@@ -305,6 +319,7 @@ internal class MdcMediaProvider(
         return (0 until result.length()).map { result.getJSONObject(it).let { row -> row.getString("id") to row.getString("title") } }
     }
     suspend fun bind(key: MediaKey, itemId: String) = withContext(Dispatchers.IO) {
+        require(key.providerId == descriptor.id)
         val url = connection.base().newBuilder().addPathSegments("api/media/v1/works/${key.itemId}/binding").build()
         val body = JSONObject().put("item_id", itemId).toString().toRequestBody("application/json".toMediaType())
         execute(Request.Builder().url(url).put(body).build()) {
@@ -312,13 +327,16 @@ internal class MdcMediaProvider(
         }
     }
     override suspend fun resolve(request: UnifiedPlaybackRequest): List<PlaybackCandidate> {
-        val workId = request.key.itemId.substringBefore(":version:")
+        val work = request.key.copy(itemId = request.key.itemId.substringBefore(":version:"))
         val versionId = request.key.mdcVersionId()
-        val resolved = plan(MediaKey(descriptor.id, workId), online = true, versionId = versionId)
-        return resolved.mdcPlayableSources().filter {
+        val resolved = plan(work, online = true, versionId = versionId)
+        val sources = resolved.mdcPlayableSources().filter {
             versionId == null || it.optString("version_id") == versionId
-        }.map { source ->
-            PlaybackCandidate(source.getString("url"), PlayMethod.DIRECT_STREAM, emptyMap(),
+        }
+        if (sources.isEmpty()) return emptyList()
+        val subtitles = workSubtitles(work, resolved)
+        return sources.map { source ->
+            PlaybackCandidate(source.getString("url"), PlayMethod.DIRECT_STREAM, emptyMap(), subtitles = subtitles,
                 mimeType = source.optString("mime_type").takeUnless { it.isBlank() || it == "null" })
         }
     }
