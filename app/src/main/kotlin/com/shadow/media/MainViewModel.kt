@@ -4,10 +4,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,11 +48,9 @@ import com.shadow.media.model.NetworkStorageConnection
 import com.shadow.media.model.ProviderDescriptor
 import com.shadow.media.model.UnifiedMediaItem
 import com.shadow.media.model.UnifiedPlaybackRequest
-import com.shadow.media.model.toLiveChannels
 import com.shadow.media.network.CatchupUrlResolver
 import com.shadow.media.network.LiveGuideRepository
 import com.shadow.media.network.TvBoxHttpMediaProvider
-import com.shadow.media.database.MediaFavoriteEntity
 import com.shadow.media.provider.AggregateSearchEngine
 import com.shadow.media.provider.InMemoryProviderRegistry
 import com.shadow.media.provider.ProviderSearchFailure
@@ -1508,38 +1504,34 @@ class MainViewModel(
 
     fun openExternalSource(source: ExternalSourceSummary, fromLiveHome: Boolean = false) {
         cancelContentRequests()
-        val imported = try { externalSourceStore.load(source.id) }
-        catch (e: Exception) { showError(e); return }
-        if (imported == null || imported.payload.isBlank()) {
-            update { copy(errorMessage = "这个订阅来自旧版本，请移除后重新导入") }
+        // syncProviders has already parsed and grouped these entries. Reuse only the same revision.
+        val registered = providerRegistry.provider("live:${source.id}") as? LiveMediaProvider
+        val provider = registered?.takeIf { it.source == source } ?: try {
+            val imported = externalSourceStore.load(source.id)
+            require(imported != null && imported.payload.isNotBlank()) { "这个订阅来自旧版本，请移除后重新导入" }
+            LiveMediaProvider(imported.summary, externalSourceRepository.entries(imported))
+        } catch (e: Exception) {
+            showError(e)
             return
         }
-        val entries = runCatching { externalSourceRepository.entries(imported) }
-            .getOrElse {
-                showError(it)
-                return
-            }
         update {
             copy(
                 screen = Screen.EXTERNAL_ITEMS,
-                selectedExternalSource = source,
+                selectedExternalSource = provider.source,
                 externalFromLiveHome = fromLiveHome,
-                externalEntries = entries,
-                liveChannels = entries.toLiveChannels(),
+                externalEntries = provider.entries,
+                liveChannels = provider.channels,
                 externalQuery = "",
                 externalGroup = null,
                 selectedExternalEntry = null,
                 errorMessage = null,
             )
         }
-        liveGuide.load(source, entries)
+        liveGuide.load(provider.source, provider.entries)
     }
 
     internal suspend fun externalCatalogs(sourceId: String): List<com.shadow.media.provider.MediaProvider> =
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            externalSourceStore.load(sourceId)?.let(externalSourceRepository::catalogSites).orEmpty()
-                .mapNotNull { site -> providerRegistry.provider("tvbox:${site.id}") }
-        }
+        providerRegistry.providers.first().filter { it.descriptor.id.startsWith("tvbox:$sourceId:") }
 
     fun updateExternalQuery(value: String) = update { copy(externalQuery = value) }
 

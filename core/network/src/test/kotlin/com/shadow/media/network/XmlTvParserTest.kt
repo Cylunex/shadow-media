@@ -56,6 +56,18 @@ class XmlTvParserTest {
         assertEquals(start + 3_600_000, rows.last().endEpochMs)
     }
 
+    @Test fun unrelatedChannelsDoNotUseUpTheProgrammeLimitOrLeakMetadata() {
+        val now = System.currentTimeMillis()
+        val times = """start="${format(now)}" stop="${format(now + 60_000)}" """
+        val ignored = """<programme ${times}channel="other"><title>Other</title><desc>Unrelated</desc></programme>"""
+        val wanted = """<programme ${times}channel=" news "><title>News</title></programme>"""
+        val xml = "<tv>" + ignored.repeat(100_000) + wanted + "</tv>"
+        val row = XmlTvParser.parse("source", xml.byteInputStream(), setOf("news")).single()
+        assertEquals("news", row.channelId)
+        assertEquals("News", row.title)
+        assertEquals(null, row.description)
+    }
+
     private fun format(epochMs: Long): String = SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US).apply {
         timeZone = TimeZone.getTimeZone("UTC")
     }.format(Date(epochMs))

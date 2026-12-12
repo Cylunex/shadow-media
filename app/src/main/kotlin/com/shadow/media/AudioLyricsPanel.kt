@@ -8,11 +8,33 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.shadow.media.model.LyricLine
 import com.shadow.media.model.parseLyrics
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
-@Composable internal fun AudioLyricsPanel(lyrics: String, position: Long, seek: (Long) -> Unit) {
-    val lines = remember(lyrics) { parseLyrics(lyrics) }
-    val active = lines.indexOfLast { it.timeMs?.let { time -> time <= position } == true }
+/** parseLyrics returns either plain text or sorted timestamps. Keep the last line at a shared time. */
+internal fun List<LyricLine>.activeLyricIndex(position: Long): Int {
+    if (firstOrNull()?.timeMs == null) return -1
+    var low = 0
+    var high = size
+    while (low < high) {
+        val middle = (low + high) ushr 1
+        if (requireNotNull(this[middle].timeMs) <= position) low = middle + 1 else high = middle
+    }
+    return low - 1
+}
+
+@Composable internal fun AudioLyricsPanel(lyrics: String, position: Long, seek: (Long) -> Unit) = key(lyrics) {
+    val parsed by produceState<List<LyricLine>?>(null) {
+        value = withContext(Dispatchers.Default) { parseLyrics(lyrics) }
+    }
+    parsed?.let { lines -> LyricsList(lines, position, seek) }
+}
+
+@Composable
+private fun LyricsList(lines: List<LyricLine>, position: Long, seek: (Long) -> Unit) {
+    val active = lines.activeLyricIndex(position)
     val scroll = rememberLazyListState()
     LaunchedEffect(active) { if (active >= 0 && !scroll.isScrollInProgress) scroll.animateScrollToItem((active - 2).coerceAtLeast(0)) }
     if (lines.isEmpty()) Text("暂无歌词", Modifier.padding(24.dp))

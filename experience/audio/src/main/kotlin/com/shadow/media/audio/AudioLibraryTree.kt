@@ -48,8 +48,13 @@ internal class AudioLibraryTree(private val db: ShadowMediaDatabase, private val
             parent == "favorites", parent == "recent", pageSize, offset))
     }
     private suspend fun <T : Any> PagingSource<Int, T>.read(offset: Int, size: Int): List<T> = try {
-        when (val result = load(PagingSource.LoadParams.Refresh(offset, size, false))) {
-            is PagingSource.LoadResult.Page -> result.data
+        when (val result = load(PagingSource.LoadParams.Refresh(offset, size, true))) {
+            is PagingSource.LoadResult.Page -> {
+                // Room shifts a short final refresh backwards to fill the page. A browser requests
+                // absolute pages and must see just the tail, then an empty page.
+                val start = (offset - result.itemsBefore).coerceIn(0, result.data.size)
+                result.data.subList(start, result.data.size)
+            }
             is PagingSource.LoadResult.Error -> throw result.throwable
             else -> emptyList()
         }

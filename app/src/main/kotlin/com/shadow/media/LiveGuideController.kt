@@ -9,6 +9,8 @@ import com.shadow.media.model.LiveProgram
 import com.shadow.media.network.LiveGuideRepository
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 internal data class LiveGuideUiState(
     val livePrograms: Map<String, List<LiveProgram>> = emptyMap(),
@@ -26,6 +28,7 @@ internal class LiveGuideController(
     val state = mutableState.asStateFlow()
     private var liveGuideRequest: Job? = null
     private var sourceId: String? = null
+    private val favoritesMutex = Mutex()
     private fun update(change: LiveGuideUiState.() -> LiveGuideUiState) = mutableState.update(change)
 
     fun cancel() {
@@ -43,12 +46,9 @@ internal class LiveGuideController(
         val providerId = "external:${source.id}"
         val stableKey = "$providerId:${channel.id}"
         scope.launch {
-            if (stableKey in state.value.liveFavoriteKeys) {
-                localMediaState.removeFavorite(stableKey)
-                if (sourceId == source.id) update { copy(liveFavoriteKeys = liveFavoriteKeys - stableKey) }
-            } else {
-                localMediaState.addFavorite(
-                    MediaFavoriteEntity(
+            try {
+                favoritesMutex.withLock {
+                    val added = localMediaState.toggleFavorite(MediaFavoriteEntity(
                         stableKey = stableKey,
                         providerId = providerId,
                         itemId = channel.id,
@@ -56,67 +56,63 @@ internal class LiveGuideController(
                         subtitle = channel.group,
                         posterUrl = channel.logoUrl,
                         addedAtEpochMs = System.currentTimeMillis(),
-                    )
-                )
-                if (sourceId == source.id) update { copy(liveFavoriteKeys = liveFavoriteKeys + stableKey) }
+                    ))
+                    if (sourceId == source.id) update {
+                        copy(liveFavoriteKeys = if (added) liveFavoriteKeys + stableKey else liveFavoriteKeys - stableKey)
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (sourceId == source.id) update { copy(liveGuideMessage = "频道收藏未更新，请重试") }
             }
         }
     }
 
     fun load(source: ExternalSourceSummary, entries: List<ExternalMediaEntry>) {
-        val initial = source.id != sourceId
-        if (initial) clear() else liveGuideRequest?.cancel()
+        if (source.id != sourceId) clear() else liveGuideRequest?.cancel()
         sourceId = source.id
         update { copy(isLoadingGuide = true, liveGuideMessage = null) }
         liveGuideRequest = scope.launch {
             try {
+                favoritesMutex.withLock {
+                    val favorites = localMediaState.favoriteKeys("external:${source.id}")
+                    ensureActive()
+                    update { copy(liveFavoriteKeys = favorites) }
+                }
                 val ids = entries.mapNotNullTo(mutableSetOf(), ExternalMediaEntry::epgId)
                 val now = System.currentTimeMillis()
-                val cached = withContext(Dispatchers.IO) {
-                    if (ids.isEmpty()) emptyMap() else localMediaState.epg(
+                val (cached, removed) = withContext(Dispatchers.IO) {
+                    val stored = if (ids.isEmpty()) emptyMap() else localMediaState.epg(
                         source.id, now - 7L * 86_400_000, now + 14L * 86_400_000,
-                    ).first().filter { it.channelId in ids }.groupBy(LiveProgram::channelId)
+                    ).groupBy(LiveProgram::channelId)
+                    stored.filterKeys { it in ids } to (stored.keys - ids)
                 }
-                val favorites = if (initial) localMediaState.favoriteKeys("external:${source.id}") else null
-                ensureActive()
-                update { copy(livePrograms = cached, liveFavoriteKeys = favorites ?: liveFavoriteKeys) }
-                val urls = entries.mapNotNull { it.epgUrl?.trim() }.filter { it.isNotEmpty() && '{' !in it }.distinct()
+                update { copy(livePrograms = cached) }
+                val urls = entries.asSequence().mapNotNull { it.epgUrl?.trim() }
+                    .filter { it.isNotEmpty() && '{' !in it }.distinct().toList()
                 if (urls.isEmpty() || ids.isEmpty()) {
                     update { copy(isLoadingGuide = false, liveGuideMessage =
                         if (urls.isEmpty()) "订阅未提供 XMLTV 节目单" else "订阅未提供频道对应的节目单标识") }
                     return@launch
                 }
-                val results = urls.map { url ->
-                    async {
-                        try { liveGuideRepository.load(source.id, url, source.allowInsecureHttp) }
-                        catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { emptyList() }
-                    }
-                }.awaitAll()
-                val fresh = withContext(Dispatchers.Default) {
-                    results.asSequence().flatten()
-                        .filter { it.sourceId == source.id && it.channelId in ids }
-                        .groupBy(LiveProgram::channelId)
-                        .mapValues { (_, rows) -> rows.distinctBy { it.startEpochMs }.sortedBy { it.startEpochMs } }
-                }
+                val (fresh, partialLoad) = loadPrograms(source, urls, ids)
                 if (fresh.isEmpty()) {
                     val message = if (cached.isEmpty()) "未获取到匹配的节目，请检查订阅"
                         else "节目单未更新，正在使用本机缓存"
                     update { copy(isLoadingGuide = false, liveGuideMessage = message) }
                 } else {
                     val merged = withContext(Dispatchers.IO) {
-                        // One guide may fail, or publish only today's schedule. Never erase another channel's guide.
-                        val rows = cached + fresh.mapValues { (id, incoming) ->
-                            val cutoff = incoming.first().startEpochMs
-                            cached[id].orEmpty().filter { it.startEpochMs <= now && it.endEpochMs <= cutoff } + incoming
-                        }
-                        localMediaState.replaceEpg(source.id, rows.values.flatten())
-                        rows
+                        val changed = fresh.mapValues { (id, incoming) ->
+                            mergeSchedule(cached[id].orEmpty(), incoming)
+                        }.filter { (id, rows) -> rows != cached[id] }
+                        val removals = removed.associateWith { emptyList<LiveProgram>() }
+                        localMediaState.updateEpg(source.id, changed + removals)
+                        if (changed.isEmpty()) cached else cached + changed
                     }
                     val fallback = merged.size - fresh.size
                     val partial = when {
                         fallback > 0 -> " · ${fallback} 个频道沿用缓存"
-                        results.any { it.isEmpty() } -> " · 部分来源无数据"
+                        partialLoad -> " · 部分来源无数据"
                         else -> ""
                     }
                     update { copy(livePrograms = merged, isLoadingGuide = false,
@@ -127,5 +123,45 @@ internal class LiveGuideController(
                 update { copy(isLoadingGuide = false, liveGuideMessage = "节目单同步失败，请重试") }
             }
         }
+    }
+
+    private suspend fun loadPrograms(
+        source: ExternalSourceSummary, urls: List<String>, ids: Set<String>,
+    ): Pair<Map<String, List<LiveProgram>>, Boolean> = withContext(Dispatchers.Default) {
+        val channels = mutableMapOf<String, MutableMap<Long, LiveProgram>>()
+        var partial = false
+        // Limit simultaneous XML decoders and release duplicate rows after each pair of feeds.
+        for (batch in urls.chunked(2)) {
+            ensureActive()
+            val results = batch.map { url ->
+                async {
+                    try { liveGuideRepository.load(source.id, url, source.allowInsecureHttp, ids) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { emptyList() }
+                }
+            }.awaitAll()
+            for (rows in results) {
+                if (rows.isEmpty()) partial = true
+                for (row in rows) {
+                    if (row.sourceId != source.id || row.channelId !in ids) continue
+                    // Preserve subscription priority regardless of the completion order.
+                    channels.getOrPut(row.channelId) { hashMapOf() }.putIfAbsent(row.startEpochMs, row)
+                }
+            }
+        }
+        channels.mapValues { (_, slots) -> slots.values.sortedBy(LiveProgram::startEpochMs) } to partial
+    }
+}
+
+/** A short guide supersedes the slots it covers. Keep older replays and later previews outside it. */
+private fun mergeSchedule(cached: List<LiveProgram>, incoming: List<LiveProgram>): List<LiveProgram> {
+    if (cached.isEmpty()) return incoming
+    if (cached == incoming) return cached
+    val start = incoming.first().startEpochMs
+    val end = incoming.maxOf(LiveProgram::endEpochMs)
+    return buildList {
+        cached.filterTo(this) { it.endEpochMs <= start }
+        addAll(incoming)
+        cached.filterTo(this) { it.startEpochMs >= end }
     }
 }

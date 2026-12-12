@@ -28,7 +28,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemKey
@@ -70,7 +69,7 @@ import com.shadow.media.model.AudioMode
     BackHandler(enabled = rootSection == "歌单" && section != "歌单", onBack = ::backToPlaylists)
     var musicTools by remember { mutableStateOf(false) }
     var playlistName by remember { mutableStateOf<String?>(null) }
-    var selected by remember { mutableStateOf<MusicRow?>(null) }
+    var selected by remember { mutableStateOf<Pair<MusicRow, Int>?>(null) }
     var addPlaylist by remember { mutableStateOf(false) }
     var exportPlaylist by remember { mutableStateOf<MusicPlaylistEntity?>(null) }
     var editingPlaylist by remember { mutableStateOf<MusicPlaylistEntity?>(null) }
@@ -82,13 +81,13 @@ import com.shadow.media.model.AudioMode
         uri?.let { context.contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION); model.importFolder(it) }
     }
     var queueJob by remember { mutableStateOf<Job?>(null) }
-    fun play(row: MusicRow? = null) {
+    fun play(row: MusicRow? = null, index: Int = 0) {
         val control = controller ?: run { model.message.value = "音频服务正在连接"; return }
         val requested = filter
         queueJob?.cancel()
         queueJob = scope.launch {
             try {
-                val queue = requested.selection(model.dao, row)
+                val queue = requested.selection(model.dao, row, index)
                 if (model.filter.value != requested) return@launch
                 if (queue == null) {
                     model.message.value = "歌曲列表已变化，请重新选择"
@@ -147,8 +146,8 @@ import com.shadow.media.model.AudioMode
                     if (tracks.itemCount == 0) item { Text("这里还没有歌曲。导入文件、选择音乐目录或索引已连接的音乐库。", Modifier.padding(20.dp)) }
                     items(tracks.itemCount, key = tracks.itemKey { it.playlistEntryId ?: it.asset.id }, contentType = { "song" }) { index -> tracks[index]?.let { row ->
                         ListItem(headlineContent = { Text(row.asset.title, maxLines = 2, overflow = TextOverflow.Ellipsis) }, supportingContent = { Column { Text(listOf(row.artist, row.album).filter { it.isNotBlank() }.joinToString(" · "), maxLines = 2); AssetAvailabilityLabel(row.asset.providerId, row.asset.itemId) } },
-                            leadingContent = { Icon(if (row.asset.favorite) Icons.Rounded.Favorite else Icons.Rounded.MusicNote, null) }, trailingContent = { IconButton(onClick = { selected = row }) { Icon(Icons.Rounded.MoreVert, "歌曲操作") } },
-                            modifier = Modifier.clickable { play(row) })
+                            leadingContent = { Icon(if (row.asset.favorite) Icons.Rounded.Favorite else Icons.Rounded.MusicNote, null) }, trailingContent = { IconButton(onClick = { selected = row to index }) { Icon(Icons.Rounded.MoreVert, "歌曲操作") } },
+                            modifier = Modifier.clickable { play(row, index) })
                     } }
                 }
             }
@@ -156,7 +155,7 @@ import com.shadow.media.model.AudioMode
     }
     if (sources.isNotEmpty()) AlertDialog(onDismissRequest = { model.sources.value = emptyList() }, title = { Text("选择音乐库") }, text = { LazyColumn { items(sources, key = { it.providerId + it.parentId }) { source -> TextButton(onClick = { model.refresh(source) }, enabled = !busy) { Text(source.title) } } } }, confirmButton = { TextButton(onClick = { model.sources.value = emptyList() }) { Text("关闭") } })
     playlistName?.let { name -> AlertDialog(onDismissRequest = { playlistName = null }, title = { Text("新建歌单") }, text = { OutlinedTextField(name, { playlistName = it }, label = { Text("歌单名称") }) }, confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = { model.playlist(name); playlistName = null }) { Text("创建") } }) }
-    selected?.let { row -> ModalBottomSheet(onDismissRequest = { selected = null; addPlaylist = false }) {
+    selected?.let { (row, index) -> ModalBottomSheet(onDismissRequest = { selected = null; addPlaylist = false }) {
         Column(Modifier.padding(24.dp)) {
             Text(row.asset.title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (addPlaylist) {
@@ -166,7 +165,7 @@ import com.shadow.media.model.AudioMode
                     addPlaylist = false
                 }
             } else {
-                TextButton(onClick = { play(row); selected = null }) { Text("播放") }
+                TextButton(onClick = { play(row, index); selected = null }) { Text("播放") }
                 listOf(true to "下一首播放", false to "加入队列").forEach { (next, title) ->
                     TextButton(enabled = controller != null && (controller.mediaItemCount == 0 || controller.currentMediaItem?.audioMode() == AudioMode.MUSIC), onClick = {
                         if (controller != null && !AudiobookController.enqueue(controller, listOf(row.asset.id), next)) {

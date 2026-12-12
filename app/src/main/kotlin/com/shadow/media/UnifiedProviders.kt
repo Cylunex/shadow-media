@@ -1,10 +1,10 @@
 package com.shadow.media
 
-import java.util.concurrent.ConcurrentHashMap
 import com.shadow.media.model.BrowseRequest
 import com.shadow.media.model.EmbySession
 import com.shadow.media.model.ExternalMediaEntry
 import com.shadow.media.model.ExternalSourceSummary
+import com.shadow.media.model.LiveChannel
 import com.shadow.media.model.MediaDetail
 import com.shadow.media.model.MediaFilter
 import com.shadow.media.model.MediaItem
@@ -152,8 +152,8 @@ internal class EmbyMediaProvider(
 }
 
 internal class LiveMediaProvider(
-    source: ExternalSourceSummary,
-    entries: List<ExternalMediaEntry>,
+    val source: ExternalSourceSummary,
+    val entries: List<ExternalMediaEntry>,
 ) : MediaProvider {
     override val descriptor = ProviderDescriptor(
         id = "live:${source.id}",
@@ -169,45 +169,78 @@ internal class LiveMediaProvider(
             ProviderCapability.CATCH_UP,
         ),
     )
-    private val channels = entries.toLiveChannels()
-    private val streams = channels.flatMap { channel ->
-        channel.streams.mapIndexed { index, entry -> "${channel.id}::$index" to entry }
-    }.toMap()
+    val channels = entries.toLiveChannels()
+    private val channelsById = channels.associateBy(LiveChannel::id)
 
     override suspend fun home(): List<ProviderSection> = listOf(
         ProviderSection("${descriptor.id}:all", descriptor.name, channels.map(::toItem))
     )
 
-    override suspend fun browse(request: ProviderBrowseRequest) = UnifiedMediaPage(channels.map(::toItem))
+    override suspend fun browse(request: ProviderBrowseRequest) = page(request.pageToken, request.pageSize) { true }
 
-    override suspend fun search(request: ProviderSearchRequest) = UnifiedMediaPage(
-        channels.filter {
-            it.title.contains(request.query, true) || it.group.orEmpty().contains(request.query, true)
-        }.map(::toItem)
-    )
+    override suspend fun search(request: ProviderSearchRequest): UnifiedMediaPage {
+        val query = request.query.trim()
+        return page(request.pageToken, request.pageSize) {
+            it.title.contains(query, true) || it.group.orEmpty().contains(query, true)
+        }
+    }
+
+    // The token points at the first unconsumed match in the original channel order.
+    private inline fun page(token: String?, size: Int, matches: (LiveChannel) -> Boolean): UnifiedMediaPage {
+        require(size > 0)
+        val start = token?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        val items = mutableListOf<UnifiedMediaItem>()
+        for (index in start until channels.size) {
+            val channel = channels[index]
+            if (!matches(channel)) continue
+            if (items.size == size) return UnifiedMediaPage(items, nextPageToken = index.toString())
+            items += toItem(channel)
+        }
+        return UnifiedMediaPage(items)
+    }
+
+    // A playlist may itself use a channel ID such as "news::1". Escape just the conflicting
+    // stream keys. Normal keys still end in a decimal index and remain valid across upgrades.
+    private fun streamId(channel: String, index: Int): String {
+        var id = "$channel::$index"
+        while (id in channelsById) id += ":"
+        return id
+    }
+
+    private fun stream(id: String): IndexedValue<ExternalMediaEntry> {
+        val raw = id.trimEnd(':')
+        val index = raw.substringAfterLast("::", "").toIntOrNull()
+            ?: throw IllegalArgumentException("频道不存在")
+        val channel = raw.substringBeforeLast("::")
+        val entry = channelsById[channel]?.streams?.getOrNull(index)
+            ?: throw IllegalArgumentException("频道不存在")
+        require(streamId(channel, index) == id) { "线路不存在" }
+        return IndexedValue(index, entry)
+    }
 
     override suspend fun detail(key: MediaKey): MediaDetail {
-        val channel = channels.firstOrNull { it.id == key.itemId }
+        require(key.providerId == descriptor.id)
+        val channel = channelsById[key.itemId]
         if (channel == null) {
-            val entry = streams[key.itemId] ?: throw IllegalArgumentException("频道不存在")
-            return MediaDetail(streamItem(key.itemId, entry, 0))
+            val (index, entry) = stream(key.itemId)
+            return MediaDetail(streamItem(key.itemId, entry, index))
         }
         return MediaDetail(
             item = toItem(channel),
             children = channel.streams.mapIndexed { index, entry ->
-                streamItem("${channel.id}::$index", entry, index)
+                streamItem(streamId(channel.id, index), entry, index)
             },
         )
     }
 
     override suspend fun resolve(request: UnifiedPlaybackRequest): List<PlaybackCandidate> {
-        val direct = streams[request.key.itemId]
-        val entry = direct ?: channels.firstOrNull { it.id == request.key.itemId }?.streams?.firstOrNull()
-            ?: throw IllegalArgumentException("频道不存在")
+        require(request.key.providerId == descriptor.id)
+        val id = request.key.itemId
+        val entry = channelsById[id]?.streams?.firstOrNull() ?: stream(id).value
         return listOf(PlaybackCandidate(entry.url, PlayMethod.DIRECT_PLAY, entry.requestHeaders))
     }
 
-    private fun toItem(channel: com.shadow.media.model.LiveChannel) = UnifiedMediaItem(
+    private fun toItem(channel: LiveChannel) = UnifiedMediaItem(
         key = MediaKey(descriptor.id, channel.id),
         title = channel.title,
         type = "LiveChannel",

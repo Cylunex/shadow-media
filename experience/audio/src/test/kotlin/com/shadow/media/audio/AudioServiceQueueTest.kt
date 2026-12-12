@@ -164,6 +164,22 @@ class AudioServiceQueueTest {
         assertEquals("100%_Live", tree.children("songs", 0, 2, "%_").single().mediaMetadata.artist)
     }
 
+    @Test fun `car browsing never repeats albums or artists on short and empty pages`() = runBlocking {
+        val tree: AudioLibraryTree = ReflectionHelpers.getField(service, "tree")
+        val db = ShadowMediaDatabase.create(service)
+        for (id in listOf("A", "B", "C")) {
+            db.libraryDao().putAsset(LibraryAssetEntity(id, "local", id, id, kind = "MUSIC", format = "mp3", addedAt = 1))
+            db.musicDao().putTrack(MusicTrackEntity(id, album = id, albumKey = id, artist = id, artistKey = id))
+        }
+        for (group in listOf("albums", "artists")) {
+            suspend fun titles(page: Int) = tree.children(group, page, 2).map { it.mediaMetadata.title.toString() }
+            assertEquals(listOf("A", "B"), titles(0))
+            assertEquals(listOf("C"), titles(1))
+            assertTrue(titles(2).isEmpty())
+            assertTrue(titles(Int.MAX_VALUE).isEmpty())
+        }
+    }
+
     @Test fun `reordering duplicate songs and changing position survives switching queues`() {
         controller.setMediaItems(List(3) { MediaItem.Builder().setMediaId("song").build() }, 1, 1234L)
         pumpUntil { player.mediaItemCount == 3 && player.currentMediaItemIndex == 1 }

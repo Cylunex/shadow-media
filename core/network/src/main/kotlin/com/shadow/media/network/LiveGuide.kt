@@ -14,6 +14,7 @@ import java.time.format.ResolverStyle
 import java.util.Locale
 import java.util.zip.GZIPInputStream
 import javax.xml.parsers.SAXParserFactory
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
@@ -26,7 +27,9 @@ import org.xml.sax.helpers.DefaultHandler
 import com.shadow.media.model.LiveProgram
 
 interface LiveGuideRepository {
-    suspend fun load(sourceId: String, url: String, allowInsecureHttp: Boolean): List<LiveProgram>
+    suspend fun load(
+        sourceId: String, url: String, allowInsecureHttp: Boolean, channelIds: Set<String>? = null,
+    ): List<LiveProgram>
 }
 
 class DefaultLiveGuideRepository(
@@ -36,6 +39,7 @@ class DefaultLiveGuideRepository(
         sourceId: String,
         url: String,
         allowInsecureHttp: Boolean,
+        channelIds: Set<String>?,
     ): List<LiveProgram> = withContext(Dispatchers.IO) {
         val address = url.trim().toHttpUrlOrNull() ?: throw IllegalArgumentException("节目单地址格式无效")
         require(address.username.isEmpty() && address.password.isEmpty()) { "节目单地址不能包含账号密码" }
@@ -48,7 +52,9 @@ class DefaultLiveGuideRepository(
             .header("Accept", "application/xml, text/xml, application/gzip;q=0.9")
             .build()
         val call = client.newCall(request)
-        val cancellation = launch { try { awaitCancellation() } finally { call.cancel() } }
+        val cancellation = launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { call.cancel() }
+        }
         try { call.execute().use { response ->
             if (!response.isSuccessful) throw IOException("节目单读取失败（HTTP ${response.code}）")
             if (address.scheme == "https" && response.request.url.scheme != "https") {
@@ -56,7 +62,9 @@ class DefaultLiveGuideRepository(
             }
             val body = response.body
             if (body.contentLength() > MAX_COMPRESSED_EPG_BYTES) throw IOException("节目单文件过大")
-            decodeGuide(body.byteStream(), MAX_COMPRESSED_EPG_BYTES, MAX_EXPANDED_EPG_BYTES).use { XmlTvParser.parse(sourceId, it) }
+            decodeGuide(body.byteStream(), MAX_COMPRESSED_EPG_BYTES, MAX_EXPANDED_EPG_BYTES).use {
+                XmlTvParser.parse(sourceId, it, channelIds)
+            }
         } } finally { cancellation.cancel() }
     }
 
@@ -80,8 +88,8 @@ internal fun decodeGuide(source: InputStream, compressedLimit: Long, expandedLim
 }
 
 object XmlTvParser {
-    fun parse(sourceId: String, input: InputStream): List<LiveProgram> {
-        val handler = ProgramHandler(sourceId)
+    fun parse(sourceId: String, input: InputStream, channelIds: Set<String>? = null): List<LiveProgram> {
+        val handler = ProgramHandler(sourceId, channelIds)
         val factory = SAXParserFactory.newInstance().apply {
             isNamespaceAware = false
             isValidating = false
@@ -93,7 +101,10 @@ object XmlTvParser {
         return handler.schedule()
     }
 
-    private class ProgramHandler(private val sourceId: String) : DefaultHandler() {
+    private class ProgramHandler(
+        private val sourceId: String,
+        private val channelIds: Set<String>?,
+    ) : DefaultHandler() {
         private val programs = mutableListOf<LiveProgram>()
         private val now = System.currentTimeMillis()
         // Different channels often share the same half-hour boundaries.
@@ -118,8 +129,8 @@ object XmlTvParser {
         }
 
         private var channelId: String? = null
-        private var startMs: Long? = null
-        private var endMs: Long? = null
+        private var startMs = 0L
+        private var endMs = 0L
         private var title: String? = null
         private var description: String? = null
         private var category: String? = null
@@ -128,19 +139,33 @@ object XmlTvParser {
         private val text = StringBuilder()
 
         override fun startElement(uri: String?, localName: String?, qName: String, attributes: Attributes) {
-            when (qName.lowercase()) {
-                "programme" -> {
-                    channelId = attributes.getValue("channel")?.trim()?.takeIf(String::isNotEmpty)
-                    startMs = attributes.getValue("start")?.let(::parseTime)
-                    val stop = attributes.getValue("stop")
-                    endMs = if (stop.isNullOrBlank()) MISSING_STOP else parseTime(stop)
-                    title = null
-                    description = null
-                    category = null
-                    iconUrl = null
-                }
+            val tag = qName.lowercase()
+            if (tag == "programme") {
+                channelId = null
+                if (programs.size >= MAX_PROGRAMS) return
+                val channel = attributes.getValue("channel")?.trim()?.takeIf(String::isNotEmpty) ?: return
+                // Skip unrelated rows before date parsing, text allocation and the programme limit.
+                if (channelIds != null && channel !in channelIds) return
+                val start = attributes.getValue("start")?.let(::parseTime) ?: return
+                if (start > now + FUTURE_WINDOW_MS) return
+                val stop = attributes.getValue("stop")
+                val end = if (stop.isNullOrBlank()) MISSING_STOP else parseTime(stop) ?: return
+                if (end == MISSING_STOP) {
+                    if (start < now - PAST_WINDOW_MS - MAX_INFERRED_MS) return
+                } else if (end <= start || end < now - PAST_WINDOW_MS) return
+                channelId = channel
+                startMs = start
+                endMs = end
+                title = null
+                description = null
+                category = null
+                iconUrl = null
+                return
+            }
+            if (channelId == null) return
+            when (tag) {
                 "title", "desc", "category" -> {
-                    capture = qName.lowercase()
+                    capture = tag
                     text.setLength(0)
                 }
                 "icon" -> iconUrl = attributes.getValue("src")?.trim()?.takeIf(String::isNotEmpty)
@@ -152,33 +177,33 @@ object XmlTvParser {
         }
 
         override fun endElement(uri: String?, localName: String?, qName: String) {
-            when (qName.lowercase()) {
-                "title" -> title = text.toString().trim().takeIf(String::isNotEmpty)
-                "desc" -> description = text.toString().trim().takeIf(String::isNotEmpty)
-                "category" -> category = text.toString().trim().takeIf(String::isNotEmpty)
-                "programme" -> addProgram()
+            if (channelId == null) return
+            if (qName.equals("programme", true)) {
+                addProgram()
+                channelId = null
+                capture = null
+            } else if (qName.equals(capture, true)) {
+                val value = text.toString().trim().takeIf(String::isNotEmpty)
+                when (capture) {
+                    "title" -> title = value
+                    "desc" -> description = value
+                    "category" -> category = value
+                }
+                capture = null
             }
-            if (qName.equals(capture, true)) capture = null
         }
 
         private fun addProgram() {
-            if (programs.size >= MAX_PROGRAMS) return
             val channel = channelId ?: return
-            val start = startMs ?: return
-            val end = endMs ?: return
             val name = title ?: return
-            if (start > now + FUTURE_WINDOW_MS) return
-            if (end == MISSING_STOP) {
-                if (start < now - PAST_WINDOW_MS - MAX_INFERRED_MS) return
-            } else if (end <= start || end < now - PAST_WINDOW_MS) return
             programs += LiveProgram(
                 sourceId = sourceId,
                 channelId = channel,
                 title = name,
                 description = description,
                 category = category,
-                startEpochMs = start,
-                endEpochMs = end,
+                startEpochMs = startMs,
+                endEpochMs = endMs,
                 iconUrl = iconUrl,
             )
         }

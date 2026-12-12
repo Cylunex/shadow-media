@@ -48,9 +48,7 @@ class LocalMediaStateRepository(private val dao: ShadowMediaDao) {
 
     suspend fun favoriteKeys(providerId: String): Set<String> = dao.favoriteKeys(providerId).toSet()
 
-    suspend fun addFavorite(item: MediaFavoriteEntity) = dao.upsertFavorite(item)
-
-    suspend fun removeFavorite(stableKey: String) = dao.removeFavorite(stableKey)
+    suspend fun toggleFavorite(item: MediaFavoriteEntity) = dao.toggleFavorite(item)
 
     suspend fun addSearch(query: String, providerId: String? = null) {
         val normalized = query.trim()
@@ -127,39 +125,11 @@ class LocalMediaStateRepository(private val dao: ShadowMediaDao) {
 
     suspend fun upsertSourceHealth(health: SourceHealthEntity) = dao.upsertSourceHealth(health)
 
-    fun epg(sourceId: String, fromEpochMs: Long, toEpochMs: Long): Flow<List<LiveProgram>> =
-        dao.observeEpg(sourceId, fromEpochMs, toEpochMs).map { rows ->
-            rows.map { row ->
-                LiveProgram(
-                    sourceId = row.sourceId,
-                    channelId = row.channelId,
-                    title = row.title,
-                    description = row.description,
-                    category = row.category,
-                    startEpochMs = row.startEpochMs,
-                    endEpochMs = row.endEpochMs,
-                    iconUrl = row.iconUrl,
-                )
-            }
-        }
+    suspend fun epg(sourceId: String, fromEpochMs: Long, toEpochMs: Long): List<LiveProgram> =
+        dao.epg(sourceId, fromEpochMs, toEpochMs)
 
-    suspend fun replaceEpg(sourceId: String, programs: List<LiveProgram>) {
-        dao.replaceEpg(
-            sourceId,
-            programs.map { program ->
-                EpgProgramEntity(
-                    id = "${program.sourceId}:${program.channelId}:${program.startEpochMs}",
-                    sourceId = program.sourceId,
-                    channelId = program.channelId,
-                    title = program.title,
-                    description = program.description,
-                    category = program.category,
-                    startEpochMs = program.startEpochMs,
-                    endEpochMs = program.endEpochMs,
-                    iconUrl = program.iconUrl,
-                )
-            },
-        )
+    suspend fun updateEpg(sourceId: String, changes: Map<String, List<LiveProgram>>) {
+        if (changes.isNotEmpty()) dao.replaceEpgChannels(sourceId, changes)
         dao.pruneEpg(System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1_000)
     }
 }

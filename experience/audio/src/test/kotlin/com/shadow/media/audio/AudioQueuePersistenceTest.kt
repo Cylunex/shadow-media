@@ -102,6 +102,24 @@ class AudioQueuePersistenceTest {
         assertEquals(222L, dao.queue?.positionMs)
     }
 
+    @Test fun identicalTimelineRebuildAvoidsRoomReadButShuffleChangeStillSavesEntries() = runBlocking {
+        val dao = MemoryQueueDao()
+        val writer = AudioQueuePersistence.Writer(dao)
+        writer.save(snapshot())
+        val refreshed = snapshot().let { it.copy(queue = it.queue.copy(positionMs = 5678)) }
+        writer.save(refreshed)
+        AudioQueuePersistence.flush()
+        assertEquals(1, dao.fullReads)
+        assertEquals(2, dao.headerWrites)
+        assertEquals(5678L, dao.queue?.positionMs)
+        val shuffled = refreshed.copy(entries = refreshed.entries.map { it.copy(shuffleOrdinal = it.ordinal) })
+        writer.save(shuffled)
+        AudioQueuePersistence.flush()
+        assertEquals(2, dao.fullReads)
+        assertEquals(2, dao.entryWrites)
+        assertEquals(shuffled.entries, dao.entries)
+    }
+
     private class MemoryQueueDao : AudioQueueDao {
         var queue: AudioQueueEntity? = null
         var entries = emptyList<AudioQueueEntryEntity>()

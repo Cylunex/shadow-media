@@ -40,4 +40,41 @@ class OrderedPlaybackReporterTest {
         reporter.completion.join()
         assertEquals(listOf(PlaybackEvent.STOPPED), received)
     }
+
+    @Test fun `seek burst keeps the in-flight and latest pending positions on each side of pause`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val received = mutableListOf<PlaybackReport>()
+        val reporter = OrderedPlaybackReporter(this) {
+            gate.await()
+            received += it
+        }
+        val update = report(PlaybackEvent.TIME_UPDATE)
+        val pause = report(PlaybackEvent.PAUSE).copy(isPaused = true, positionTicks = 1_100L)
+        val stop = report(PlaybackEvent.STOPPED).copy(isPaused = true, positionTicks = 15L)
+        reporter.submit(update)
+        runCurrent()
+        repeat(1_000) { reporter.submit(update.copy(positionTicks = 101L + it)) }
+        reporter.submit(pause)
+        reporter.submit(update.copy(isPaused = true, positionTicks = 900L))
+        reporter.submit(update.copy(isPaused = true, positionTicks = 15L))
+        reporter.submit(stop)
+        reporter.close()
+        gate.complete(Unit)
+        reporter.completion.join()
+        assertEquals(listOf(update, update.copy(positionTicks = 1_100L), pause,
+            update.copy(isPaused = true, positionTicks = 15L), stop), received)
+    }
+
+    @Test fun `session and media source changes keep their own pending positions`() = runTest {
+        val received = mutableListOf<PlaybackReport>()
+        val reporter = OrderedPlaybackReporter(this) { received += it }
+        val update = report(PlaybackEvent.TIME_UPDATE)
+        val changes = listOf(update, update.copy(playSessionId = "new"), update,
+            update.copy(mediaSourceId = "second"), update, update.copy(itemId = "next"),
+            update, update.copy(playMethod = PlayMethod.TRANSCODE), update, update.copy(isPaused = true))
+        changes.forEach(reporter::submit)
+        reporter.close()
+        reporter.completion.join()
+        assertEquals(changes, received)
+    }
 }

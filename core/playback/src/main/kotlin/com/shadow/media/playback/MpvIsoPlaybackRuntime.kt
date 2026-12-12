@@ -77,8 +77,36 @@ data class MpvIsoDiagnostics(
     val lastError: String? = null,
 )
 
-private fun interface IsoPlaybackReporter {
-    suspend fun report(event: PlaybackEvent, positionMs: Long, paused: Boolean, canSeek: Boolean)
+/** Native callbacks and pager disposal can race. Seal the same ordered stream at EOF or close. */
+internal class IsoPlaybackReporter(private val plan: PlaybackPlan, private val reports: OrderedPlaybackReporter) {
+    private var started = false
+    private var stopped = false
+
+    @Synchronized
+    fun report(event: PlaybackEvent, state: MpvIsoPlaybackState) {
+        if (stopped) return
+        when (event) {
+            PlaybackEvent.STARTED -> {
+                if (started) return
+                started = true
+            }
+            PlaybackEvent.STOPPED -> stopped = true
+            else -> Unit
+        }
+        if (started) reports.submit(
+            PlaybackReport(
+                itemId = plan.itemId,
+                mediaSourceId = plan.primary.mediaSourceId ?: plan.mediaSourceId,
+                playSessionId = plan.playSessionId,
+                positionTicks = state.positionMs.coerceAtLeast(0L).millisecondsToEmbyTicks(),
+                isPaused = stopped || !state.isPlaying,
+                canSeek = state.isSeekable,
+                event = event,
+                playMethod = plan.primary.method,
+            ),
+        )
+        if (stopped) reports.close()
+    }
 }
 
 /**
@@ -113,21 +141,10 @@ class MpvIsoPlaybackRuntime private constructor(
         sourceDurationMs = plan.runTimeTicks?.embyTicksToMilliseconds()?.coerceAtLeast(0L) ?: 0L,
         startPositionMs = startPositionMs,
         playbackClient = embyIsoClient(session, clientIdentity),
-        reporter = IsoPlaybackReporter { event, positionMs, paused, canSeek ->
-            playbackOutbox.submit(
-                session,
-                PlaybackReport(
-                    itemId = plan.itemId,
-                    mediaSourceId = plan.mediaSourceId,
-                    playSessionId = plan.playSessionId,
-                    positionTicks = positionMs.coerceAtLeast(0L).millisecondsToEmbyTicks(),
-                    isPaused = paused,
-                    canSeek = canSeek,
-                    event = event,
-                    playMethod = plan.primary.method,
-                ),
-            )
-        },
+        // Keep pending reports alive while the player and its own scope are released.
+        reporter = IsoPlaybackReporter(plan, OrderedPlaybackReporter(CoroutineScope(Dispatchers.IO)) {
+            playbackOutbox.submit(session, it)
+        }),
         redactedValues = listOf(session.accessToken, plan.primary.url),
         onTerminalError = onTerminalError,
     )
@@ -160,11 +177,9 @@ class MpvIsoPlaybackRuntime private constructor(
     )
     private val diagnosticsFlow = MutableStateFlow(MpvIsoDiagnostics())
     private val closed = AtomicBoolean(false)
-    private val stoppedReported = AtomicBoolean(false)
     private var surfaceView: SurfaceView? = null
     private var initialized = false
     private var loaded = false
-    @Volatile private var started = false
     private var progressJob: Job? = null
     private var isoUri: String? = null
     private var nativeSurface: Surface? = null
@@ -264,7 +279,7 @@ class MpvIsoPlaybackRuntime private constructor(
         if (!closed.compareAndSet(false, true)) return
         recoveryController.close(); networkMonitor.close()
         progressJob?.cancel()
-        reportStoppedOnce()
+        reportCurrent(PlaybackEvent.STOPPED)
         surfaceView?.holder?.removeCallback(surfaceCallback)
         surfaceView = null
         if (initialized) {
@@ -297,8 +312,8 @@ class MpvIsoPlaybackRuntime private constructor(
             "pause" -> {
                 val wasPlaying = stateFlow.value.isPlaying
                 stateFlow.update { it.copy(isPlaying = !value) }
-                if (started && wasPlaying && value) reportCurrent(PlaybackEvent.PAUSE)
-                if (started && !wasPlaying && !value) reportCurrent(PlaybackEvent.UNPAUSE)
+                if (wasPlaying && value) reportCurrent(PlaybackEvent.PAUSE)
+                if (!wasPlaying && !value) reportCurrent(PlaybackEvent.UNPAUSE)
             }
             "paused-for-cache" -> stateFlow.update { it.copy(isBuffering = value) }
             "seekable" -> stateFlow.update { it.copy(isSeekable = value) }
@@ -330,11 +345,7 @@ class MpvIsoPlaybackRuntime private constructor(
                 scope.launch { recoveryController.ready() }
                 stateFlow.update { it.copy(playbackStarted = true, isBuffering = false, isPlaying = !nativeBoolean("pause", false)) }
                 refreshNativeState()
-                if (!started) {
-                    started = true
-                    reportCurrent(PlaybackEvent.STARTED)
-                    startProgressLoop()
-                }
+                reportCurrent(PlaybackEvent.STARTED)
             }
         }
     }
@@ -344,7 +355,7 @@ class MpvIsoPlaybackRuntime private constructor(
         if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_EOF && error >= 0 &&
             IsoSessionManager.stats(isoUri).lastError == null) {
             progressJob?.cancel()
-            reportStoppedOnce()
+            reportCurrent(PlaybackEvent.STOPPED)
             stateFlow.update { it.atEof(desiredPlaying, foreground) }
             return
         }
@@ -447,7 +458,7 @@ class MpvIsoPlaybackRuntime private constructor(
         startProgressLoop()
     }
 
-    private fun refreshNativeState() {
+    private fun refreshNativeState(includeTracks: Boolean = true) {
         if (!initialized || closed.get()) return
         val position = nativeDouble("time-pos", stateFlow.value.positionMs / 1000.0)
         val duration = nativeDouble("duration", stateFlow.value.durationMs / 1000.0)
@@ -462,7 +473,7 @@ class MpvIsoPlaybackRuntime private constructor(
                 chapterCount = nativeInt("chapters", it.chapterCount),
             )
         }
-        refreshTracks()
+        if (includeTracks) refreshTracks()
         diagnosticsFlow.update {
             it.copy(
                 videoCodec = nativeString("video-codec", it.videoCodec),
@@ -483,6 +494,7 @@ class MpvIsoPlaybackRuntime private constructor(
         repeat(count) { index ->
             val prefix = "track-list/$index/"
             val type = nativeString(prefix + "type", null)
+            if (type != "audio" && type != "sub") return@repeat
             val id = nativeInt(prefix + "id", -1)
             val language = nativeString(prefix + "lang", null)
             val title = nativeString(prefix + "title", null)
@@ -515,38 +527,21 @@ class MpvIsoPlaybackRuntime private constructor(
             var reportCountdown = 0
             while (isActive && !closed.get()) {
                 delay(1_000L)
-                refreshNativeState()
-                if (started) {
-                    reportCountdown++
-                    if (reportCountdown >= 10) {
-                        reportCountdown = 0
-                        reportCurrent(PlaybackEvent.TIME_UPDATE)
-                    }
+                if (stateFlow.value.playbackStarted) reportCountdown++
+                // Load, restart and track-change callbacks refresh the list immediately. Keep a
+                // periodic fallback without querying every track over JNI on every UI tick.
+                val reportDue = reportCountdown >= 10
+                refreshNativeState(includeTracks = reportDue)
+                if (reportDue) {
+                    reportCountdown = 0
+                    reportCurrent(PlaybackEvent.TIME_UPDATE)
                 }
             }
         }
     }
 
-    private fun reportStoppedOnce() {
-        if (!started || !stoppedReported.compareAndSet(false, true)) return
-        val target = reporter ?: return
-        val snapshot = stateFlow.value
-        // Pager disposal cancels the player scope immediately after EOF. Let the outbox finish this write.
-        CoroutineScope(Dispatchers.IO).launch {
-            runCatching { target.report(PlaybackEvent.STOPPED, snapshot.positionMs, true, snapshot.isSeekable) }
-        }
-    }
-
     private fun reportCurrent(event: PlaybackEvent) {
-        if (stoppedReported.get()) return
-        val snapshot = stateFlow.value
-        scope.launch(Dispatchers.IO) {
-            runCatching { report(event, snapshot.positionMs, paused = !snapshot.isPlaying) }
-        }
-    }
-
-    private suspend fun report(event: PlaybackEvent, positionMs: Long, paused: Boolean) {
-        reporter?.report(event, positionMs, paused, stateFlow.value.isSeekable)
+        reporter?.report(event, stateFlow.value)
     }
 
     private fun setOption(name: String, value: String) {

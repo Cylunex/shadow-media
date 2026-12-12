@@ -155,19 +155,41 @@ class NovelDownloadWorker(context: Context, params: WorkerParameters) : Coroutin
 }
 
 
-/** All cached windows are verified on restart; only missing chapters are retried. */
+/** Preserve the 20-row boundaries, but never redownload a readable row between two gaps. */
+private fun missingWindows(targets: List<JSONObject>, start: Int, saved: Set<String>): List<List<JSONObject>> {
+    val windows = mutableListOf<MutableList<JSONObject>>()
+    var group = -1
+    for (row in targets) {
+        if (row.getString("id") in saved) {
+            group = -1
+            continue
+        }
+        val next = (row.novelRowOffset() - start) / 20
+        if (next != group) {
+            windows.add(mutableListOf())
+            group = next
+        }
+        windows.last().add(row)
+    }
+    return windows
+}
+
+/** Verify the selected chapters on restart and request only missing or damaged ranges. */
 internal suspend fun downloadNovelContents(repository: NovelRepository, c: CatalogConnection, initial: NovelDownloadTask,
     onUpdate: suspend (NovelDownloadTask) -> Unit): NovelDownloadTask {
     var task = initial
+    require(novelScope(c) == task.scope) { "下载连接与小说账号不一致" }
     val directory = repository.cache.directory(c, task.workId, task.versionId)
     val end = task.end?.coerceAtMost(directory.getInt("total")) ?: directory.getInt("total")
     val targets = directory.novelObjects("items").filter { it.getBoolean("readable") && it.novelRowOffset() in task.start until end }
     require(targets.isNotEmpty()) { "所选范围没有可读章节" }
-    val saved = repository.cache.chapters(task.scope, task.workId, task.versionId, verify = true).map { it.getString("id") }.toMutableSet()
-    val targetIds = targets.map { it.getString("id") }.toSet()
-    val groups = targets.groupBy { task.start + (it.novelRowOffset() - task.start) / 20 * 20 }
-    var completedCount = saved.count { it in targetIds }
-    fun downloaded(ids: List<String>) { ids.forEach { if (saved.add(it) && it in targetIds) completedCount++ } }
+    val saved = mutableSetOf<String>()
+    for (batch in targets.asSequence().chunked(400)) {
+        val ids = batch.map { it.getString("id") }
+        saved += repository.cache.chapterWindows(task.scope, task.workId, task.versionId, ids, verify = true).keys
+    }
+    val windows = missingWindows(targets, task.start, saved)
+    var completedCount = saved.size
     val failures = mutableSetOf<String>()
     suspend fun publish(state: String = "running", message: String = "") {
         task = task.copy(state = state, completed = completedCount, total = targets.size,
@@ -175,17 +197,17 @@ internal suspend fun downloadNovelContents(repository: NovelRepository, c: Catal
         onUpdate(task)
     }
     publish()
-    val serverCache = repository.cacheJobs.available(c)
-    for (start in task.start until end step 20) {
+    for (selected in windows) {
         currentCoroutineContext().ensureActive()
         check(!LibraryResources.offlineOnly) { "仅离线模式已开启" }
         // Connection removal/replacement must stop this account's task, including mid-download.
         check(repository.connection(task.scope).retainsAccountOf(c)) { "Novel 连接已变化" }
-        val selected = groups[start].orEmpty().filter { it.getString("id") !in saved }
-        if (selected.isEmpty()) continue
+        val serverCache = repository.cacheJobs.available(c)
+        val ids = selected.map { it.getString("id") }
+        val start = selected.first().novelRowOffset()
+        val limit = selected.last().novelRowOffset() - start + 1
         try {
             if (serverCache) {
-                val ids = selected.map { it.getString("id") }
                 val selection = LibraryRepository.digest(ids.joinToString("/"))
                 repository.cacheJobs.warm(c, task.workId, task.versionId, ids,
                     previousJob = task.serverJobId.takeIf { it.isNotBlank() && task.serverSelection == selection },
@@ -197,9 +219,10 @@ internal suspend fun downloadNovelContents(repository: NovelRepository, c: Catal
                 task = task.copy(serverJobId = "", serverSelection = "")
             }
             val window = ResourceScheduler.process.run(ResourcePriority.OFFLINE) {
-                repository.cache.window(c, task.workId, task.versionId, start, minOf(20, end - start))
+                repository.cache.window(c, task.workId, task.versionId, start, limit, ids.first())
             }
-            downloaded(window.mapping.chapters.map { it.getString("id") })
+            require(window.mapping.chapters.map { it.getString("id") } == ids) { "下载章节与本机目录不一致" }
+            completedCount += ids.size
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             if (LibraryResources.offlineOnly || e is IllegalArgumentException || (e is java.io.IOException && e !is NovelApiException) ||
@@ -207,11 +230,13 @@ internal suspend fun downloadNovelContents(repository: NovelRepository, c: Catal
             // Isolate broken chapters so one source error cannot discard the rest of a book.
             for (row in selected) {
                 currentCoroutineContext().ensureActive()
+                check(!LibraryResources.offlineOnly) { "仅离线模式已开启" }
+                check(repository.connection(task.scope).retainsAccountOf(c)) { "Novel 连接已变化" }
                 try {
-                    val window = ResourceScheduler.process.run(ResourcePriority.OFFLINE) {
+                    ResourceScheduler.process.run(ResourcePriority.OFFLINE) {
                         repository.cache.window(c, task.workId, task.versionId, row.novelRowOffset(), 1, row.getString("id"))
                     }
-                    downloaded(window.mapping.chapters.map { it.getString("id") })
+                    completedCount++
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (failure: Exception) {
                     if (failure is IllegalArgumentException || (failure is java.io.IOException && failure !is NovelApiException) ||
@@ -223,6 +248,7 @@ internal suspend fun downloadNovelContents(repository: NovelRepository, c: Catal
         }
         publish()
     }
+    if (failures.isEmpty()) task = task.copy(serverJobId = "", serverSelection = "")
     publish(if (failures.isEmpty()) "completed" else "partial", if (failures.isEmpty()) "已保存到本机，可离线阅读" else "部分章节失败，可重试未完成章节")
     return task
 }

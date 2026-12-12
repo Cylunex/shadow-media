@@ -72,6 +72,36 @@ class MusicPlaylistTest {
         assertEquals(MusicQueue(listOf("b", "a"), 1), playlist.selection(dao, target))
     }
 
+    @Test fun deepTapReadsOnlyItsWindowAndAStaleHintNeverSelectsAnotherOccurrence() = runBlocking {
+        dao.append("mix", List(3997) { "a" } + listOf("b", "a"))
+        val target = visible(playlist, offset = 4000).last()
+        val offsets = mutableListOf<Int>()
+        val delegate = dao
+        val counted = object : MusicDao by delegate {
+            override suspend fun playlistQueue(playlist: String, query: String, limit: Int, offset: Int): List<MusicPlaylistEntryEntity> {
+                offsets += offset
+                return delegate.playlistQueue(playlist, query, limit, offset)
+            }
+        }
+        val expected = MusicQueue(listOf("b", "a"), 1)
+        assertEquals(expected, playlist.selection(counted, target, indexHint = 4001))
+        assertEquals(listOf(4000), offsets)
+        offsets.clear()
+        assertEquals(expected, playlist.selection(counted, target, indexHint = 2001))
+        assertEquals(listOf(2000, 0, 4000), offsets)
+        offsets.clear()
+        val chosen = requireNotNull(target.playlistEntryId)
+        assertTrue(dao.moveToPosition("mix", chosen, 0))
+        val moved = requireNotNull(playlist.selection(counted, target, indexHint = 4001))
+        assertEquals(0, moved.startIndex)
+        assertEquals(2000, moved.ids.size)
+        assertEquals(listOf(4000, 0), offsets)
+        offsets.clear()
+        dao.deleteEntry(chosen)
+        assertNull(playlist.selection(counted, target, indexHint = 4001))
+        assertEquals(listOf(4000, 0, 2000), offsets)
+    }
+
     @Test fun tappingAnAlbumTrackPreservesDiscOrderAndFollowingTracks() = runBlocking {
         dao.putTrack(MusicTrackEntity("a", albumKey = "album", disc = 2, track = 1))
         dao.putTrack(MusicTrackEntity("b", albumKey = "album", disc = 1, track = 2))

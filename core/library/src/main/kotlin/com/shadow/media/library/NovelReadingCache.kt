@@ -129,64 +129,49 @@ class NovelReadingCache(private val context: Context, private val library: Libra
 
     /** Bounded windows share a lock, while unrelated foreground reading remains independent. */
     suspend fun window(c: CatalogConnection, work: String, version: String, offset: Int, limit: Int = NovelRepository.WINDOW,
-        requiredChapter: String? = null, allowPartial: Boolean = false): NovelCachedWindow =
-        acquireWindow(c, work, version, offset, limit, requiredChapter, allowPartial, null)
+        requiredChapter: String? = null): NovelCachedWindow =
+        acquireWindow(c, work, version, offset, limit, requiredChapter, null)
+
+    private suspend fun cacheBody(c: CatalogConnection, version: String, id: String) {
+        currentCoroutineContext().ensureActive()
+        val body = api.json(c, listOf("chapters", id), listOf("apply_rules" to "false"))
+        require(body.optString("id") == id && body.optString("version_id") == version && body.optString("content").isNotBlank()) {
+            "正文身份不匹配或内容为空"
+        }
+    }
 
     /** Only a fresh, validated manifest from this prefetch pass can supply a single row. */
     private suspend fun acquireWindow(c: CatalogConnection, work: String, version: String, offset: Int, limit: Int,
-        requiredChapter: String?, allowPartial: Boolean, verifiedPage: JSONObject?): NovelCachedWindow {
+        requiredChapter: String?, verifiedPage: JSONObject?): NovelCachedWindow {
         val key = "${novelScope(c)}/$work/$version/$offset/$limit"
         return locks[(key.hashCode() and Int.MAX_VALUE) % locks.size].withLock {
-            val existingWindow = if (verifiedPage == null) cachedWindow(novelScope(c), work, version, offset, limit)
+            val existingWindow = if (verifiedPage == null) cachedWindow(novelScope(c), work, version, offset, limit, requiredChapter)
                 else cachedSingleChapter(novelScope(c), work, version, offset, requireNotNull(requiredChapter))
-            existingWindow
-                ?.takeIf { requiredChapter == null || it.mapping.chapter(requiredChapter) != null }
-                ?.let { return@withLock it }
-            var size = limit
-            var page = verifiedPage ?: manifest(c, work, version, offset, size)
-            var rows = page.novelObjects("items").filter {
+            existingWindow?.let { return@withLock it }
+            val page = verifiedPage ?: manifest(c, work, version, offset, limit)
+            val rows = page.novelObjects("items").filter {
                 it.getBoolean("readable") && (verifiedPage == null || it.novelRowOffset() == offset)
             }
             require(rows.isNotEmpty() && (requiredChapter == null || rows.any { it.getString("id") == requiredChapter })) { "窗口内没有所选可读章节" }
-            // Fetch only missing bodies. A following chapter failure cannot block an intentional open.
-            for (row in rows.filterNot { it.optBoolean("cached") }) {
-                currentCoroutineContext().ensureActive()
-                try {
-                    val body = api.json(c, listOf("chapters", row.getString("id")), listOf("apply_rules" to "false"))
-                    require(body.optString("id") == row.getString("id") && body.optString("version_id") == version && body.optString("content").isNotBlank()) { "正文身份不匹配或内容为空" }
-                } catch (e: CancellationException) { throw e }
-                catch (e: Exception) {
-                    if (!allowPartial || requiredChapter == null || row.getString("id") == requiredChapter) throw e
-                    size = 1
-                    page = manifest(c, work, version, offset, size)
-                    rows = page.novelObjects("items").filter { it.getBoolean("readable") }
-                    break
-                }
-            }
+            for (row in rows) if (!row.optBoolean("cached")) cacheBody(c, version, row.getString("id"))
             val temp = withContext(Dispatchers.IO) { File.createTempFile("novel-cache-", ".epub", context.cacheDir) }
             try {
-                try { api.download(c, listOf("works", work, "publication.epub"), temp, parameters(version, offset, size)) }
+                val path = listOf("works", work, "publication.epub")
+                val query = parameters(version, offset, limit)
+                try { api.download(c, path, temp, query) }
                 catch (e: NovelApiException) {
                     if (e.code != "publication_not_cached") throw e
                     val missing = e.detail.novelStrings("missing_chapter_ids")
-                    require(missing.isNotEmpty() && missing.size <= size && missing.all { id -> rows.any { it.getString("id") == id } }) { "服务端请求窗口以外的正文" }
-                    for (id in missing) {
-                        try { api.json(c, listOf("chapters", id), listOf("apply_rules" to "false")) }
-                        catch (cancelled: CancellationException) { throw cancelled }
-                        catch (failure: Exception) {
-                            if (!allowPartial || requiredChapter == null || id == requiredChapter) throw failure
-                            size = 1; page = manifest(c, work, version, offset, size)
-                            rows = page.novelObjects("items").filter { it.getBoolean("readable") }; break
-                        }
-                    }
-                    api.download(c, listOf("works", work, "publication.epub"), temp, parameters(version, offset, size))
+                    require(missing.isNotEmpty() && missing.size <= limit && missing.all { id -> rows.any { it.getString("id") == id } }) { "服务端请求窗口以外的正文" }
+                    for (id in missing.distinct()) cacheBody(c, version, id)
+                    api.download(c, path, temp, query)
                 }
                 val mapping = withContext(Dispatchers.IO) {
                     SafeArchives.validate(temp)
                     NovelPublicationMap(JSONObject(SafeArchives.read(temp, "shadow-novel.json", 2L * 1024 * 1024).toString(Charsets.UTF_8)))
                 }
                 require(mapping.workId == page.getString("work_id") && mapping.versionId == version && mapping.json.getInt("offset") == offset &&
-                    mapping.json.getInt("total") == page.getInt("total") && mapping.json.getInt("limit") == size &&
+                    mapping.json.getInt("total") == page.getInt("total") && mapping.json.getInt("limit") == limit &&
                     mapping.chapters.map { it.getString("id") } == rows.map { it.getString("id") } &&
                     (requiredChapter == null || mapping.chapter(requiredChapter) != null)) { "阅读包与所选目录不一致" }
                 mapping.chapters.zip(rows).forEach { (chapter, row) ->
@@ -234,22 +219,32 @@ class NovelReadingCache(private val context: Context, private val library: Libra
         return NovelCachedWindow(library.dao.asset(publication.assetId) ?: return null, publication, mapping)
     }
 
-    private suspend fun cachedWindow(scope: String, work: String, version: String, offset: Int, limit: Int): NovelCachedWindow? {
-        for (pub in dao.windows(scope, work, version)) {
+    private suspend fun cachedWindow(scope: String, work: String, version: String, offset: Int, limit: Int,
+        requiredChapter: String?): NovelCachedWindow? {
+        // Narrow by indexed chapter before parsing package JSON. A legacy index may still be incomplete.
+        val candidates = if (requiredChapter == null || indexLegacyWindows(scope, work, version) == 32) {
+            dao.windows(scope, work, version)
+        } else {
+            dao.chapterAssets(scope, work, version, listOf(requiredChapter)).mapNotNull { dao.publication(it.assetId) }
+        }
+        for (pub in candidates) {
             val mapping = NovelPublicationMap(JSONObject(pub.mappingJson))
             if (mapping.json.optInt("offset", -1) != offset || mapping.json.optInt("limit", -1) != limit) continue
-            val asset = library.dao.asset(pub.assetId) ?: continue
-            if (valid(pub, verify = true)) return NovelCachedWindow(asset, pub, mapping)
+            if (requiredChapter != null && mapping.chapter(requiredChapter) == null) continue
+            val asset = validAsset(pub, verify = true) ?: continue
+            return NovelCachedWindow(asset, pub, mapping)
         }
         return null
     }
 
-    internal suspend fun valid(pub: NovelPublicationEntity, verify: Boolean = false): Boolean {
-        val asset = library.dao.asset(pub.assetId) ?: return false
+    internal suspend fun valid(pub: NovelPublicationEntity, verify: Boolean = false) = validAsset(pub, verify) != null
+
+    private suspend fun validAsset(pub: NovelPublicationEntity, verify: Boolean): LibraryAssetEntity? {
+        val asset = library.dao.asset(pub.assetId) ?: return null
         return try {
             val file = library.localFile(asset)
-            file.isFile && (!verify || fileDigest(file) == pub.packageRevision)
-        } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+            asset.takeIf { file.isFile && (!verify || fileDigest(file) == pub.packageRevision) }
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
     }
 
     private fun memberships(publication: NovelPublicationEntity, mapping: NovelPublicationMap) = mapping.chapters.map { chapter ->
@@ -286,12 +281,13 @@ class NovelReadingCache(private val context: Context, private val library: Libra
             if (valid(window, verify)) matches.forEach { result.putIfAbsent(it.chapterId, window) }
         }
         if (legacy == 32 && ids.any { it !in result }) {
+            val requested = ids.toSet()
             // Only an unfinished migration can hide an older overlapping window.
             for (window in dao.windows(scope, work, version)) {
                 val mapping = runCatching { NovelPublicationMap(JSONObject(window.mappingJson)) }.getOrNull() ?: continue
-                val missing = ids.filter { it !in result && mapping.chapter(it) != null }
+                val missing = mapping.chapters.map { it.getString("id") }.filter { it in requested && it !in result }
                 if (missing.isNotEmpty() && valid(window, verify)) missing.forEach { result[it] = window }
-                if (result.size == ids.distinct().size) break
+                if (result.size == requested.size) break
             }
         }
         return result
@@ -358,7 +354,7 @@ class NovelReadingCache(private val context: Context, private val library: Libra
                 if (row.getString("id") !in cached) {
                     com.shadow.media.network.ResourceScheduler.process.run(com.shadow.media.network.ResourcePriority.ADJACENT) {
                         acquireWindow(c, publication.workId, publication.versionId, row.novelRowOffset(), 1,
-                            row.getString("id"), allowPartial = false, verifiedPage = page)
+                            row.getString("id"), verifiedPage = page)
                     }
                 }
                 // Make the immediate next chapter renderable before fetching farther chapters.

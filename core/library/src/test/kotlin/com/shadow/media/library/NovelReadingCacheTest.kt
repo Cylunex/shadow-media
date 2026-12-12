@@ -26,6 +26,7 @@ class NovelReadingCacheTest {
         val broken = mutableSetOf<Int>()
         val badXml = mutableSetOf<Int>()
         val requests = CopyOnWriteArrayList<String>()
+        val packages = CopyOnWriteArrayList<Pair<Int, Int>>()
         val progressBodies = CopyOnWriteArrayList<String>()
         @Volatile var remotePosition: JSONObject? = null
         var historical: JSONObject? = null
@@ -33,6 +34,8 @@ class NovelReadingCacheTest {
         var canonical = "work"
         var detail = "work"
         var badVersion = false
+        var staleManifest = false
+        var bodyVersion: String? = null
         var packageVersion: String? = null
         var openingVersion: String? = null
         var complete = true
@@ -93,9 +96,10 @@ class NovelReadingCacheTest {
                         path.startsWith("chapters/") -> {
                             val n = path.substringAfter("chapters/c").toInt()
                             if (n in broken || n in volumes) MockResponse().setResponseCode(503).setBody("{}")
-                            else { cached += n; json(JSONObject().put("id", "c$n").put("version_id", version).put("content", "正文$n")) }
+                            else { cached += n; json(JSONObject().put("id", "c$n").put("version_id", bodyVersion ?: version).put("content", "正文$n")) }
                         }
                         path.endsWith("/publication.epub") -> {
+                            packages += offset to limit
                             val missing = (offset until minOf(offset + limit, total)).filter { it !in volumes && it !in cached }
                             if (missing.isNotEmpty()) MockResponse().setResponseCode(409).setBody(JSONObject().put("detail", JSONObject()
                                 .put("code", "publication_not_cached").put("missing_chapter_ids", JSONArray(missing.map { "c$it" }))).toString())
@@ -110,7 +114,7 @@ class NovelReadingCacheTest {
             c = CatalogConnection(name = "isolated", kind = CatalogKind.OPDS, url = server.url("/").toString(), allowHttp = true)
         }
         private fun chapter(n: Int) = JSONObject().put("id", "c$n").put("title", "第${n + 1}章").put("ordinal", if (sparse) (n + 1) * 10 else n)
-            .put("readable", n !in volumes).put("cached", n in cached).put("href", if (n in volumes) JSONObject.NULL else "chapters/c$n.xhtml").put("body_hash", "h$n")
+            .put("readable", n !in volumes).put("cached", staleManifest || n in cached).put("href", if (n in volumes) JSONObject.NULL else "chapters/c$n.xhtml").put("body_hash", "h$n")
         fun manifest(version: String, offset: Int, limit: Int) = JSONObject().put("schema", "shadow.novel.reading/v1").put("work_id", canonical)
             .put("version_id", if (badVersion) "another-version" else version).put("title", "缓存测试").put("version_complete", complete)
             .put("total", total).put("readable_total", total - volumes.size).put("offset", offset).put("limit", limit)
@@ -471,14 +475,48 @@ class NovelReadingCacheTest {
             val first = downloadNovelContents(repository, service.c, initial) {}
             assertEquals("partial", first.state); assertEquals(24, first.total); assertEquals(23, first.completed); assertEquals(1, first.failed)
             assertNull(repository.dao.state(NovelRepository.stateId(initial.scope, initial.workId)))
-            val before = service.requests.count { it == "GET chapters/c24" }
             service.broken.clear()
+            service.cached.clear() // Simulate eviction on the service, leaving all verified local packages intact.
+            service.packages.clear()
             val restarted = repository(service)
             val last = downloadNovelContents(restarted, service.c, first.copy(operation = "retry")) {}
             assertEquals("completed", last.state); assertEquals(24, last.completed); assertEquals(0, last.failed)
-            assertEquals(before, service.requests.count { it == "GET chapters/c24" })
+            assertEquals(setOf(4), service.cached)
+            assertEquals(listOf(4 to 1), service.packages.toList())
             assertNotNull(restarted.cache.savedDirectory(initial.scope, "work", "v1"))
             assertTrue(service.requests.none { it.contains("progress/") || it.endsWith("/open") })
+        }
+    }
+
+    @Test fun rangeDownloadSplitsAtSavedChaptersAndRetriesWithoutNetworkWhenComplete() = runBlocking {
+        Service(total = 10, volumes = setOf(2), sparse = true).use { service ->
+            val repo = repository(service)
+            val task = NovelDownloadTask(novelScope(service.c), "work", "v1", "示例", start = 1, end = 9)
+            for (index in listOf(0, 4, 6, 9)) repo.cache.window(service.c, "work", "v1", index, 1)
+            service.cached.clear()
+            service.packages.clear()
+            val progress = mutableListOf<Int>()
+            val result = downloadNovelContents(repo, service.c, task) { progress += it.completed }
+            assertEquals(listOf(2, 4, 5, 7), progress.distinct())
+            assertEquals("completed", result.state)
+            assertEquals(setOf(1, 3, 5, 7, 8), service.cached)
+            assertEquals(listOf(1 to 3, 5 to 1, 7 to 2), service.packages.toList())
+
+            service.requests.clear()
+            val retry = downloadNovelContents(repository(service), service.c, task) {}
+            assertEquals(7, retry.completed)
+            assertEquals("completed", retry.state)
+            assertTrue(service.requests.isEmpty())
+            assertNull(repo.dao.state(NovelRepository.stateId(task.scope, task.workId)))
+        }
+    }
+
+    @Test fun mismatchedDownloadAccountCannotFetchAnotherUsersBook() = runBlocking {
+        Service().use { service ->
+            val task = NovelDownloadTask("novel:other", "work", "v1", "示例")
+            val failure = runCatching { downloadNovelContents(repository(service), service.c, task) {} }.exceptionOrNull()
+            assertTrue(failure is IllegalArgumentException)
+            assertTrue(service.requests.isEmpty())
         }
     }
 
@@ -515,6 +553,23 @@ class NovelReadingCacheTest {
             service.detail = "unrelated-work"
             try { repository.cache.window(service.c, "work", "v1", 1, 1); fail("unproven work must be rejected") } catch (_: IllegalArgumentException) {}
             assertFalse(1 in service.cached)
+        }
+    }
+
+    @Test fun staleManifestRecoveryValidatesTheBodyBeforeRetryingThePackage() = runBlocking {
+        Service(total = 2).use { service ->
+            val repo = repository(service)
+            service.staleManifest = true
+            service.bodyVersion = "v2"
+            val failure = runCatching { repo.cache.window(service.c, "work", "v1", 0, 1, "c0") }.exceptionOrNull()
+            assertTrue(failure is IllegalArgumentException)
+            assertEquals(listOf(0 to 1), service.packages.toList())
+            assertTrue(repo.dao.publications(novelScope(service.c)).isEmpty())
+
+            service.bodyVersion = null
+            val recovered = repo.cache.window(service.c, "work", "v1", 1, 1, "c1")
+            assertEquals("v1", recovered.mapping.versionId)
+            assertEquals(listOf(0 to 1, 1 to 1, 1 to 1), service.packages.toList())
         }
     }
 

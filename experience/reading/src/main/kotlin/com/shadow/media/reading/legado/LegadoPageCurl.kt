@@ -14,9 +14,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
-import android.graphics.Region
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -24,7 +22,6 @@ import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.sin
 
-@Suppress("DEPRECATION")
 internal class LegadoPageCurl {
     private var viewWidth = 1
     private var viewHeight = 1
@@ -195,11 +192,7 @@ internal class LegadoPageCurl {
         }
         canvas.save()
         canvas.clipPath(mPath0)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            canvas.clipPath(mPath1)
-        } else {
-            canvas.clipPath(mPath1, Region.Op.INTERSECT)
-        }
+        canvas.clipPath(mPath1)
 
         mPaint.colorFilter = mColorMatrixFilter
         val dis = hypot(
@@ -253,12 +246,8 @@ internal class LegadoPageCurl {
         mPath1.lineTo(mBezierStart1.x, mBezierStart1.y)
         mPath1.close()
         canvas.save()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            canvas.clipOutPath(mPath0)
-        } else {
-            canvas.clipPath(mPath0, Region.Op.XOR)
-        }
-        canvas.clipPath(mPath1, Region.Op.INTERSECT)
+        canvas.clipOutPath(mPath0)
+        canvas.clipPath(mPath1)
 
         var leftX: Int
         var rightX: Int
@@ -290,11 +279,7 @@ internal class LegadoPageCurl {
         mPath1.lineTo(mBezierStart2.x, mBezierStart2.y)
         mPath1.close()
         canvas.save()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            canvas.clipOutPath(mPath0)
-        } else {
-            canvas.clipPath(mPath0, Region.Op.XOR)
-        }
+        canvas.clipOutPath(mPath0)
         canvas.clipPath(mPath1)
 
         if (mIsRtOrLb) {
@@ -361,11 +346,7 @@ internal class LegadoPageCurl {
         }
         canvas.save()
         canvas.clipPath(mPath0)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            canvas.clipPath(mPath1)
-        } else {
-            canvas.clipPath(mPath1, Region.Op.INTERSECT)
-        }
+        canvas.clipPath(mPath1)
         canvas.drawBitmap(bitmap, 0f, 0f, null)
         canvas.rotate(mDegrees, mBezierStart1.x, mBezierStart1.y)
         mBackShadowDrawable.setBounds(
@@ -392,11 +373,7 @@ internal class LegadoPageCurl {
         mPath0.close()
 
         canvas.save()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            canvas.clipOutPath(mPath0)
-        } else {
-            canvas.clipPath(mPath0, Region.Op.XOR)
-        }
+        canvas.clipOutPath(mPath0)
         canvas.drawBitmap(bitmap, 0f, 0f, null)
         canvas.restore()
     }

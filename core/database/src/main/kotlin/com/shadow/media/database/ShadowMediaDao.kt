@@ -7,6 +7,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Upsert
 import androidx.room.Transaction
+import com.shadow.media.model.LiveProgram
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -35,10 +36,14 @@ interface ShadowMediaDao {
     suspend fun upsertFavorite(item: MediaFavoriteEntity)
 
     @Query("DELETE FROM media_favorites WHERE stableKey = :stableKey")
-    suspend fun removeFavorite(stableKey: String)
+    suspend fun removeFavorite(stableKey: String): Int
 
-    @Query("SELECT EXISTS(SELECT 1 FROM media_favorites WHERE stableKey = :stableKey)")
-    fun observeFavorite(stableKey: String): Flow<Boolean>
+    @Transaction
+    suspend fun toggleFavorite(item: MediaFavoriteEntity): Boolean {
+        if (removeFavorite(item.stableKey) > 0) return false
+        upsertFavorite(item)
+        return true
+    }
 
     @Query("SELECT * FROM media_favorites ORDER BY addedAtEpochMs DESC")
     fun favoritesPagingSource(): PagingSource<Int, MediaFavoriteEntity>
@@ -147,28 +152,51 @@ interface ShadowMediaDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertEpgPrograms(programs: List<EpgProgramEntity>)
 
-    @Query("DELETE FROM epg_programs WHERE sourceId = :sourceId")
-    suspend fun deleteEpgSource(sourceId: String)
+    @Query("DELETE FROM epg_programs WHERE sourceId = :sourceId AND channelId IN (:channels)")
+    suspend fun deleteEpgChannels(sourceId: String, channels: List<String>)
 
     @Query("DELETE FROM epg_programs WHERE endEpochMs < :cutoffEpochMs")
     suspend fun pruneEpg(cutoffEpochMs: Long)
 
     @Query(
         """
-        SELECT * FROM epg_programs
+        SELECT sourceId, channelId, title, description, category, startEpochMs, endEpochMs, iconUrl
+        FROM epg_programs
         WHERE sourceId = :sourceId AND endEpochMs >= :fromEpochMs AND startEpochMs <= :toEpochMs
         ORDER BY channelId, startEpochMs
         """
     )
-    fun observeEpg(
+    suspend fun epg(
         sourceId: String,
         fromEpochMs: Long,
         toEpochMs: Long,
-    ): Flow<List<EpgProgramEntity>>
+    ): List<LiveProgram>
 
+    /** Only replace the supplied channels. An empty list removes a channel no longer in the subscription. */
     @Transaction
-    suspend fun replaceEpg(sourceId: String, programs: List<EpgProgramEntity>) {
-        deleteEpgSource(sourceId)
-        programs.chunked(1_000).forEach { insertEpgPrograms(it) }
+    suspend fun replaceEpgChannels(sourceId: String, changes: Map<String, List<LiveProgram>>) {
+        changes.keys.chunked(500).forEach { deleteEpgChannels(sourceId, it) }
+        val batch = ArrayList<EpgProgramEntity>(1_000)
+        for ((channel, programs) in changes) {
+            for (row in programs) {
+                require(row.sourceId == sourceId && row.channelId == channel)
+                batch.add(EpgProgramEntity(
+                    id = "$sourceId:$channel:${row.startEpochMs}",
+                    sourceId = sourceId,
+                    channelId = channel,
+                    title = row.title,
+                    description = row.description,
+                    category = row.category,
+                    startEpochMs = row.startEpochMs,
+                    endEpochMs = row.endEpochMs,
+                    iconUrl = row.iconUrl,
+                ))
+                if (batch.size == 1_000) {
+                    insertEpgPrograms(batch)
+                    batch.clear()
+                }
+            }
+        }
+        if (batch.isNotEmpty()) insertEpgPrograms(batch)
     }
 }

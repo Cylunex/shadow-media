@@ -27,7 +27,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -73,38 +74,38 @@ class SafeExternalSourceRepository(
                 policyAware.summary.kind == ExternalSourceKind.TVBOX_CONFIG ||
                 policyAware.summary.kind == ExternalSourceKind.DECLARATIVE
             ) {
-                policyAware.copy(
-                    resolvedEntries = resolveTvBoxEntries(policyAware, allowInsecureHttp),
-                    resolvedCatalogSites = resolveTvBoxCatalogSites(policyAware, allowInsecureHttp),
-                )
+                resolveTvBox(policyAware)
             } else {
                 policyAware
             }
         }
 
-    override fun importPayload(url: String, payload: String, displayName: String?): ExternalSourceImport {
+    override fun importPayload(url: String, payload: String, displayName: String?): ExternalSourceImport =
+        parsePayload(url, payload, displayName, nested = false)
+
+    private fun parsePayload(url: String, payload: String, displayName: String?, nested: Boolean): ExternalSourceImport {
         val normalized = payload.removePrefix("\uFEFF").trim()
         require(normalized.isNotEmpty()) { "配置内容为空" }
         require(normalized.encodeToByteArray().size <= MAX_CONFIG_BYTES) { "配置超过 2 MiB 安全上限" }
         require(!normalized.startsWith("<")) { "地址返回的是网页，不是 TVBox、M3U 或 TXT 视频源" }
         require(!looksLikeEncryptedPayload(normalized)) { "这是需要专用运行时解密的视频源，无法安全直接导入" }
-        val summary = if (normalized.startsWith("{")) {
-            inspectJson(url, normalized, displayName)
-        } else if (looksLikePlaylist(normalized)) {
-            val placeholder = ExternalSourceSummary(
-                id = url.stableId(),
-                name = displayName?.trim()?.takeIf(String::isNotEmpty)
-                    ?: url.toHttpUrlOrNull()?.host
-                    ?: "本地视频源",
-                url = url,
-                kind = ExternalSourceKind.LIVE_PLAYLIST,
-                inspectedAtEpochMs = System.currentTimeMillis(),
-            )
-            placeholder.copy(liveCount = parsePlaylist(placeholder, normalized).size)
-        } else {
-            throw IllegalArgumentException("暂不支持此配置格式；首版支持 TVBox JSON、M3U 与 TXT")
+        if (normalized.startsWith("{")) {
+            return ExternalSourceImport(inspectJson(url, normalized, displayName), normalized)
         }
-        return ExternalSourceImport(summary, normalized)
+        require(looksLikePlaylist(normalized)) { "暂不支持此配置格式；首版支持 TVBox JSON、M3U 与 TXT" }
+        val placeholder = ExternalSourceSummary(
+            id = url.stableId(),
+            name = displayName?.trim()?.takeIf(String::isNotEmpty)
+                ?: url.toHttpUrlOrNull()?.host
+                ?: "本地视频源",
+            url = url,
+            kind = ExternalSourceKind.LIVE_PLAYLIST,
+            inspectedAtEpochMs = System.currentTimeMillis(),
+        )
+        val entries = parsePlaylist(placeholder, normalized)
+        // A nested playlist is consumed immediately. Direct subscriptions persist only the original payload.
+        return ExternalSourceImport(placeholder.copy(liveCount = entries.size), normalized,
+            resolvedEntries = if (nested) entries else emptyList())
     }
 
     override fun entries(source: ExternalSourceImport): List<ExternalMediaEntry> =
@@ -116,16 +117,20 @@ class SafeExternalSourceRepository(
             emptyList()
         }
 
+    private fun JsonObject.field(key: String): String? =
+        (this[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+
     override fun catalogSites(source: ExternalSourceImport): List<ExternalCatalogSite> {
         if (source.resolvedCatalogSites.isNotEmpty()) return source.resolvedCatalogSites
         if (!source.payload.trimStart().startsWith("{")) return emptyList()
         val root = runCatching { parseJsonObject(source.payload) }.getOrNull() ?: return emptyList()
         val sites = root["sites"] as? JsonArray ?: return emptyList()
-        return sites.mapNotNull { element ->
+        val base = source.summary.url.toHttpUrlOrNull()
+        return sites.asSequence().mapNotNull { element ->
             val item = element as? JsonObject ?: return@mapNotNull null
-            val rawApi = item["api"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val rawApi = item.field("api").orEmpty()
             if (!rawApi.startsWith("https://") && !rawApi.startsWith("http://")) return@mapNotNull null
-            val api = source.summary.url.toHttpUrlOrNull()?.resolve(rawApi)
+            val api = base?.resolve(rawApi)
                 ?: rawApi.toHttpUrlOrNull()
                 ?: return@mapNotNull null
             if (api.username.isNotEmpty() || api.password.isNotEmpty() || isLoopbackHost(api.host)) {
@@ -134,9 +139,8 @@ class SafeExternalSourceRepository(
             if (api.scheme != "https" && !(api.scheme == "http" && source.summary.allowInsecureHttp)) {
                 return@mapNotNull null
             }
-            val key = item["key"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val name = item["name"]?.jsonPrimitive?.contentOrNull?.trim()
-                ?.takeIf(String::isNotEmpty) ?: key.ifEmpty { api.host }
+            val key = item.field("key").orEmpty()
+            val name = item.field("name") ?: key.ifEmpty { api.host }
             ExternalCatalogSite(
                 id = "${source.summary.id}:${key.ifEmpty { api.toString().stableId() }}",
                 sourceId = source.summary.id,
@@ -144,30 +148,7 @@ class SafeExternalSourceRepository(
                 apiUrl = api.toString(),
                 allowInsecureHttp = source.summary.allowInsecureHttp,
             )
-        }.distinctBy(ExternalCatalogSite::id).take(MAX_CATALOG_SITES)
-    }
-
-    private suspend fun resolveTvBoxCatalogSites(
-        source: ExternalSourceImport,
-        allowInsecureHttp: Boolean,
-    ): List<ExternalCatalogSite> = supervisorScope {
-        val direct = catalogSites(source)
-        val nested = remoteSources(source.payload, "urls").map { reference ->
-            async(Dispatchers.IO) {
-                val imported = runCatching {
-                    fetchNestedImport(source.summary.url, reference, allowInsecureHttp)
-                }.getOrNull() ?: return@async emptyList()
-                catalogSites(imported).map { site ->
-                    site.copy(
-                        id = "${source.summary.id}:${site.id}",
-                        sourceId = source.summary.id,
-                        name = listOf(reference.name, site.name).filter(String::isNotBlank).joinToString(" · "),
-                        allowInsecureHttp = allowInsecureHttp,
-                    )
-                }
-            }
-        }.awaitAll().flatten()
-        (direct + nested).distinctBy(ExternalCatalogSite::apiUrl).take(MAX_CATALOG_SITES)
+        }.distinctBy(ExternalCatalogSite::id).take(MAX_CATALOG_SITES).toList()
     }
 
     private fun inspectJson(url: String, payload: String, displayName: String?): ExternalSourceSummary {
@@ -176,7 +157,7 @@ class SafeExternalSourceRepository(
         val catalogs = root["urls"] as? JsonArray ?: JsonArray(emptyList())
         val lives = root["lives"]
         val remoteApiCount = sites.count { element ->
-            val api = (element as? JsonObject)?.get("api")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val api = (element as? JsonObject)?.field("api").orEmpty()
             api.startsWith("https://") || api.startsWith("http://")
         }
         val runtimeCount = sites.size - remoteApiCount
@@ -186,8 +167,7 @@ class SafeExternalSourceRepository(
             else -> 1
         }
         val name = displayName?.trim()?.takeIf(String::isNotEmpty)
-            ?: root["name"]?.jsonPrimitive?.contentOrNull
-            ?.trim()?.takeIf(String::isNotEmpty)
+            ?: root.field("name")
             ?: url.toHttpUrlOrNull()?.host
             ?: "影视仓配置"
         return ExternalSourceSummary(
@@ -203,7 +183,7 @@ class SafeExternalSourceRepository(
             liveCount = liveCount,
             safeSiteCount = if (catalogs.isNotEmpty() && sites.isEmpty()) {
                 catalogs.count { element ->
-                    val address = (element as? JsonObject)?.get("url")?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val address = (element as? JsonObject)?.field("url").orEmpty()
                     address.startsWith("https://") || address.startsWith("http://")
                 }
             } else {
@@ -219,37 +199,46 @@ class SafeExternalSourceRepository(
         return payload.take(512).all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }
     }
 
-    private suspend fun resolveTvBoxEntries(
-        source: ExternalSourceImport,
-        allowInsecureHttp: Boolean,
-    ): List<ExternalMediaEntry> = supervisorScope {
-        val catalogSources = remoteSources(source.payload, "urls")
-        val directLives = async { resolveTvBoxLives(source, allowInsecureHttp) }
-        val catalogEntries = catalogSources.map { reference ->
+    private suspend fun resolveTvBox(source: ExternalSourceImport): ExternalSourceImport = supervisorScope {
+        val parent = source.summary
+        val directLives = async { resolveTvBoxLives(source, parent.allowInsecureHttp) }
+        // Live and VOD metadata must come from the same response, even for rotating catalog URLs.
+        val children = remoteSources(source.payload, "urls").map { reference ->
             async(Dispatchers.IO) {
                 val nested = runCatching {
-                    fetchNestedImport(source.summary.url, reference, allowInsecureHttp)
-                }.getOrNull() ?: return@async emptyList()
-                when (nested.summary.kind) {
-                    ExternalSourceKind.LIVE_PLAYLIST -> entries(nested).map {
-                        it.copy(
-                            sourceId = source.summary.id,
-                            group = listOfNotNull(reference.name.takeIf(String::isNotEmpty), it.group)
-                                .joinToString(" · ").takeIf(String::isNotEmpty),
-                        )
-                    }
-                    ExternalSourceKind.TVBOX_CONFIG -> resolveTvBoxLives(nested, allowInsecureHttp).map {
-                        it.copy(
-                            sourceId = source.summary.id,
-                            group = listOfNotNull(reference.name.takeIf(String::isNotEmpty), it.group)
-                                .joinToString(" · ").takeIf(String::isNotEmpty),
-                        )
-                    }
+                    fetchNestedImport(parent.url, reference, parent.allowInsecureHttp)
+                }.getOrNull() ?: return@async null
+                val streams = when (nested.summary.kind) {
+                    ExternalSourceKind.LIVE_PLAYLIST -> nested.resolvedEntries
+                    ExternalSourceKind.TVBOX_CONFIG -> resolveTvBoxLives(nested, parent.allowInsecureHttp)
                     ExternalSourceKind.DECLARATIVE -> emptyList()
+                }.map { entry ->
+                    entry.copy(
+                        sourceId = parent.id,
+                        group = listOfNotNull(reference.name.takeIf(String::isNotEmpty), entry.group)
+                            .joinToString(" · ").takeIf(String::isNotEmpty),
+                    )
                 }
+                val sites = catalogSites(nested).map { site ->
+                    site.copy(
+                        id = "${parent.id}:${site.id}",
+                        sourceId = parent.id,
+                        name = listOf(reference.name, site.name).filter(String::isNotBlank).joinToString(" · "),
+                        allowInsecureHttp = parent.allowInsecureHttp,
+                    )
+                }
+                streams to sites
             }
-        }.awaitAll().flatten()
-        (directLives.await() + catalogEntries).distinctBy(ExternalMediaEntry::url).take(MAX_PLAYLIST_ENTRIES)
+        }.awaitAll().filterNotNull()
+        val entries = (directLives.await().asSequence() + children.asSequence().flatMap { it.first })
+            .distinctBy(ExternalMediaEntry::url).take(MAX_PLAYLIST_ENTRIES).toList()
+        val sites = (catalogSites(source).asSequence() + children.asSequence().flatMap { it.second })
+            .distinctBy(ExternalCatalogSite::apiUrl).take(MAX_CATALOG_SITES).toList()
+        source.copy(
+            summary = if (entries.isEmpty()) parent else parent.copy(liveCount = entries.size),
+            resolvedEntries = entries,
+            resolvedCatalogSites = sites,
+        )
     }
 
     private suspend fun resolveTvBoxLives(
@@ -273,7 +262,8 @@ class SafeExternalSourceRepository(
     ): List<ExternalMediaEntry> {
         val nested = fetchNestedImport(parent.url, live, allowInsecureHttp) ?: return emptyList()
         if (nested.summary.kind != ExternalSourceKind.LIVE_PLAYLIST) return emptyList()
-        return entries(nested).map { entry ->
+        val guide = live.epgUrl?.let { parent.url.toHttpUrlOrNull()?.resolve(it)?.toString() ?: it }
+        return nested.resolvedEntries.map { entry ->
             entry.copy(
                 sourceId = parent.id,
                 group = listOfNotNull(
@@ -285,9 +275,7 @@ class SafeExternalSourceRepository(
                 } else {
                     entry.requestHeaders + ("User-Agent" to live.userAgent)
                 },
-                epgUrl = entry.epgUrl ?: live.epgUrl?.let { epg ->
-                    parent.url.toHttpUrlOrNull()?.resolve(epg)?.toString() ?: epg
-                },
+                epgUrl = entry.epgUrl ?: guide,
             )
         }
     }
@@ -319,26 +307,26 @@ class SafeExternalSourceRepository(
             if (body.contentLength() > MAX_CONFIG_BYTES) return null
             val bytes = runCatching { body.readLimitedBytes(MAX_CONFIG_BYTES) }.getOrNull() ?: return null
             runCatching {
-                importPayload(response.request.url.toString(), bytes.decodeToString(), source.name.ifBlank { null })
+                parsePayload(response.request.url.toString(), bytes.decodeToString(), source.name.ifBlank { null }, nested = true)
             }.getOrNull()
         }
     }
 
     private fun remoteSources(payload: String, key: String): List<TvBoxRemoteSource> =
         (parseJsonObject(payload)[key] as? JsonArray)
-            .orEmpty()
+            .orEmpty().asSequence()
             .mapNotNull { element ->
                 val item = element as? JsonObject ?: return@mapNotNull null
-                val url = item["url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val url = item.field("url").orEmpty()
                 if (url.isEmpty()) return@mapNotNull null
                 TvBoxRemoteSource(
-                    name = item["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+                    name = item.field("name").orEmpty(),
                     url = url,
-                    userAgent = item["ua"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf(String::isNotEmpty),
-                    epgUrl = item["epg"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf(String::isNotEmpty),
+                    userAgent = item.field("ua"),
+                    epgUrl = item.field("epg"),
                 )
             }
-            .take(MAX_NESTED_LIVE_SOURCES)
+            .take(MAX_NESTED_LIVE_SOURCES).toList()
 
     private fun isLoopbackHost(host: String): Boolean =
         host.equals("localhost", ignoreCase = true) || host == "127.0.0.1" || host == "::1"
@@ -432,6 +420,7 @@ class SafeExternalSourceRepository(
         payload: String,
     ): List<ExternalMediaEntry> {
         val result = mutableListOf<ExternalMediaEntry>()
+        val base = source.url.toHttpUrlOrNull()
         var pendingTitle: String? = null
         var pendingGroup: String? = null
         var pendingLogo: String? = null
@@ -441,8 +430,8 @@ class SafeExternalSourceRepository(
         var playlistEpgUrl: String? = null
         var txtGroup: String? = null
 
-        payload.lineSequence().forEach { rawLine ->
-            if (result.size >= MAX_PLAYLIST_ENTRIES) return@forEach
+        for (rawLine in payload.lineSequence()) {
+            if (result.size >= MAX_PLAYLIST_ENTRIES) break
             val line = rawLine.trim()
             when {
                 line.isEmpty() -> Unit
@@ -453,6 +442,7 @@ class SafeExternalSourceRepository(
                         .firstOrNull { !it.isNullOrBlank() }
                         ?.substringBefore(',')
                         ?.trim()
+                        ?.let { base?.resolve(it)?.toString() ?: it }
                 }
                 line.startsWith("#EXTINF", ignoreCase = true) -> {
                     val attributes = ATTRIBUTE_PATTERN.findAll(line)
@@ -479,6 +469,7 @@ class SafeExternalSourceRepository(
                 pendingTitle != null -> {
                     createEntry(
                         source = source,
+                        base = base,
                         title = pendingTitle.orEmpty(),
                         rawUrl = line,
                         group = pendingGroup,
@@ -498,6 +489,7 @@ class SafeExternalSourceRepository(
                 ',' in line -> {
                     createEntry(
                         source = source,
+                        base = base,
                         title = line.substringBefore(',').trim(),
                         rawUrl = line.substringAfter(',').trim(),
                         group = txtGroup,
@@ -515,6 +507,7 @@ class SafeExternalSourceRepository(
 
     private fun createEntry(
         source: ExternalSourceSummary,
+        base: HttpUrl?,
         title: String,
         rawUrl: String,
         group: String?,
@@ -525,26 +518,20 @@ class SafeExternalSourceRepository(
         catchupDays: Int?,
     ): ExternalMediaEntry? {
         val address = rawUrl.substringBefore('|').trim()
-        val resolved = source.url.toHttpUrlOrNull()?.resolve(address)?.toString()
-            ?: address.toHttpUrlOrNull()?.toString()
-            ?: return null
-        val headers = parseRequestHeaders(rawUrl.substringAfter('|', ""))
-        val resolvedLogo = logoUrl?.let { source.url.toHttpUrlOrNull()?.resolve(it)?.toString() ?: it }
-        val entryTitle = title.ifBlank {
-            resolved.toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.takeIf(String::isNotEmpty)
-                ?: resolved.toHttpUrlOrNull()?.host
-                ?: "未命名视频"
-        }
+        val resolved = base?.resolve(address) ?: address.toHttpUrlOrNull() ?: return null
+        val headers = if ('|' in rawUrl) parseRequestHeaders(rawUrl.substringAfter('|')) else emptyMap()
+        val resolvedLogo = logoUrl?.let { base?.resolve(it)?.toString() ?: it }
+        val entryTitle = title.ifBlank { resolved.pathSegments.lastOrNull()?.takeIf(String::isNotEmpty) ?: resolved.host }
         return ExternalMediaEntry(
             id = "${source.id}:$entryTitle:$resolved".stableId(),
             sourceId = source.id,
             title = entryTitle,
-            url = resolved,
+            url = resolved.toString(),
             group = group,
             logoUrl = resolvedLogo,
             requestHeaders = headers,
             epgId = epgId,
-            epgUrl = epgUrl?.let { source.url.toHttpUrlOrNull()?.resolve(it)?.toString() ?: it },
+            epgUrl = epgUrl,
             catchupSource = catchupSource,
             catchupDays = catchupDays,
         )
@@ -569,8 +556,7 @@ class SafeExternalSourceRepository(
 
     private fun String.stableId(): String = MessageDigest.getInstance("SHA-256")
         .digest(toByteArray())
-        .take(12)
-        .joinToString("") { "%02x".format(it) }
+        .toHexString(0, 12)
 
     private companion object {
         const val MAX_CONFIG_BYTES = 2 * 1024 * 1024
@@ -710,7 +696,7 @@ private data class StoredExternalSourceDto(
         url = url,
         kind = runCatching { ExternalSourceKind.valueOf(kind) }.getOrDefault(ExternalSourceKind.TVBOX_CONFIG),
         siteCount = siteCount,
-        liveCount = liveCount,
+        liveCount = resolvedEntries.size.takeIf { it > 0 } ?: liveCount,
         safeSiteCount = safeSiteCount,
         runtimeRequiredCount = runtimeRequiredCount,
         inspectedAtEpochMs = inspectedAtEpochMs,

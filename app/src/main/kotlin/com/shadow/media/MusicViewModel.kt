@@ -20,26 +20,35 @@ data class MusicFilter(val query: String = "", val album: String = "", val artis
     internal fun page(dao: MusicDao) = if (playlist.isNotBlank()) dao.playlistPage(playlist, pattern)
         else dao.page(pattern, album, artist, folder, favorite, recent)
 
-    internal suspend fun selection(dao: MusicDao, selected: MusicRow?): MusicQueue? {
+    internal suspend fun selection(dao: MusicDao, selected: MusicRow?, indexHint: Int = 0): MusicQueue? {
         if (selected != null && (selected.playlistEntryId != null) != playlist.isNotBlank()) return null
         val selectedKey = selected?.let { it.playlistEntryId ?: it.asset.id }
-        // Resolve the tapped occurrence against the same ordering and filters used by the UI.
-        var offset = 0
-        while (true) {
-            val ids: List<String>
-            val index: Int
+        // The pager may have refreshed or dropped earlier rows. A hint only chooses which window
+        // to read first. Match the occurrence ID before playing, even for repeated tracks.
+        val hintedWindow = if (selected == null) 0 else indexHint.coerceAtLeast(0) / MAX_AUDIO_QUEUE_SIZE
+        val queryPattern = pattern
+        var window = hintedWindow
+        var lastWindow = Int.MAX_VALUE / MAX_AUDIO_QUEUE_SIZE
+        while (window <= lastWindow) {
+            val offset = window * MAX_AUDIO_QUEUE_SIZE
+            val size: Int
             if (playlist.isNotBlank()) {
-                val rows = dao.playlistQueue(playlist, pattern, MAX_AUDIO_QUEUE_SIZE, offset)
-                ids = rows.map { it.assetId }
-                index = if (selectedKey == null) 0 else rows.indexOfFirst { it.entryId == selectedKey }
+                val rows = dao.playlistQueue(playlist, queryPattern, MAX_AUDIO_QUEUE_SIZE, offset)
+                val index = if (selectedKey == null) 0 else rows.indexOfFirst { it.entryId == selectedKey }
+                if (index in rows.indices) return MusicQueue(rows.map { it.assetId }, index)
+                size = rows.size
             } else {
-                ids = dao.catalogQueue(pattern, album, artist, folder, favorite, recent, MAX_AUDIO_QUEUE_SIZE, offset)
-                index = if (selectedKey == null) 0 else ids.indexOf(selectedKey)
+                val ids = dao.catalogQueue(queryPattern, album, artist, folder, favorite, recent, MAX_AUDIO_QUEUE_SIZE, offset)
+                val index = if (selectedKey == null) 0 else ids.indexOf(selectedKey)
+                if (index in ids.indices) return MusicQueue(ids, index)
+                size = ids.size
             }
-            if (index in ids.indices) return MusicQueue(ids, index)
-            if (ids.size < MAX_AUDIO_QUEUE_SIZE) return null
-            offset += ids.size
+            if (size < MAX_AUDIO_QUEUE_SIZE) lastWindow = window
+            // A stale hint falls back to the original scan, skipping the window already checked.
+            window = if (window == hintedWindow && window > 0) 0 else window + 1
+            if (window == hintedWindow) window++
         }
+        return null
     }
 }
 internal data class MusicQueue(val ids: List<String>, val startIndex: Int = 0)
@@ -102,7 +111,7 @@ class MusicViewModel(private val container: AppContainer) : ViewModel() {
         val snapshots = container.music.snapshots
         snapshots.begin(scopeId, generation)
         try {
-            com.shadow.media.network.ResourceScheduler.process.run(com.shadow.media.network.ResourcePriority.INDEX) {
+            ResourceScheduler.process.run(ResourcePriority.INDEX) {
                 var token: String? = null
                 val visited = mutableSetOf<String?>()
                 val ids = mutableSetOf<String>()

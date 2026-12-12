@@ -15,6 +15,7 @@ import android.view.ViewConfiguration
 import android.view.VelocityTracker
 import androidx.core.view.ViewCompat
 import androidx.core.graphics.withClip
+import androidx.core.graphics.withTranslation
 import androidx.core.view.WindowInsetsCompat
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.OverScroller
@@ -207,6 +208,9 @@ internal class NativeTextView(context: Context) : View(context) {
         clearBitmaps(); invalidate()
     }
     private val curl = LegadoPageCurl()
+    private val pageShadow = Paint().apply {
+        shader = LinearGradient(0f, 0f, 20f, 0f, 0x44000000, 0, Shader.TileMode.CLAMP)
+    }
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var downX = 0f
     private var downY = 0f
@@ -446,9 +450,9 @@ internal class NativeTextView(context: Context) : View(context) {
                     val x = if (turnDirection > 0) -width * turnProgress else -width * (1f - turnProgress)
                     canvas.drawBitmap(if (turnDirection > 0) adjacent else current, 0f, 0f, null)
                     canvas.drawBitmap(if (turnDirection > 0) current else adjacent, x, 0f, null)
-                    val edge = x + width
-                    val shadow = Paint().apply { shader = LinearGradient(edge, 0f, edge + 20, 0f, 0x44000000, 0, Shader.TileMode.CLAMP) }
-                    canvas.drawRect(edge, 0f, edge + 20, height.toFloat(), shadow)
+                    canvas.withTranslation(x + width, 0f) {
+                        drawRect(0f, 0f, 20f, height.toFloat(), pageShadow)
+                    }
                 }
             }
         } else canvas.drawBitmap(current, edgeDragX, 0f, null)

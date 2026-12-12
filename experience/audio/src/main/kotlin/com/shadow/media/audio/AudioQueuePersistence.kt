@@ -27,7 +27,9 @@ internal object AudioQueuePersistence {
         fun save(snapshot: AudioQueueSnapshot) {
             check(writes.trySend {
                 val previous = committed
-                if (previous == null || previous.queue.id != snapshot.queue.id || previous.entries !== snapshot.entries) {
+                // Media3 can refresh a duration and rebuild an identical timeline. Compare the
+                // immutable entries here on the writer thread before asking Room to reread them.
+                if (previous == null || previous.queue.id != snapshot.queue.id || previous.entries != snapshot.entries) {
                     dao.save(snapshot)
                 } else if (previous.queue != snapshot.queue) {
                     dao.putQueue(snapshot.queue)

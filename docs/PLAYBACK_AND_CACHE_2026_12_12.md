@@ -12,6 +12,9 @@
 | 恢复 2,000 个不同音频条目 | 按原代码推算需要 4,005 次元数据查询，逐首读取章节和歌曲信息 | 每批最多 400 个不同资源，只取播放所需字段，测试计数为 10 次批量查询。重复同一资源 2,000 次只需 2 次 |
 | 刷片记录 | 选中影片就标记已刷，每次复制整份 ID 集合 | 起播后按影片写一行，筛选时只查询当前页。旧版两份记录合并导入，测试覆盖 2,002 个不同 ID |
 | 封面墙的同一页先后收到缓存和网络数据 | 缓存中的旧条目可能留在列表中，重复行也会影响下一页起点 | 联网成功后替换本页预览，保留前页的收藏变化。服务端发 3 行、其中 1 行重复时，显示 2 项，游标推进 3 行 |
+| 大歌单点播第 4,002 项 | 从头逐批读取每组 2,000 个条目 | 位置准确时只查最后一组。位置过期会按条目标识重新查找，同一首歌出现多次也能分清 |
+| 慢速上报期间连续拖动 1,000 次 | 每次拖动都留下待发进度 | 在途进度继续发送，同一会话、媒体和播放方式下连续待发的进度仅保留最新值。暂停、恢复和停止仍按顺序发送 |
+| 小说下载重试 | 局部缺章可能重复获取整组 20 行目录的阅读包 | 校验本机目录和阅读包后按缺失范围获取。含卷标题的 25 行测试目录只缺一章时，仅请求该章的阅读包 |
 
 在主机内存 SQLite 中，使用 v13 导出的建表语句写入 10 万条已刷记录，再查询 120 个候选 ID。查询计划使用复合主键覆盖索引，得到预期的 100 个命中，切换账号后命中 0 条。以上数据来自模拟服务、数据库测试和查询计数，实际设备上的启动耗时、内存与流畅度仍需测量。
 
@@ -55,9 +58,10 @@
 
 [源码验证命令](PERFORMANCE_AND_RELEASE.md)覆盖单测、Lint、Benchmark 与设备测试源编译、数据库逐段迁移和发布前检查。主要场景可从以下测试回查。
 
-- 视频与目录覆盖 `FeedPaginationTest`、`DevicePlaybackFeatureTest`、`WallPaginationTest`、`EmbyCatalogCacheTest`、`DefaultEmbyRepositoryTest` 和 `MpvIsoCompletionTest`。
+- 直播订阅、分页和缓存覆盖 `ExternalSourcesTest`、`LiveMediaProviderTest`、`XmlTvParserTest` 和 `LiveGuideControllerTest`。
+- 视频与目录覆盖 `OrderedPlaybackReporterTest`、`FeedPaginationTest`、`DevicePlaybackFeatureTest`、`WallPaginationTest`、`EmbyCatalogCacheTest`、`DefaultEmbyRepositoryTest` 和 `MpvIsoCompletionTest`。
 - 预载与网络覆盖 `FeedPreloadWindowTest`、`VideoLoadErrorPolicyTest` 和 `ResilientPlaybackHttpTest`。
-- 音频覆盖 `MusicPlaylistTest`、`AudioQueueMetadataTest`、`AudioQueuePersistenceTest` 和 `AudioServiceQueueTest`。
+- 音频覆盖 `AudioLyricsPanelTest`、`MusicPlaylistTest`、`AudioQueueMetadataTest`、`AudioQueuePersistenceTest` 和 `AudioServiceQueueTest`。
 - 小说覆盖 `NovelReadingCacheTest`、`NovelReaderToolsUiTest` 和 `ReaderNarrationServiceTest`。
 
 真机仍需确认连续播放时在线和下载副本交替的首帧与音频焦点、内置光盘引擎片尾、滑动撤回时的流量、低内存设备的峰值占用、旧版本安装升级和不同系统语音的停顿位置。
