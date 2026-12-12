@@ -26,6 +26,7 @@ data class MusicRow(@Embedded val asset: LibraryAssetEntity,
     val playlistEntryId: String? = null)
 data class MusicGroup(val key: String, val title: String, val count: Int)
 data class MusicPlaylistEditRow(val entryId: String, val title: String?, val artist: String?, val album: String?)
+data class MusicPlaylistMatch(val entryId: String, val position: Int, val total: Int)
 
 // Player metadata deliberately excludes lyrics, playback URIs and account-specific catalog fields.
 data class AudioQueueSource(
@@ -112,6 +113,21 @@ interface MusicDao {
         LEFT JOIN music_tracks t ON t.assetId = a.id
         WHERE e.playlistId = :playlist ORDER BY e.ordinal, e.entryId""")
     fun playlistEditor(playlist: String): PagingSource<Int, MusicPlaylistEditRow>
+
+    // Resolve only the requested hit. Absolute positions include missing entries and skip deleted ordinals.
+    @Query("""WITH hits AS (
+        SELECT e.entryId, e.ordinal FROM music_playlist_entries e
+        JOIN library_assets a ON a.id = e.assetId AND a.kind = 'MUSIC'
+        LEFT JOIN music_tracks t ON t.assetId = a.id
+        WHERE e.playlistId = :playlist AND (instr(lower(a.title), lower(:term)) > 0
+            OR instr(lower(t.artist), lower(:term)) > 0 OR instr(lower(t.album), lower(:term)) > 0)
+    )
+    SELECT h.entryId, (SELECT COUNT(*) FROM hits) AS total,
+        (SELECT COUNT(*) FROM music_playlist_entries p WHERE p.playlistId = :playlist AND
+            (p.ordinal < h.ordinal OR (p.ordinal = h.ordinal AND p.entryId < h.entryId))) AS position
+    FROM (SELECT entryId, ordinal FROM hits ORDER BY ordinal, entryId LIMIT 1 OFFSET :offset) h""")
+    fun playlistMatch(playlist: String, term: String, offset: Int): Flow<MusicPlaylistMatch?>
+
     @Insert suspend fun insertEntries(entries: List<MusicPlaylistEntryEntity>)
     @Query("SELECT MAX(ordinal) FROM music_playlist_entries WHERE playlistId = :playlist")
     suspend fun lastOrdinal(playlist: String): Int?

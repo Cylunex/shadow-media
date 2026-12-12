@@ -65,8 +65,9 @@ internal class MdcCatalogState(val scope: CoroutineScope, initialError: String?)
         peoplePageJob?.cancel()
     }
 
-    suspend fun loadWorks(p: MdcMediaProvider, query: MdcWorkQuery, next: String? = null) {
-        if (next != null && (loadedQuery != query || next != cursor)) return
+    /** True only when the original result order was extended without a cursor reset. */
+    suspend fun loadWorks(p: MdcMediaProvider, query: MdcWorkQuery, next: String? = null): Boolean {
+        if (next != null && (loadedQuery != query || next != cursor)) return false
         if (loadedQuery != query) {
             rows = emptyList()
             cursor = null
@@ -88,6 +89,7 @@ internal class MdcCatalogState(val scope: CoroutineScope, initialError: String?)
             loadedQuery = query
             cursor = page.nextPageToken
             total = count
+            return append
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             failedCursor = next.takeIf { append }

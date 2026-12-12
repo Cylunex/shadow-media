@@ -241,6 +241,41 @@ class NovelReadingCacheTest {
         }
     }
 
+    @Test fun offlineHistoryOnlyShowsActualReadsForThisAccountAndFollowsReplacementPackages() = runBlocking {
+        Service().use { service ->
+            val repo = repository(service)
+            val library = LibraryRepository(RuntimeEnvironment.getApplication())
+            val scope = novelScope(service.c)
+            val window = repo.cache.window(service.c, "work", "v1", 0, 3)
+            val replacement = repo.cache.window(service.c, "work", "v1", 2, 1)
+            service.requests.clear()
+            LibraryResources.offlineOnly = true
+            try {
+                val locator = requireNotNull(window.mapping.locator(remote(2, 0).put("ratio", .63)))
+                repo.beginReading(window.publication, locator)
+                assertTrue(repo.localHistory(scope, includeSynced = true).isEmpty())
+                val session = ProgressWriter.begin(library, window.asset)
+                ProgressWriter.save(library, session, "text", locator, .4)
+                val row = repo.localHistory(scope).single()
+                assertEquals("work", row.getString("id"))
+                assertEquals("缓存测试", row.getString("title"))
+                assertEquals("第3章", row.getString("last_chapter_title"))
+                assertEquals(.63, row.getJSONObject("progress").getDouble("ratio"), 1e-6)
+                assertTrue(row.getBoolean("_pending"))
+                assertTrue(repo.localHistory("novel:other", includeSynced = true).isEmpty())
+                assertTrue(library.localFile(window.asset).delete())
+                assertEquals(replacement.asset.id, repo.prepare(service.c, "work").asset.id)
+                assertEquals("work", repo.localHistory(scope).single().getString("id"))
+                assertTrue(service.requests.isEmpty())
+            } finally { LibraryResources.offlineOnly = false }
+            assertTrue(repo.sync())
+            assertTrue(repo.localHistory(scope).isEmpty())
+            assertFalse(repo.localHistory(scope, includeSynced = true).single().getBoolean("_pending"))
+            assertTrue(library.localFile(replacement.asset).delete())
+            assertTrue(repo.localHistory(scope, includeSynced = true).isEmpty())
+        }
+    }
+
     @Test fun onlineResumeUsesDownloadedWindowAndStillAppliesNewCloudLocator() = runBlocking {
         Service(total = 20).use { service ->
             val repo = repository(service)

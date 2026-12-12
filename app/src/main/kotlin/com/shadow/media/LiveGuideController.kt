@@ -64,66 +64,67 @@ internal class LiveGuideController(
     }
 
     fun load(source: ExternalSourceSummary, entries: List<ExternalMediaEntry>) {
-        clear()
+        val initial = source.id != sourceId
+        if (initial) clear() else liveGuideRequest?.cancel()
         sourceId = source.id
+        update { copy(isLoadingGuide = true, liveGuideMessage = null) }
         liveGuideRequest = scope.launch {
-            val providerId = "external:${source.id}"
-            val now = System.currentTimeMillis()
-            val cached = localMediaState.epg(
-                source.id,
-                now - 6L * 60 * 60 * 1_000,
-                now + 3L * 24 * 60 * 60 * 1_000,
-            ).first()
-            val favorites = localMediaState.favoriteKeys(providerId)
-            ensureActive()
-            update {
-                copy(
-                    livePrograms = cached.groupBy(LiveProgram::channelId),
-                    liveFavoriteKeys = favorites,
-                )
-            }
-
-            val guideUrls = entries.mapNotNull(ExternalMediaEntry::epgUrl)
-                .map(String::trim)
-                .filter { it.isNotEmpty() && '{' !in it }
-                .distinct()
-            if (guideUrls.isEmpty()) {
-                update { copy(liveGuideMessage = "订阅未提供标准 XMLTV 节目单") }
-                return@launch
-            }
-            update { copy(isLoadingGuide = true, liveGuideMessage = null) }
-            val results = supervisorScope {
-                guideUrls.map { url ->
-                    async {
-                        runCatching {
-                            liveGuideRepository.load(source.id, url, source.allowInsecureHttp)
-                        }
-                    }
-                }.map { it.await() }
-            }
-            ensureActive()
-            val programs = results.flatMap { result -> result.getOrElse { emptyList() } }
-                .distinctBy { "${it.channelId}:${it.startEpochMs}" }
-                .map { it.copy(sourceId = source.id) }
-            if (programs.isNotEmpty()) {
-                localMediaState.replaceEpg(source.id, programs)
+            try {
+                val ids = entries.mapNotNullTo(mutableSetOf(), ExternalMediaEntry::epgId)
+                val now = System.currentTimeMillis()
+                val cached = withContext(Dispatchers.IO) {
+                    if (ids.isEmpty()) emptyMap() else localMediaState.epg(
+                        source.id, now - 7L * 86_400_000, now + 14L * 86_400_000,
+                    ).first().filter { it.channelId in ids }.groupBy(LiveProgram::channelId)
+                }
+                val favorites = if (initial) localMediaState.favoriteKeys("external:${source.id}") else null
                 ensureActive()
-                update {
-                    copy(
-                        livePrograms = programs.groupBy(LiveProgram::channelId),
-                        isLoadingGuide = false,
-                        liveGuideMessage = "节目单已更新 · ${programs.size} 个节目",
-                    )
+                update { copy(livePrograms = cached, liveFavoriteKeys = favorites ?: liveFavoriteKeys) }
+                val urls = entries.mapNotNull { it.epgUrl?.trim() }.filter { it.isNotEmpty() && '{' !in it }.distinct()
+                if (urls.isEmpty() || ids.isEmpty()) {
+                    update { copy(isLoadingGuide = false, liveGuideMessage =
+                        if (urls.isEmpty()) "订阅未提供 XMLTV 节目单" else "订阅未提供频道对应的节目单标识") }
+                    return@launch
                 }
-            } else {
-                val firstError = results.firstNotNullOfOrNull { it.exceptionOrNull()?.message }
-                update {
-                    copy(
-                        isLoadingGuide = false,
-                        liveGuideMessage = firstError?.let { "节目单更新失败：$it" }
-                            ?: "节目单没有匹配当前时间范围的节目",
-                    )
+                val results = urls.map { url ->
+                    async {
+                        try { liveGuideRepository.load(source.id, url, source.allowInsecureHttp) }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { emptyList() }
+                    }
+                }.awaitAll()
+                val fresh = withContext(Dispatchers.Default) {
+                    results.asSequence().flatten()
+                        .filter { it.sourceId == source.id && it.channelId in ids }
+                        .groupBy(LiveProgram::channelId)
+                        .mapValues { (_, rows) -> rows.distinctBy { it.startEpochMs }.sortedBy { it.startEpochMs } }
                 }
+                if (fresh.isEmpty()) {
+                    val message = if (cached.isEmpty()) "未获取到匹配的节目，请检查订阅"
+                        else "节目单未更新，正在使用本机缓存"
+                    update { copy(isLoadingGuide = false, liveGuideMessage = message) }
+                } else {
+                    val merged = withContext(Dispatchers.IO) {
+                        // One guide may fail, or publish only today's schedule. Never erase another channel's guide.
+                        val rows = cached + fresh.mapValues { (id, incoming) ->
+                            val cutoff = incoming.first().startEpochMs
+                            cached[id].orEmpty().filter { it.startEpochMs <= now && it.endEpochMs <= cutoff } + incoming
+                        }
+                        localMediaState.replaceEpg(source.id, rows.values.flatten())
+                        rows
+                    }
+                    val fallback = merged.size - fresh.size
+                    val partial = when {
+                        fallback > 0 -> " · ${fallback} 个频道沿用缓存"
+                        results.any { it.isEmpty() } -> " · 部分来源无数据"
+                        else -> ""
+                    }
+                    update { copy(livePrograms = merged, isLoadingGuide = false,
+                        liveGuideMessage = "已更新 ${fresh.size} 个频道的节目单$partial") }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                update { copy(isLoadingGuide = false, liveGuideMessage = "节目单同步失败，请重试") }
             }
         }
     }

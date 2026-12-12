@@ -153,6 +153,9 @@ internal fun LegacyMediaRoot(
         )
     }
     val mdcPageState = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+    LaunchedEffect(state.selectedExternalSource?.id) {
+        if (state.selectedExternalSource == null) mdcPageState.removeState("external-items")
+    }
     val imageLoader = rememberEmbyImageLoader(state.session, container.clientIdentity)
     val videoControls = remember { VideoControlState() }
     DisposableEffect(Unit) { onDispose { (rootContext.findActivity() as? MainActivity)?.setPlaybackActive(false) } }
@@ -174,7 +177,9 @@ internal fun LegacyMediaRoot(
                     if (videoWarehouse) VideoWarehouseScreen(state, viewModel, onWarehouseBack)
                     else ExternalSourcesScreen(state, viewModel)
                 }
-                Screen.EXTERNAL_ITEMS -> ExternalItemsScreen(state, viewModel)
+                Screen.EXTERNAL_ITEMS -> mdcPageState.SaveableStateProvider("external-items") {
+                    ExternalItemsScreen(state, viewModel)
+                }
                 Screen.EXTERNAL_PLAYER -> if (screen == state.screen) ExternalPlayerScreen(state, viewModel, container)
                 Screen.DISCOVER -> DiscoverScreen(state, viewModel)
                 Screen.PROVIDER_DETAIL -> UnifiedDetailScreen(state, viewModel)

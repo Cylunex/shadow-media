@@ -4,10 +4,14 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.PushbackInputStream
+import java.text.ParsePosition
 import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.DateTimeException
+import java.time.LocalDateTime
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.time.format.ResolverStyle
 import java.util.Locale
-import java.util.TimeZone
 import java.util.zip.GZIPInputStream
 import javax.xml.parsers.SAXParserFactory
 import kotlinx.coroutines.Dispatchers
@@ -20,51 +24,9 @@ import okhttp3.Request
 import org.xml.sax.Attributes
 import org.xml.sax.helpers.DefaultHandler
 import com.shadow.media.model.LiveProgram
-import com.shadow.media.model.ExternalMediaEntry
 
 interface LiveGuideRepository {
     suspend fun load(sourceId: String, url: String, allowInsecureHttp: Boolean): List<LiveProgram>
-}
-
-object CatchupUrlResolver {
-    fun resolve(entry: ExternalMediaEntry, program: LiveProgram): ExternalMediaEntry? {
-        val template = entry.catchupSource?.trim()?.takeIf(String::isNotEmpty) ?: return null
-        val startSeconds = program.startEpochMs / 1_000
-        val endSeconds = program.endEpochMs / 1_000
-        val durationSeconds = (endSeconds - startSeconds).coerceAtLeast(1)
-        val formatter = SimpleDateFormat("yyyy-MM-dd:HH-mm-ss", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }
-        val compact = formatter.format(Date(program.startEpochMs)).split(':')
-        val date = compact.getOrElse(0) { "" }.split('-')
-        val time = compact.getOrElse(1) { "" }.split('-')
-        val replacements = mapOf(
-            "{utc}" to startSeconds.toString(),
-            "{lutc}" to startSeconds.toString(),
-            "{start}" to startSeconds.toString(),
-            "{timestamp}" to startSeconds.toString(),
-            "{utcend}" to endSeconds.toString(),
-            "{end}" to endSeconds.toString(),
-            "{duration}" to durationSeconds.toString(),
-            "{offset}" to "0",
-            "{Y}" to date.getOrElse(0) { "" },
-            "{m}" to date.getOrElse(1) { "" },
-            "{d}" to date.getOrElse(2) { "" },
-            "{H}" to time.getOrElse(0) { "" },
-            "{M}" to time.getOrElse(1) { "" },
-            "{S}" to time.getOrElse(2) { "" },
-        )
-        val resolved = replacements.entries.fold(template) { value, (token, replacement) ->
-            // Calendar placeholders are case-sensitive: {m} is month, {M} is minute.
-            value.replace(token, replacement)
-        }
-        if ('{' in resolved || resolved.toHttpUrlOrNull() == null) return null
-        return entry.copy(
-            id = "${entry.id}:catchup:${program.startEpochMs}",
-            title = "${entry.title} · ${program.title}",
-            url = resolved,
-        )
-    }
 }
 
 class DefaultLiveGuideRepository(
@@ -128,11 +90,33 @@ object XmlTvParser {
             runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
         }
         factory.newSAXParser().parse(input, handler)
-        return handler.programs.sortedBy(LiveProgram::startEpochMs)
+        return handler.schedule()
     }
 
     private class ProgramHandler(private val sourceId: String) : DefaultHandler() {
-        val programs = mutableListOf<LiveProgram>()
+        private val programs = mutableListOf<LiveProgram>()
+        private val now = System.currentTimeMillis()
+        // Different channels often share the same half-hour boundaries.
+        private val dates = object : LinkedHashMap<String, Long>(256, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?) = size > 1024
+        }
+
+        private fun parseTime(value: String): Long? = dates[value] ?: parseXmlTvDate(value)?.also { dates[value] = it }
+
+        fun schedule(): List<LiveProgram> {
+            programs.sortBy(LiveProgram::startEpochMs)
+            if (programs.none { it.endEpochMs == MISSING_STOP }) return programs
+            // XMLTV permits an omitted stop. Use only a nearby boundary on this same channel.
+            val next = mutableMapOf<String, Long>()
+            for (index in programs.indices.reversed()) {
+                val row = programs[index]
+                val end = next.put(row.channelId, row.startEpochMs) ?: continue
+                if (row.endEpochMs == MISSING_STOP && end - row.startEpochMs in 1..MAX_INFERRED_MS &&
+                    end >= now - PAST_WINDOW_MS) programs[index] = row.copy(endEpochMs = end)
+            }
+            return programs.filter { it.endEpochMs != MISSING_STOP }
+        }
+
         private var channelId: String? = null
         private var startMs: Long? = null
         private var endMs: Long? = null
@@ -146,9 +130,10 @@ object XmlTvParser {
         override fun startElement(uri: String?, localName: String?, qName: String, attributes: Attributes) {
             when (qName.lowercase()) {
                 "programme" -> {
-                    channelId = attributes.getValue("channel")?.trim()
-                    startMs = attributes.getValue("start")?.let(::parseXmlTvDate)
-                    endMs = attributes.getValue("stop")?.let(::parseXmlTvDate)
+                    channelId = attributes.getValue("channel")?.trim()?.takeIf(String::isNotEmpty)
+                    startMs = attributes.getValue("start")?.let(::parseTime)
+                    val stop = attributes.getValue("stop")
+                    endMs = if (stop.isNullOrBlank()) MISSING_STOP else parseTime(stop)
                     title = null
                     description = null
                     category = null
@@ -182,9 +167,10 @@ object XmlTvParser {
             val start = startMs ?: return
             val end = endMs ?: return
             val name = title ?: return
-            if (end <= start) return
-            val now = System.currentTimeMillis()
-            if (end < now - PAST_WINDOW_MS || start > now + FUTURE_WINDOW_MS) return
+            if (start > now + FUTURE_WINDOW_MS) return
+            if (end == MISSING_STOP) {
+                if (start < now - PAST_WINDOW_MS - MAX_INFERRED_MS) return
+            } else if (end <= start || end < now - PAST_WINDOW_MS) return
             programs += LiveProgram(
                 sourceId = sourceId,
                 channelId = channel,
@@ -198,21 +184,38 @@ object XmlTvParser {
         }
     }
 
+    private val seconds = DateTimeFormatter.ofPattern("uuuuMMddHHmmss", Locale.ROOT).withResolverStyle(ResolverStyle.STRICT)
+    private val minutes = DateTimeFormatter.ofPattern("uuuuMMddHHmm", Locale.ROOT).withResolverStyle(ResolverStyle.STRICT)
+
     private fun parseXmlTvDate(value: String): Long? {
-        val normalized = value.trim()
-        if (normalized.length < 14) return null
-        val datePart = normalized.take(14)
-        val zone = normalized.drop(14).trim().takeIf(String::isNotEmpty)
-        val formatter = SimpleDateFormat(
-            if (zone == null) "yyyyMMddHHmmss" else "yyyyMMddHHmmss Z",
-            Locale.US,
-        ).apply {
-            isLenient = false
-            timeZone = TimeZone.getTimeZone("UTC")
+        val text = value.trim()
+        val date = text.takeWhile { it in '0'..'9' }
+        val format = when (date.length) {
+            12 -> minutes
+            14 -> seconds
+            else -> return null
         }
-        return runCatching { formatter.parse(listOfNotNull(datePart, zone).joinToString(" "))?.time }.getOrNull()
+        return try {
+            val zone = when (val suffix = text.drop(date.length).trim()) {
+                "", "UTC", "GMT", "Z" -> ZoneOffset.UTC
+                "BST" -> ZoneOffset.ofHours(1)
+                else -> {
+                    if (suffix.first().isLetter()) {
+                        // Retain legacy XMLTV feeds with named zones understood by the platform.
+                        val full = (if (date.length == 12) date + "00" else date) + " " + suffix
+                        val parser = SimpleDateFormat("yyyyMMddHHmmss z", Locale.US).apply { isLenient = false }
+                        val pos = ParsePosition(0)
+                        return parser.parse(full, pos)?.time?.takeIf { pos.index == full.length }
+                    }
+                    ZoneOffset.of(suffix)
+                }
+            }
+            LocalDateTime.parse(date, format).toInstant(zone).toEpochMilli()
+        } catch (_: DateTimeException) { null }
     }
 
+    private const val MISSING_STOP = Long.MIN_VALUE
+    private const val MAX_INFERRED_MS = 12L * 60 * 60 * 1_000
     private const val MAX_PROGRAMS = 100_000
     private const val PAST_WINDOW_MS = 7L * 24 * 60 * 60 * 1_000
     private const val FUTURE_WINDOW_MS = 14L * 24 * 60 * 60 * 1_000

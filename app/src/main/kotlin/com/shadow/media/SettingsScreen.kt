@@ -178,7 +178,7 @@ private fun FeatureId.title(): String = when (this) {
 }
 
 private fun FeatureId.description(): String = when (this) {
-    FeatureId.LIVE_CENTER -> "频道、节目单、回看、提醒与多线路"
+    FeatureId.LIVE_CENTER -> "频道、节目搜索、回看与多线路"
     FeatureId.AGGREGATE_SEARCH -> "跨服务器和外部内容统一检索"
     FeatureId.EXTERNAL_PROVIDERS -> "声明式接口、Stremio 与隔离运行时"
     FeatureId.VIRTUAL_CHANNELS -> "消费 Tunarr 或 ErsatzTV 线性频道"

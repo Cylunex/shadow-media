@@ -115,6 +115,7 @@ data class MainUiState(
     val externalGroup: String? = null,
     val selectedExternalEntry: ExternalMediaEntry? = null,
     val externalAttemptedLines: Set<String> = emptySet(),
+    val externalFromLiveHome: Boolean = false,
     val externalPlayerReturnScreen: Screen = Screen.EXTERNAL_ITEMS,
     val providerDescriptors: List<ProviderDescriptor> = emptyList(),
     val discoverQuery: String = "",
@@ -1505,7 +1506,7 @@ class MainViewModel(
         copy(isInspectingSource = false, errorMessage = message)
     }
 
-    fun openExternalSource(source: ExternalSourceSummary) {
+    fun openExternalSource(source: ExternalSourceSummary, fromLiveHome: Boolean = false) {
         cancelContentRequests()
         val imported = try { externalSourceStore.load(source.id) }
         catch (e: Exception) { showError(e); return }
@@ -1522,6 +1523,7 @@ class MainViewModel(
             copy(
                 screen = Screen.EXTERNAL_ITEMS,
                 selectedExternalSource = source,
+                externalFromLiveHome = fromLiveHome,
                 externalEntries = entries,
                 liveChannels = entries.toLiveChannels(),
                 externalQuery = "",
@@ -1548,9 +1550,11 @@ class MainViewModel(
     }
 
     fun playCatchup(entry: ExternalMediaEntry, program: LiveProgram) {
-        val resolved = CatchupUrlResolver.resolve(entry, program)
+        val source = state.value.selectedExternalSource ?: return
+        if (source.id != entry.sourceId) return
+        val resolved = CatchupUrlResolver.resolve(entry, program, allowInsecureHttp = source.allowInsecureHttp)
         if (resolved == null) {
-            update { copy(errorMessage = "这个频道的回看模板无法解析") }
+            update { copy(errorMessage = "节目已过回看期限或当前线路不支持回看") }
         } else {
             playExternalEntry(resolved)
         }
@@ -1708,7 +1712,7 @@ class MainViewModel(
         }
     }
 
-    fun playExternalEntry(entry: ExternalMediaEntry) = navigate {
+    fun playExternalEntry(entry: ExternalMediaEntry) = navigate(keepGuide = true) {
         copy(
             screen = Screen.EXTERNAL_PLAYER,
             externalPlayerReturnScreen = Screen.EXTERNAL_ITEMS,
@@ -1821,7 +1825,9 @@ class MainViewModel(
     }
 
     fun back() {
-        cancelContentRequests()
+        val current = state.value
+        cancelContentRequests(keepGuide = current.screen == Screen.EXTERNAL_PLAYER &&
+            current.externalPlayerReturnScreen == Screen.EXTERNAL_ITEMS)
         when (state.value.screen) {
             Screen.LOGIN -> if (state.value.savedSessions.isNotEmpty()) showServers()
             Screen.PLAYER -> update {
@@ -1841,7 +1847,8 @@ class MainViewModel(
             Screen.EXTERNAL_ITEMS -> update {
                 liveGuide.clear()
                 copy(
-                    screen = Screen.SOURCES,
+                    screen = if (externalFromLiveHome) Screen.HOME else Screen.SOURCES,
+                    externalFromLiveHome = false,
                     selectedExternalSource = null,
                     externalEntries = emptyList(),
                     liveChannels = emptyList(),
@@ -1966,7 +1973,7 @@ class MainViewModel(
 
     private fun update(transform: MainUiState.() -> MainUiState) = mutableState.update(transform)
 
-    private fun cancelContentRequests() {
+    private fun cancelContentRequests(keepGuide: Boolean = false) {
         navigationVersion++
         resolutionRecovery.ready(); resolutionRetry = null
         feedPagination = null
@@ -1974,12 +1981,12 @@ class MainViewModel(
         unifiedPageRequest++
         contentRequest?.cancel()
         playbackRequest?.cancel()
-        liveGuide.cancel()
+        if (!keepGuide) liveGuide.cancel()
         update { copy(isLoading = false, isLoadingMore = false, handoffPlaybackToken = null, cachedPlaybackEntry = null) }
     }
 
-    private fun navigate(transform: MainUiState.() -> MainUiState) {
-        cancelContentRequests()
+    private fun navigate(keepGuide: Boolean = false, transform: MainUiState.() -> MainUiState) {
+        cancelContentRequests(keepGuide)
         update(transform)
     }
 

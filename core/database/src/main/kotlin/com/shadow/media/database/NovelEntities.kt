@@ -71,5 +71,9 @@ data class NovelReadingStateEntity(
     @Query("SELECT * FROM novel_reading_states WHERE id = :id") fun observe(id: String): Flow<NovelReadingStateEntity?>
     @Query("SELECT * FROM novel_reading_states WHERE scope = :scope AND (localSequence > acknowledgedSequence OR requestJson != '')")
     suspend fun pending(scope: String): List<NovelReadingStateEntity>
+    @Query("""SELECT * FROM novel_reading_states WHERE scope = :scope AND localSequence > 0 AND updatedAt > 0
+        AND (:includeSynced OR localSequence > acknowledgedSequence OR requestJson != '')
+        ORDER BY updatedAt DESC, workId LIMIT :limit""")
+    suspend fun recentReads(scope: String, includeSynced: Boolean, limit: Int): List<NovelReadingStateEntity>
     @Upsert suspend fun putState(value: NovelReadingStateEntity)
 }

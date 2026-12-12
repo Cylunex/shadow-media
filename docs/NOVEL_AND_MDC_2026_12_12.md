@@ -37,25 +37,32 @@
 
 - 书架、历史、书城和作品详情比较云端修订号与本机记录。待同步或存在冲突时优先显示本机位置，点击当前章保留字符锚点。已损坏的待同步章节按原版本与章节重新下载，不采用云端另一章的进度或修订号。离线且缺少对应章节时可以在目录选择本机已有章节。
 - 服务端在当前绑定的目录检查尚未结束时返回 `active_job_id`。再次进入追更动态可点「查看检查结果」查询同一任务，旧服仍可在当前页面保留已取得的任务编号。
-- 书架首次加载前恢复上次排序。离线新读的作品若尚未进入服务端历史，先从离线阅读进入。
+- 书架首次加载前恢复上次排序。书城「最近阅读」将本机和服务端的记录按实际阅读时间合并，同一本书只出现一次，最多显示六本。
+- 「阅读历史」默认视图单列本机仍能打开的待同步作品，最多三十本。服务端不可用或返回缓存时，也补上已同步的本机记录。仅下载、预取、没有实际阅读的书不会出现。切换账号后只查当前账号的章节和位置。
+- 翻页出现同一作品后移除重复的本机卡片。筛选、搜索、其他排序和批量管理沿用服务端列表，页码、总数与选择范围保持一致。
 
 ## 片单和版本选择
 
 - 支持 `playlist_pages_v1` 的服务可以在「我的片单」新建手选片单，从作品详情点「加入片单」勾选或移出。筛选结果旁点「保存为动态片单」，保留搜索、排序、随机种子和筛选条件。
 - 统一账号用户可在「我的片单」填入网页端片单标识，切换时清空已有片单页面数据。切换片单空间不改变登录凭证和播放接力身份。手动连接仍从连接编辑页设置。
 - 成员按每页 48 部读取，可在片单内搜索或切换海报、列表。片单被另一端编辑时，续页冲突会刷新首屏。网络异常保留上一页和重试位置。动态片单的作品变化以刷新后结果为准。
+- 从作品库、演员作品或片单进入详情，可以点左右箭头逐部浏览，点序号预览已加载作品。浏览顺序沿用筛选与随机种子，末项按需取下一页。游标或片单修订过期时保留当前详情，提示返回更新后的列表。
 - 评分同时显示来源满分。在线续播、接力及地址失效重取时指定原版本，旧版服务返回多条线路时仍核对标识。相同标签且无稳定标识的线路在签名变更后可能需要重新选择。单条外挂字幕失败时只移除对应字幕，保留进度和其它轨道。
 
 ## 音乐歌单
 
 - 加入歌曲时可以检索歌单，未找到合适的歌单可直接新建并加入。编辑列表按需读取，保留来源失效的条目，便于单独移除。
 - 同一首歌多次加入时按具体条目移动。支持上移、下移和指定位置。移动区间在一次事务中更新，不必读取全量歌曲或重新写入整张歌单。
+- 点歌单标题旁的搜索图标，可按歌名、艺人或专辑跳转。上下箭头循环定位匹配项，重复歌曲按各自的条目标识高亮，移动时保留原始序号的含义。分页列表的长度和键取自同一快照，避免删除最后一项后读取旧位置。
+- 回归用一个含重复歌曲与已失效来源的 601 项歌单，直接在 Room 驱动的编辑界面搜索、跳至末尾、删除、再将第 40 项移动至第 2 项。测试核对自动刷新后的可见顺序和数据库中的条目标识。
 
 ## 对照项目与验证范围
 
 [Book Tracker](https://github.com/ankile/book-tracker/blob/master/README.md#L55) 的活动日历和连续记录用于组织月度信息。[Marginalia](https://github.com/R0N1n-dev/marginalia/blob/main/README.md#L18) 的搜索和 Markdown 导出提供了手记筛选的参考。[Komikku](https://github.com/komikku-app/komikku/blob/master/README.md#L44-L59) 的来源辨识和书库浏览用于对照追更来源与快捷操作。接口语义以 Shadow 两个配套项目为准。
 
 [Kavita 的智能筛选](https://wiki.kavitareader.com/guides/features/filtering/) 用于对照可随入库自动更新的片单。[Spotify 的片单版本](https://developer.spotify.com/business/documentation/web-api/concepts/playlists) 用于对照并发编辑和版本冲突。[Findroid](https://github.com/jarnedemeulemeester/findroid) 用于对照原生播放和字幕体验。[Symfonium 的歌单交互](https://support.symfonium.app/t/version-5-6-0-released/2291) 用于对照长列表检索。[Android Paging](https://developer.android.com/reference/kotlin/androidx/paging/PagingConfig) 用于核对远距离跳页配置。
+
+本机历史参考 [OpenComic 的阅读时间记录](https://github.com/ollm/OpenComic/blob/abbc0a1b47167be92874bb463e6f3fcb65abe53a/scripts/reading/progress.js#L71-L88) 和 [SumatraPDF 的历史去重](https://github.com/sumatrapdfreader/sumatrapdf/blob/a88bbc00d7f447a959e165368e569cd895e9bc17/src/shared/FileHistory.cpp#L84-L101)。详情切换对照 [Flix 的筛选顺序](https://github.com/FlixLabs/flix_webapp#media-sheet-navigation) 与 [MediaBrowser 的相邻结果预览](https://github.com/fangornsrealm/media-browser#navigate-nearby-files--results)。歌单定位对照 [Audacious 的原序号](https://github.com/audacious-media-player/audacious/blob/master/src/libaudqt/song-window-qt.cc#L143-L178) 及 [MPD 的队列条目标识与窗口查询](https://mpd.readthedocs.io/en/stable/protocol.html#the-queue)。
 
 回归采用本机 JVM、Robolectric、Compose 与隔离的 HTTP 服务。重点覆盖窄屏、分页回退、跨版本进度、书架状态、剧透折叠、追更任务复查、探测字段、投屏返回与无后缀 HLS。未在真实书库、片库、电视或手机上执行写操作、安装或部署。
 

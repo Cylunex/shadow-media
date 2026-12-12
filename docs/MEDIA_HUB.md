@@ -49,6 +49,17 @@ TVBox `#genre#` 分组、相对播放地址，以及播放地址 `|` 后的 User
 - WebView 嗅探；
 - 配置中的解析器、代理、Hosts 或任意脚本。
 
+## 直播节目单与回看
+
+- 从直播首页进入订阅后，按频道、分组或节目名称查找。节目搜索保留当前分组和收藏条件。一个频道有多次播出时，优先提示正在播出或即将播出的场次，也能查看全部日期的匹配结果。
+- 在频道卡片选择线路后，点「节目单」按本地日期浏览。点节目介绍可展开，点「回到当前」返回直播时段。频道卡片与节目单每分钟刷新进度，按开始时间包含、结束时间排除来判定直播状态。播放返回保留节目单搜索与日期。
+- 点刷新按钮可手动同步。按订阅和频道标识隔离节目。某个节目源失败时，其他频道照常更新，失败的频道沿用时间范围内的本机记录。窗口为过去七天至未来十四天，实际内容取决于订阅。
+- XMLTV 支持精确到分钟或秒的时间，省略时区时采用 UTC。对缺失结束时间的节目，只使用同一频道十二小时内的下一档开始时间推算。找不到相邻节目、明确提供的时间损坏或时段无效时跳过该条。
+- 回看只向已结束、仍在所选线路回看期限内且模板可解析的节目开放。支持完整地址、追加查询参数、`shift` 和旧式 `timeshift`。保留已有查询参数，分别计算节目起止、当前时间、时长和偏移。支持 `{duration:60}` 与 `{offset:60}` 等正整数单位换算。兼容历史模板，`{timestamp}` 指节目开始，`${timestamp}` 和 `{lutc}` 指当前时间。
+- 回看不启用远程解析脚本或录制服务。没有回看模板、回看已过期或地址不可用时仍可看节目表。实际可播放性以订阅服务为准。
+
+按天浏览和刷新参考 [LiteTV](https://github.com/hertn/LiteTV)，节目名检索参考 [StreamVault](https://github.com/Davidona/StreamVault-IPTV)，频道与回看入口对照 [IPTVnator](https://github.com/4gray/iptvnator)。时间边界依据 [XMLTV 格式定义](https://github.com/XMLTV/xmltv/blob/master/xmltv.dtd)，模板对照 [Kodi IPTV Simple](https://github.com/kodi-pvr/pvr.iptvsimple#catchup-format-specifiers)。只采用适用于本地订阅的交互和格式约定。
+
 ## 后续 Provider 边界
 
 下一阶段在现有直播 Provider 上继续实现不执行代码的声明式 Provider：

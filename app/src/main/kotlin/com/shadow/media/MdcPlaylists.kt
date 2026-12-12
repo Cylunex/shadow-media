@@ -112,6 +112,7 @@ internal class MdcPlaylistShelf {
             fetch(null)
         }
         currentCoroutineContext().ensureActive()
+        if (old != null && page !== old) return true // Membership was edited while the next page loaded.
         page = fresh
         val current = directory?.find { it.id == id }
         if (current?.revision != fresh.revision || text.isBlank() && current.count != fresh.total) directory = null

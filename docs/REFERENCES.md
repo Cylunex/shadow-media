@@ -1,6 +1,8 @@
 # 参考实现与取舍
 
-跨端续读、追更任务、动态片单、同版本续播与大歌单编辑见[小说与片库体验](NOVEL_AND_MDC_2026_12_12.md)。
+按天节目单、节目搜索、XMLTV 时间与回看模板见[直播节目单与回看](MEDIA_HUB.md#直播节目单与回看)。
+
+跨端续读、本机历史、追更任务、片单连续浏览、同版本续播与歌单查找见[小说与片库体验](NOVEL_AND_MDC_2026_12_12.md)。
 
 第二轮对照了 Just Player、mpv-android、Retro Music、AntennaPod、LNReader 和 Readest 等项目，详见[连续播放、缓存与大歌单](PLAYBACK_AND_CACHE_2026_12_12.md)。
 

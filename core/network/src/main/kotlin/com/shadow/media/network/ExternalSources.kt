@@ -462,9 +462,15 @@ class SafeExternalSourceRepository(
                     pendingGroup = attributes["group-title"]?.trim()?.takeIf(String::isNotEmpty)
                     pendingLogo = attributes["tvg-logo"]?.trim()?.takeIf(String::isNotEmpty)
                     pendingEpgId = attributes["tvg-id"]?.trim()?.takeIf(String::isNotEmpty)
-                    pendingCatchupSource = attributes["catchup-source"]?.trim()?.takeIf(String::isNotEmpty)
-                    pendingCatchupDays = attributes["catchup-days"]?.toIntOrNull()
-                        ?: attributes["timeshift"]?.toIntOrNull()
+                    val shift = attributes["timeshift"]?.trim()?.toIntOrNull()
+                    pendingCatchupDays = attributes["catchup-days"]?.trim()?.toIntOrNull() ?: shift
+                    val template = attributes["catchup-source"]?.trim()?.takeIf(String::isNotEmpty)
+                    pendingCatchupSource = when (attributes["catchup"]?.trim()?.lowercase()) {
+                        "disabled", "none", "off", "0", "resolver" -> null
+                        "shift" -> template ?: "?utc={utc}&lutc={lutc}"
+                        null -> template ?: if (shift != null && shift > 0) "?utc={utc}&lutc={lutc}" else null
+                        else -> template
+                    }
                 }
                 line.contains("#genre#", ignoreCase = true) -> {
                     txtGroup = line.substringBefore(',').trim().takeIf(String::isNotEmpty)

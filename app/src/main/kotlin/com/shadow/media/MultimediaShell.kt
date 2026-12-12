@@ -598,7 +598,7 @@ internal fun MediaModule.catalogKinds(): Set<CatalogKind> = when (this) {
         item { Row(verticalAlignment = Alignment.CenterVertically) { Text("直播", Modifier.weight(1f), style = MaterialTheme.typography.headlineLarge); IconButton(onClick = viewModel::showSources) { Icon(Icons.Rounded.Add, "导入直播订阅") } }; Text("频道、节目单与回看", color = MaterialTheme.colorScheme.onSurfaceVariant) }
         state.externalSourceReadError?.let { item { TextButton(onClick = viewModel::refreshExternalSources) { Text("$it · 重试") } } }
         if (sources.isEmpty() && state.externalSourceReadError == null) item { SourceTile("添加直播订阅", "支持 M3U、TXT 与 XMLTV 节目单", Icons.Rounded.AddLink, viewModel::showSources) }
-        items(sources, key = { it.id }) { source -> SourceTile(source.name, "${source.liveCount} 个直播条目 · 查看频道与节目单", Icons.Rounded.LiveTv) { viewModel.openExternalSource(source) } }
+        items(sources, key = { it.id }) { source -> SourceTile(source.name, "${source.liveCount} 个直播条目 · 查看频道与节目单", Icons.Rounded.LiveTv) { viewModel.openExternalSource(source, fromLiveHome = true) } }
     }
 }
 

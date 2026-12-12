@@ -9,6 +9,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import org.json.JSONObject
 import com.shadow.media.database.*
 import com.shadow.media.model.scopedContentId
@@ -101,6 +102,38 @@ class NovelRepository(private val context: Context, private val library: Library
     }
 
     fun observe(scope: String, workId: String) = dao.observe(stateId(scope, workId))
+
+    /** Only actual reading movements count. Downloaded windows and initial open locators are not history. */
+    suspend fun localHistory(scope: String, includeSynced: Boolean = false, limit: Int = 20): List<JSONObject> {
+        require(limit in 1..50)
+        ProgressWriter.flush()
+        return withContext(Dispatchers.IO) {
+            val books = mutableListOf<JSONObject>()
+            for (state in dao.recentReads(scope, includeSynced, limit * 2)) {
+                ensureActive()
+                try {
+                    val position = JSONObject(state.localPosition)
+                    val version = position.getString("version_id")
+                    val chapter = position.getString("chapter_id")
+                    val previous = position.novelId("asset_id")?.let { dao.publication(it) }
+                    val pub = previous?.takeIf {
+                        it.scope == scope && it.workId == state.workId && it.versionId == version && cache.valid(it)
+                    } ?: cache.chapterWindows(scope, state.workId, version, listOf(chapter))[chapter] ?: continue
+                    val mapping = NovelPublicationMap(JSONObject(pub.mappingJson))
+                    val locator = mapping.locator(position) ?: continue
+                    val asset = library.dao.asset(pub.assetId)?.takeIf { it.providerId == scope } ?: continue
+                    books += JSONObject().put("id", state.workId).put("title", asset.title).put("author", asset.author)
+                        .put("availability", JSONArray().put("cached")).put("last_chapter_title", locator.optString("title"))
+                        .put("progress", position.put("revision", state.revision).put("updated_at", state.updatedAt / 1000.0))
+                        .put("_local_history", true).put("_pending", state.pending)
+                    if (books.size == limit) break
+                } catch (e: CancellationException) { throw e }
+                catch (_: org.json.JSONException) { /* A damaged row should not hide other books. */ }
+                catch (_: IllegalArgumentException) { /* An old, invalid chapter mapping is not a resume target. */ }
+            }
+            books
+        }
+    }
     suspend fun cachedContents(publication: NovelPublicationEntity): List<JSONObject> =
         cache.chapters(publication.scope, publication.workId, publication.versionId)
 

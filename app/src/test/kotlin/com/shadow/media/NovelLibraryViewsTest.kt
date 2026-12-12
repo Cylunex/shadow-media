@@ -41,6 +41,48 @@ class NovelLibraryViewsTest {
         .put("description", "沿着旧日留下的来信，寻找群山背后的灯火。").put("serial_status", "ongoing")
         .put("availability", JSONArray().put("online")).put("update_count", 8).put("progress", JSONObject().put("ratio", .42))
 
+    @Test fun localRecentMergesByReadTimeWithoutDuplicatingBooksOrChangingServerRows() {
+        fun entry(id: String, time: Long) = book(id, "作品$id").apply { getJSONObject("progress").put("updated_at", time) }
+        val remote = (1..7).map { entry("r$it", 100L - it) }
+        val local = listOf(entry("r4", 120), entry("offline", 102))
+        val shown = novelRecentWithLocal(remote, local)
+        assertEquals(listOf("r4", "offline", "r1", "r2", "r3", "r5"), shown.map { it.getString("id") })
+        assertSame(remote[3], shown.first())
+        assertEquals(96L, remote[3].getJSONObject("progress").getLong("updated_at"))
+        val query = NovelQuery(view = "history")
+        assertEquals(listOf(local.last()), novelHistoryExtras(query, remote, local))
+        assertTrue(novelHistoryExtras(query.copy(group = "其他"), remote, local).isEmpty())
+        assertTrue(novelHistoryExtras(query.copy(q = "检索"), remote, local).isEmpty())
+        assertTrue(novelHistoryExtras(query.copy(sort = "title"), remote, local).isEmpty())
+    }
+
+    @Test fun offlineOnlyBookCanResumeWithNoHistoryPageAndDisappearsFromExtrasWhenPagedIn() {
+        val local = book("local", "离线新书").put("_local_history", true).put("_pending", true)
+        val first = book("remote", "云端首本")
+        var opened = ""
+        var data by mutableStateOf<JSONObject?>(null)
+        var paged = false
+        compose.setContent { ShadowMediaTheme { Surface {
+            NovelWorksPage("history", NovelQuery(view = "history"), "", JSONObject(), data, false, {}, {}, {}, {},
+                onMore = { paged = true }, onWork = {}, onRead = { opened = it }, localHistory = listOf(local))
+        } } }
+        compose.onNodeWithText("本机续读 · 待同步").assertIsDisplayed()
+        compose.onNodeWithText("继续阅读").performClick()
+        assertEquals("local", opened)
+        compose.runOnIdle {
+            data = JSONObject().put("total", 2).put("_has_more", true).put("_next", 1).put("items", JSONArray().put(first))
+        }
+        compose.onNodeWithText("加载更多 · 已显示 1 本").performScrollTo().performClick()
+        assertTrue(paged)
+        assertEquals(1, data!!.getInt("_next"))
+        compose.runOnIdle {
+            data = JSONObject().put("total", 2).put("_has_more", false).put("items", JSONArray().put(first).put(book("local", "离线新书")))
+        }
+        compose.onNodeWithText("本机续读 · 待同步").assertDoesNotExist()
+        compose.onAllNodesWithText("离线新书").assertCountEquals(1)
+        compose.onNodeWithText("加载更多", substring = true).assertDoesNotExist()
+    }
+
     @Test fun recentShelfAndHistoryCardsFollowUnsentAndAcknowledgedPositionsWithoutMixingVersions() {
         val connection = CatalogConnection(name = "示例书库", kind = CatalogKind.OPDS, url = "https://example.com/novel/")
         val scope = novelScope(connection)

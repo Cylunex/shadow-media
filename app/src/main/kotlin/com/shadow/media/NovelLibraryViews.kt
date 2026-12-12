@@ -47,7 +47,11 @@ import org.json.JSONObject
         Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             NovelBookCover(work, Modifier.width(64.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("接着上次读", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                Text(when {
+                    work.optBoolean("_pending") -> "本机续读 · 待同步"
+                    work.optBoolean("_local_history") -> "本机续读"
+                    else -> "接着上次读"
+                }, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
                 Text(work.optString("title"), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onPrimaryContainer)
                 work.titleAtProgress(progress)?.let { Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 val anchor = progress?.optJSONObject("anchor")
@@ -64,20 +68,36 @@ import org.json.JSONObject
                 }
                 FlowRow {
                     Button(enabled = enabled, onClick = onRead, contentPadding = PaddingValues(horizontal = 14.dp)) { Text("继续阅读") }
-                    TextButton(enabled = enabled, onClick = onDetail) { Text("详情") }
+                    if (!work.optBoolean("_local_history")) TextButton(enabled = enabled, onClick = onDetail) { Text("详情") }
                 }
             }
         }
     }
 }
 
+/** Merge only for the small home rail. Server offsets, counts and bulk selection always use the original rows. */
+internal fun novelRecentWithLocal(remote: List<JSONObject>, local: List<JSONObject>): List<JSONObject> {
+    if (local.isEmpty()) return remote.take(6)
+    val byId = remote.associateBy { it.getString("id") }
+    fun time(work: JSONObject) = work.optJSONObject("progress")?.optDouble("updated_at", 0.0) ?: 0.0
+    return (local + remote).sortedByDescending(::time).distinctBy { it.getString("id") }.take(6)
+        .map { byId[it.getString("id")] ?: it }
+}
+
+internal fun novelHistoryExtras(query: NovelQuery, remote: List<JSONObject>, local: List<JSONObject>): List<JSONObject> {
+    if (query.sort !in setOf("recent", "last_read") || query != NovelQuery(view = query.view, sort = query.sort)) return emptyList()
+    val shown = remote.mapTo(mutableSetOf()) { it.getString("id") }
+    return local.filter { shown.add(it.getString("id")) }
+}
+
 @Composable internal fun NovelRecentBooks(
-    recent: List<JSONObject>, enabled: Boolean, onRead: (String) -> Unit, onDetail: (String) -> Unit, onHistory: () -> Unit,
+    recent: List<JSONObject>, enabled: Boolean, onRead: (String) -> Unit, onDetail: (String) -> Unit, onHistory: (() -> Unit)?,
 ) {
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("最近阅读", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-            TextButton(enabled = enabled, onClick = onHistory) { Text("全部历史") }
+            Text(if (onHistory == null) "本机阅读 · ${recent.size} 本" else "最近阅读",
+                Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+            if (onHistory != null) TextButton(enabled = enabled, onClick = onHistory) { Text("全部历史") }
         }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val width = minOf(maxWidth * (if (recent.size > 1) .94f else 1f), 390.dp)
@@ -145,6 +165,7 @@ internal fun novelSortOptions(view: String): List<Pair<String, String>> = buildL
     onMore: () -> Unit, onWork: (String) -> Unit, onRead: (String) -> Unit,
     onUpdates: ((String) -> Unit)? = null,
     onPersonal: ((String) -> Unit)? = null,
+    localHistory: List<JSONObject> = emptyList(),
     onBulk: (suspend (Set<String>, String, String, List<String>) -> Unit)? = null,
 ) {
     var managing by rememberSaveable { mutableStateOf(false) }
@@ -169,6 +190,9 @@ internal fun novelSortOptions(view: String): List<Pair<String, String>> = buildL
     val preferences = LocalContext.current.getSharedPreferences("novel_library_ui", android.content.Context.MODE_PRIVATE)
     var grid by rememberSaveable(query.group) { mutableStateOf(preferences.getBoolean("grid:${query.group}", preferences.getBoolean("grid", true))) }
     val items = remember(data) { data?.novelObjects("items").orEmpty() }
+    val extras = remember(items, localHistory, view, query, managing) {
+        if (view == "history" && !managing) novelHistoryExtras(query, items, localHistory) else emptyList()
+    }
     val total = data?.optInt("total") ?: 0
     LaunchedEffect(managing, items) { if (!managing) names.clear() else items.forEach { names[it.getString("id")] = it.optString("title") } }
     val labels = novelFilterLabels(query, navigation)
@@ -213,7 +237,8 @@ internal fun novelSortOptions(view: String): List<Pair<String, String>> = buildL
                 item { TextButton(enabled = !busy, onClick = { onQuery(NovelQuery(view = query.view, q = query.q, sort = query.sort)) }) { Text("清除筛选") } }
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(if (data == null) { if (busy) "找书中" else "待载入" } else "${total}本", Modifier.weight(1f),
+                Text(if (data == null) { if (busy) "找书中" else if (extras.isNotEmpty()) "本机历史" else "待载入" }
+                    else if (extras.isNotEmpty()) "云端 ${total} 本" else "${total}本", Modifier.weight(1f),
                     maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (onBulk != null) TextButton(contentPadding = PaddingValues(horizontal = 4.dp), enabled = !busy && !applying && !selecting, onClick = { managing = !managing; selected = emptySet() }) { Text(if (managing) "完成管理" else "批量操作") }
                 var sorting by remember { mutableStateOf(false) }
@@ -229,7 +254,10 @@ internal fun novelSortOptions(view: String): List<Pair<String, String>> = buildL
                 IconButton(onClick = { grid = !grid; preferences.edit { putBoolean("grid:${query.group}", grid) } }) { Icon(if (grid) Icons.AutoMirrored.Rounded.ViewList else Icons.Rounded.GridView, if (grid) "切换列表视图" else "切换网格视图") }
             }
         } }
-        if (!busy && data != null && items.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+        if (extras.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+            NovelRecentBooks(extras, !busy, onRead, onWork, onHistory = null)
+        }
+        if (!busy && data != null && items.isEmpty() && extras.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
             Column(Modifier.fillMaxWidth().padding(vertical = 36.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Icon(Icons.AutoMirrored.Rounded.MenuBook, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(if (isShelf && labels.isEmpty() && query.q.isBlank()) "书架等你放进第一本书" else "没有找到符合条件的作品", style = MaterialTheme.typography.titleMedium)

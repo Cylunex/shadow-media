@@ -35,6 +35,27 @@ class XmlTvParserTest {
         assertTrue(programs.single().endEpochMs > programs.single().startEpochMs)
     }
 
+    @Test fun minutePrecisionInfersMissingEndOnlyFromNextSlotOnTheSameChannel() {
+        val start = System.currentTimeMillis() / 60_000 * 60_000
+        val local = SimpleDateFormat("yyyyMMddHHmm", Locale.US).apply { timeZone = TimeZone.getTimeZone("GMT+08:00") }
+        fun at(minutes: Int) = local.format(Date(start + minutes * 60_000L)) + " +08:00"
+        val xml = """
+            <tv>
+              <programme start="${at(30)}" stop="${format(start + 3_600_000)}" channel="a"><title>下一档</title></programme>
+              <programme start="${at(0)}" channel="a"><title>首档</title></programme>
+              <programme start="${at(5)}" channel="b"><title>缺少边界</title></programme>
+              <programme start="${at(6)}" stop="bad" channel="a"><title>损坏时间</title></programme>
+              <programme start="${at(1440)}" channel="b"><title>隔日</title></programme>
+              <programme start="${at(90)}" channel="a"><title>未知末档</title></programme>
+            </tv>
+        """.trimIndent()
+        val rows = XmlTvParser.parse("source", xml.byteInputStream())
+        assertEquals(listOf("首档", "下一档"), rows.map { it.title })
+        assertEquals(start, rows.first().startEpochMs)
+        assertEquals(start + 1_800_000, rows.first().endEpochMs)
+        assertEquals(start + 3_600_000, rows.last().endEpochMs)
+    }
+
     private fun format(epochMs: Long): String = SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US).apply {
         timeZone = TimeZone.getTimeZone("UTC")
     }.format(Date(epochMs))
@@ -45,7 +66,7 @@ class CatchupUrlResolverTest {
         val start = java.time.Instant.parse("2026-09-10T13:27:45Z").toEpochMilli()
         val entry = com.shadow.media.model.ExternalMediaEntry("news", "source", "News", "https://example.com/live", catchupSource = "https://example.com/{Y}/{m}/{d}/{H}/{M}/{S}")
         val program = com.shadow.media.model.LiveProgram("source", "news", "News", startEpochMs = start, endEpochMs = start + 60000)
-        assertEquals("https://example.com/2026/09/10/13/27/45", CatchupUrlResolver.resolve(entry, program)?.url)
+        assertEquals("https://example.com/2026/09/10/13/27/45", CatchupUrlResolver.resolve(entry, program, start + 60_000)?.url)
     }
     @Test
     fun `resolves common timestamp template`() {
@@ -64,7 +85,7 @@ class CatchupUrlResolverTest {
             endEpochMs = 1_700_001_800_000,
         )
 
-        val resolved = CatchupUrlResolver.resolve(entry, program)
+        val resolved = CatchupUrlResolver.resolve(entry, program, program.endEpochMs)
 
         requireNotNull(resolved)
         assertEquals(

@@ -5,7 +5,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
-import androidx.paging.PagingSource
 import androidx.room.Room
 import com.shadow.media.database.*
 import com.shadow.media.ui.theme.ShadowMediaTheme
@@ -63,46 +62,71 @@ class MusicPlaylistSheetsTest {
         }
     }
 
-    @Test fun movingASpecificDuplicateAndRemovingAMissingSongUpdateTheVisibleOrder() {
-        val list = newMusicPlaylist("日常")
+    private fun waitText(label: String) {
+        compose.waitUntil(12_000) {
+            // Paging presents on the main looper, then Compose lays out the new snapshot.
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            compose.mainClock.advanceTimeBy(80)
+            compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    // Paging Compose holds AndroidUiDispatcher.Main for the sandbox lifetime. Run this end-to-end
+    // interaction with its own SDK looper so earlier activity tests cannot leave a paused frame.
+    @Test @Config(sdk = [29])
+    fun findJumpMoveAndRemoveUseTheSameRoomPagerAndKeepDuplicateIdentity() {
+        val list = newMusicPlaylist("旅途")
         val chosen = runBlocking {
-            db.libraryDao().putAsset(LibraryAssetEntity("song", "local", "song", "Alpha", kind = "MUSIC",
-                format = "mp3", addedAt = 1))
-            dao.putTrack(MusicTrackEntity("song", artist = "Singer"))
-            dao.putPlaylist(list)
-            dao.append(list.id, listOf("song", "missing", "song"))
-            dao.entries(list.id).last().entryId
-        }
-        // Drive the editor from real Room pages independently of Paging's presentation dispatcher.
-        fun page() = runBlocking {
-            val source = dao.playlistEditor(list.id)
-            try {
-                (source.load(PagingSource.LoadParams.Refresh(0, 50, true)) as PagingSource.LoadResult.Page).data
-            } finally { source.invalidate() }
-        }
-        var rows by mutableStateOf(page())
-        compose.setContent {
-            ShadowMediaTheme {
-                val current = rows
-                MusicPlaylistEditorContent(list, dao, {}, {}, current.size,
-                    rowKey = { current[it].entryId }, rowAt = { current[it] },
-                    loading = false, failed = false, retry = {})
+            for ((id, name) in listOf("song" to "Alpha", "last" to "远方")) {
+                db.libraryDao().putAsset(LibraryAssetEntity(id, "local", id, name, kind = "MUSIC",
+                    format = "mp3", addedAt = 1))
+                dao.putTrack(MusicTrackEntity(id, artist = if (id == "song") "Singer" else "示例"))
             }
+            dao.putPlaylist(list)
+            dao.append(list.id, listOf("song") + List(38) { "missing" } + "song" + List(560) { "missing" } + "last")
+            dao.entries(list.id)[39].entryId
         }
-        compose.onNodeWithText("2 · 来源条目已移除").assertExists()
-        compose.onNodeWithContentDescription("第 3 项操作").performClick()
+        compose.setContent { ShadowMediaTheme { MusicPlaylistEditor(list, dao, {}, {}) } }
+        waitText("共 601 项")
+        compose.onNodeWithContentDescription("在歌单中查找").performClick()
+        compose.onNode(hasSetTextAction()).performTextInput("Singer")
+        waitText("第 1 项 · 1 / 2")
+        compose.onNodeWithContentDescription("上一个匹配项").performClick()
+        waitText("第 40 项 · 2 / 2")
+        compose.onNodeWithText("40 · Alpha").assertIsDisplayed()
+        compose.onNodeWithContentDescription("下一个匹配项").performClick()
+        waitText("第 1 项 · 1 / 2")
+        compose.onNodeWithText("1 · Alpha").assertIsDisplayed()
+        compose.onNode(hasSetTextAction()).performTextReplacement("No match")
+        waitText("未找到匹配的歌曲")
+        compose.onNodeWithContentDescription("上一个匹配项").assertIsNotEnabled()
+
+        // Jump outside the 250-item paging window and delete the last item. Keeping live keys
+        // alongside a stale count used to throw when Compose looked up index 600 after removal.
+        compose.onNode(hasSetTextAction()).performTextReplacement("远方")
+        waitText("601 · 远方")
+        compose.onNodeWithText("601 · 远方").assertIsDisplayed()
+        compose.onNodeWithContentDescription("第 601 项操作").performClick()
+        compose.onNodeWithText("从歌单移除").performClick()
+        waitText("共 600 项")
+        compose.onNodeWithText("601 · 远方").assertDoesNotExist()
+
+        compose.onNodeWithContentDescription("在歌单中查找").performClick()
+        compose.onNode(hasSetTextAction()).performTextInput("Alpha")
+        waitText("第 1 项 · 1 / 2")
+        compose.onNodeWithContentDescription("下一个匹配项").performClick()
+        waitText("40 · Alpha")
+        compose.onNodeWithContentDescription("第 40 项操作").performClick()
         compose.onNodeWithText("移动到指定位置").performClick()
-        compose.onNode(hasSetTextAction()).performTextInput("2")
+        compose.onAllNodes(hasSetTextAction()).onLast().performTextInput("2")
         compose.onNodeWithText("移动").performClick()
-        compose.waitUntil(10_000) { runBlocking { dao.entries(list.id)[1].entryId == chosen } }
-        rows = page()
-        compose.onNodeWithText("3 · 来源条目已移除").assertExists()
+        waitText("2 · Alpha")
+        compose.onNodeWithText("2 · Alpha").assertIsDisplayed()
         assertEquals(chosen, runBlocking { dao.entries(list.id)[1].entryId })
+        compose.onNodeWithText("3 · 来源条目已移除").assertIsDisplayed()
         compose.onNodeWithContentDescription("第 3 项操作").performClick()
         compose.onNodeWithText("从歌单移除").performClick()
-        compose.waitUntil(10_000) { runBlocking { dao.entries(list.id).size == 2 } }
-        rows = page()
-        compose.onNodeWithText("共 2 项").assertExists()
-        assertEquals(chosen, runBlocking { dao.entries(list.id).last().entryId })
+        waitText("共 599 项")
+        assertEquals(chosen, runBlocking { dao.entries(list.id)[1].entryId })
     }
 }

@@ -85,17 +85,36 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
     var recentBooks by remember(connection?.id) { mutableStateOf(emptyList<JSONObject>()) }
     var recentLists by remember(connection?.id) { mutableStateOf(emptyList<JSONObject>()) }
     var homeRefresh by remember(connection?.id) { mutableIntStateOf(0) }
+    var homeHistoryUnavailable by remember(connection?.id) { mutableStateOf(false) }
+    var historyRefresh by remember(connection?.id) { mutableIntStateOf(0) }
+    val showingHistory = route.kind == "works" && route.id == "history"
+    var localRecent by remember(connection?.id, route) { mutableStateOf(emptyList<JSONObject>()) }
+    val includeSynced = LibraryResources.offlineOnly || (route.kind == "home" && homeHistoryUnavailable) ||
+        (showingHistory && (data?.has("_cached_at") == true || (data == null && error != null)))
+    LaunchedEffect(connection?.id, route, historyRefresh, includeSynced) {
+        val c = connection ?: return@LaunchedEffect
+        if (route.kind != "home" && !showingHistory) return@LaunchedEffect
+        try {
+            val books = repository.localHistory(novelScope(c), includeSynced, limit = if (showingHistory) 30 else 6)
+            ensureActive()
+            if (connection?.id == c.id) localRecent = books
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { /* The server list remains usable if local storage is unavailable. */ }
+    }
+    val homeRecent = remember(recentBooks, localRecent) { novelRecentWithLocal(recentBooks, localRecent) }
     // Personal rows load independently. A slow or unavailable recommendation feed must not hide history.
     LaunchedEffect(connection?.id, homeRefresh) {
         val c = connection ?: return@LaunchedEffect
         if (homeRefresh == 0) return@LaunchedEffect
         suspend fun rows(path: String, parameters: List<Pair<String, String>>, apply: (List<JSONObject>) -> Unit) {
             try {
-                val items = repository.get(c, listOf(path), parameters).novelObjects("items")
+                val response = repository.get(c, listOf(path), parameters)
+                val items = response.novelObjects("items")
                 ensureActive()
+                if (path == "works") homeHistoryUnavailable = response.has("_cached_at")
                 apply(items.distinctBy { it.getString("id") })
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { /* Retain the previous section until the next refresh. */ }
+            catch (_: Exception) { if (path == "works") homeHistoryUnavailable = true }
         }
         launch { rows("works", listOf("view" to "history", "limit" to "6")) { recentBooks = it.filter(::novelCanRead) } }
         launch { rows("booklists", listOf("limit" to "3")) { recentLists = it } }
@@ -146,6 +165,7 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
     }
     suspend fun load(next: Boolean = false) {
         val c = connection ?: return
+        if (!next && (route.kind == "home" || showingHistory)) historyRefresh++
         if (route.kind == "works" && route.id == "shelf") {
             val restored = displayPreferences.restore(c.id, route.id, query)
             if (restored != query) { query = restored; data = null; return }
@@ -280,6 +300,7 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME && connection != null) {
             if (initialResume) { initialResume = false; return@LifecycleEventObserver }
             NovelRepository.schedule(context)
+            if (showingHistory && offset != 0) historyRefresh++
             if (!busy && (route.kind in setOf("work", "home", "offline") ||
                 route.kind == "works" && offset == 0 && route.id in setOf("shelf", "history"))) execute { load() }
         } }
@@ -433,7 +454,7 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
                     onSearch = { search = it }, onSubmit = { rememberSearch(search); if (query.q != search.trim()) { query = query.copy(q = search.trim()); data = null } else execute { load() } },
                     onQuery = ::updateQuery, onFilter = { filter = true }, onMore = { execute { load(true) } },
                     onWork = { navigate(NovelRoute("work", it)) }, onRead = { open(it) },
-                    onPersonal = { navigate(NovelRoute(it)) },
+                    onPersonal = { navigate(NovelRoute(it)) }, localHistory = localRecent,
                     onUpdates = { work -> execute {
                         val summary = repository.get(c, listOf("works", work, "reading-summary"))
                         val unread = summary.opt("unread_chapters")?.takeUnless { it == JSONObject.NULL }
@@ -481,8 +502,8 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
                         item { TextButton(enabled = !busy, onClick = { navigate(NovelRoute("works", "city"), NovelQuery()) }) { Text("管理作品") } }
                         item { TextButton(enabled = !busy, onClick = { navigate(NovelRoute("works", "trash"), NovelQuery()) }) { Text("已删除") } }
                     } }
-                    if (recentBooks.isNotEmpty()) item(key = "recent") {
-                        NovelRecentBooks(recentBooks, !busy, onRead = { open(it) }, onDetail = { navigate(NovelRoute("work", it)) },
+                    if (homeRecent.isNotEmpty()) item(key = "recent") {
+                        NovelRecentBooks(homeRecent, !busy, onRead = { open(it) }, onDetail = { navigate(NovelRoute("work", it)) },
                             onHistory = { navigate(NovelRoute("works", "history"), NovelQuery()) })
                     }
                     item(key = "personal") { NovelPersonalLinks(!busy) { navigate(NovelRoute(it)) } }

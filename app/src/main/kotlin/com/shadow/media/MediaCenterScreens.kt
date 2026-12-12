@@ -48,7 +48,8 @@ import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -96,9 +97,6 @@ import androidx.compose.ui.text.input.ImeAction
 import java.io.IOException
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
@@ -1000,28 +998,40 @@ private fun ExternalSourceCard(
 @Composable
 internal fun ExternalItemsScreen(state: MainUiState, viewModel: MainViewModel) {
     val guide = viewModel.liveGuide.state.collectAsStateWithLifecycle().value
-    BackHandler(onBack = viewModel::back)
     val source = state.selectedExternalSource
+    val now by rememberGuideTime()
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    var scheduleId by rememberSaveable(source?.id) { mutableStateOf<String?>(null) }
+    var programQuery by rememberSaveable(source?.id) { mutableStateOf("") }
+    val schedule = scheduleId?.let { id -> state.externalEntries.find { it.id == id } }
+    BackHandler { if (schedule != null) scheduleId = null else viewModel.back() }
     var catalogs by remember(source?.id) { mutableStateOf<List<MediaProvider>?>(null) }
     LaunchedEffect(source) {
         try { catalogs = source?.let { viewModel.externalCatalogs(it.id) }.orEmpty() }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { catalogs = emptyList() }
     }
+    if (schedule != null) {
+        LiveSchedule(schedule, guide.livePrograms[schedule.epgId].orEmpty(), programQuery, now,
+            source?.allowInsecureHttp == true, { scheduleId = null }, viewModel::playExternalEntry, viewModel::playCatchup)
+        return
+    }
+    val query = state.externalQuery.trim()
+    val hits = rememberGuideMatches(guide.livePrograms, query, now)
     val groups = remember(state.liveChannels) {
         state.liveChannels.mapNotNull(LiveChannel::group).distinct().sorted()
     }
     val favoritePrefix = "external:${source?.id}:"
     val filteredChannels = remember(
         state.liveChannels,
-        state.externalQuery,
+        query, hits, favoritePrefix,
         state.externalGroup,
         guide.liveFavoriteKeys,
     ) {
         state.liveChannels.filter { channel ->
-            val matchesQuery = state.externalQuery.isBlank() ||
-                channel.title.contains(state.externalQuery, true) ||
-                channel.group.orEmpty().contains(state.externalQuery, true)
+            val matchesQuery = query.isBlank() ||
+                channel.title.contains(query, true) || channel.group.orEmpty().contains(query, true) ||
+                hits?.get(channel.epgId) != null
             val matchesGroup = when (state.externalGroup) {
                 null -> true
                 LIVE_FAVORITES_FILTER -> "$favoritePrefix${channel.id}" in guide.liveFavoriteKeys
@@ -1031,6 +1041,7 @@ internal fun ExternalItemsScreen(state: MainUiState, viewModel: MainViewModel) {
         }
     }
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding(),
         contentPadding = PaddingValues(bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1040,7 +1051,7 @@ internal fun ExternalItemsScreen(state: MainUiState, viewModel: MainViewModel) {
                 title = source?.name ?: "直播中心",
                 subtitle = if (state.liveChannels.isEmpty()) "" else
                     "${state.liveChannels.size} 个频道 · ${state.externalEntries.size} 条线路",
-                actionLabel = "返回影视仓",
+                actionLabel = if (state.externalFromLiveHome) "返回直播" else "返回影视仓",
                 onAction = viewModel::back,
             )
         }
@@ -1058,8 +1069,11 @@ internal fun ExternalItemsScreen(state: MainUiState, viewModel: MainViewModel) {
                     onValueChange = viewModel::updateExternalQuery,
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    label = { Text("搜索频道") },
+                    label = { Text(if (guide.livePrograms.isEmpty()) "搜索频道" else "搜索频道或节目") },
                     leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                    trailingIcon = { if (state.externalQuery.isNotEmpty()) IconButton(onClick = {
+                        viewModel.updateExternalQuery("")
+                    }) { Icon(Icons.Rounded.Close, "清空频道搜索") } },
                 )
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     item {
@@ -1088,31 +1102,17 @@ internal fun ExternalItemsScreen(state: MainUiState, viewModel: MainViewModel) {
             }
         }
         item {
-            Card(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                ),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        if (guide.isLoadingGuide) Icons.Rounded.LiveTv else Icons.Rounded.Security,
-                        null,
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
-                    Text(
-                        guide.liveGuideMessage ?: if (guide.isLoadingGuide) "正在同步 XMLTV 节目单"
-                        else "独立网络沙箱播放，不携带 Emby 凭据",
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
+            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(if (guide.isLoadingGuide) "正在更新节目单" else guide.liveGuideMessage.orEmpty(),
+                    Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall)
+                if (source != null && state.externalEntries.any { !it.epgUrl.isNullOrBlank() && it.epgId != null }) {
+                    IconButton(onClick = { viewModel.liveGuide.load(source, state.externalEntries) },
+                        enabled = !guide.isLoadingGuide) { Icon(Icons.Rounded.Refresh, "刷新节目单") }
                 }
             }
+            if (guide.isLoadingGuide || hits == null) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 20.dp))
         }
         }
         if (state.externalEntries.isEmpty() && catalogs?.isEmpty() == true) {
@@ -1129,7 +1129,7 @@ internal fun ExternalItemsScreen(state: MainUiState, viewModel: MainViewModel) {
                 )
             }
         }
-        if (state.liveChannels.isNotEmpty() && filteredChannels.isEmpty()) {
+        if (state.liveChannels.isNotEmpty() && hits != null && filteredChannels.isEmpty()) {
             item { EmptyStatePanel("没有符合当前筛选条件的频道", Modifier.padding(horizontal = 20.dp)) }
         }
         items(filteredChannels, key = LiveChannel::id) { channel ->
@@ -1138,6 +1138,13 @@ internal fun ExternalItemsScreen(state: MainUiState, viewModel: MainViewModel) {
             LiveChannelCard(
                 channel = channel,
                 programs = programs,
+                now = now,
+                allowHttp = source?.allowInsecureHttp == true,
+                match = hits?.get(channel.epgId),
+                onSchedule = { stream, search ->
+                    programQuery = if (search) query else ""
+                    scheduleId = stream.id
+                },
                 favorite = stableKey in guide.liveFavoriteKeys,
                 onPlay = viewModel::playExternalEntry,
                 lineDescription = viewModel::liveLineDescription,
@@ -1200,21 +1207,28 @@ private fun ImportedVodCatalog(providers: List<MediaProvider>, viewModel: MainVi
 }
 
 @Composable
-private fun LiveChannelCard(
+internal fun LiveChannelCard(
     channel: LiveChannel,
     programs: List<LiveProgram>,
+    now: Long,
+    allowHttp: Boolean,
+    match: LiveProgram?,
+    onSchedule: (ExternalMediaEntry, Boolean) -> Unit,
     favorite: Boolean,
     onPlay: (ExternalMediaEntry) -> Unit,
     lineDescription: (ExternalMediaEntry) -> String,
     onFavorite: () -> Unit,
     onCatchup: (ExternalMediaEntry, LiveProgram) -> Unit,
 ) {
-    var selectedStream by remember(channel.id, channel.streams.size) { mutableIntStateOf(0) }
+    var selectedStream by rememberSaveable(channel.id, channel.streams.size) { mutableIntStateOf(0) }
     val stream = channel.streams.getOrElse(selectedStream) { channel.streams.first() }
-    val now = System.currentTimeMillis()
-    val current = programs.firstOrNull { now in it.startEpochMs until it.endEpochMs }
+    val current = programs.firstOrNull { it.onAir(now) }
     val next = programs.firstOrNull { it.startEpochMs >= (current?.endEpochMs ?: now) }
-    val catchup = programs.filter { it.endEpochMs <= now }.takeLast(3)
+    val catchup = remember(programs, now, stream, allowHttp) {
+        if (stream.catchupSource.isNullOrBlank()) emptyList() else programs.asReversed().asSequence()
+            .filter { it.endEpochMs <= now }.take(3)
+            .filter { com.shadow.media.network.CatchupUrlResolver.resolve(stream, it, now, allowHttp) != null }.toList()
+    }
     Card(
         onClick = { onPlay(stream) },
         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).shadowTvFocus(),
@@ -1295,8 +1309,22 @@ private fun LiveChannelCard(
                     }
                 }
             }
-            if (stream.catchupSource != null && catchup.isNotEmpty()) {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (programs.isNotEmpty()) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(if (match != null) "匹配 · ${match.title.withoutEmoji()}" else
+                        current?.let { "还剩 ${(it.endEpochMs - now + 59_999) / 60_000} 分钟" } ?: "${programs.size} 个节目",
+                        Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.labelLarge)
+                    OutlinedButton(onClick = { onSchedule(stream, match != null) }) {
+                        Text(if (match != null) "查看匹配" else "节目单")
+                    }
+                }
+            }
+            if (catchup.isNotEmpty()) {
+                val replayRow = androidx.compose.runtime.key(stream.id, catchup.first().startEpochMs) {
+                    androidx.compose.foundation.lazy.rememberLazyListState()
+                }
+                LazyRow(state = replayRow, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(catchup, key = { it.startEpochMs }) { program ->
                         FilledTonalButton(onClick = { onCatchup(stream, program) }) {
                             Icon(Icons.Rounded.History, null, Modifier.size(18.dp))
@@ -1309,9 +1337,6 @@ private fun LiveChannelCard(
         }
     }
 }
-
-private fun formatLiveTime(epochMs: Long): String =
-    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(epochMs))
 
 private const val LIVE_FAVORITES_FILTER = "__favorites__"
 

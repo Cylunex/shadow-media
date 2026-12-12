@@ -3,6 +3,7 @@ package com.shadow.media
 import androidx.paging.PagingSource
 import androidx.room.Room
 import com.shadow.media.database.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.*
 import org.junit.Assert.*
@@ -130,5 +131,21 @@ class MusicPlaylistTest {
         assertEquals(visible, dao.entries("mix").map { it.entryId })
         assertEquals("收藏", dao.playlist("other")?.title)
         assertEquals(listOf("b"), dao.entries("other").map { it.assetId })
+    }
+
+    @Test fun editorSearchCountsEveryDuplicateButUsesTheAbsolutePositionAcrossGaps() = runBlocking {
+        val original = dao.entries("mix")
+        dao.createWithSong(newMusicPlaylist("Other"), "a")
+        dao.putTrack(MusicTrackEntity("b", album = "夏日精选"))
+        suspend fun find(term: String, offset: Int = 0) = dao.playlistMatch("mix", term, offset).first()
+        assertEquals(MusicPlaylistMatch(original[0].entryId, 0, 2), find("%_"))
+        assertEquals(MusicPlaylistMatch(original[3].entryId, 3, 2), find("aLPHa", 1))
+        assertEquals(MusicPlaylistMatch(original[2].entryId, 2, 1), find("夏日"))
+        assertNull(find("Alpha", 2))
+        assertNull(find("missing"))
+        dao.deleteEntry(original[1].entryId)
+        assertEquals(MusicPlaylistMatch(original[3].entryId, 2, 2), find("live", 1))
+        dao.append("mix", List(2_001) { "a" } + "b")
+        assertEquals(MusicPlaylistMatch(dao.entries("mix").last().entryId, 2_004, 2), find("Blue", 1))
     }
 }

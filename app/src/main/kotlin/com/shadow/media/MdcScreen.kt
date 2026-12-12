@@ -129,8 +129,8 @@ private fun MdcCatalogState.Browse(
                 if (requestedWork != null) {
                     val work = p.detail(com.shadow.media.model.MediaKey(p.descriptor.id, requestedWork)).item
                     ensureActive()
-                    val card = rows.firstOrNull { it.key == work.key }
-                        ?: playlistShelf.page?.rows?.firstOrNull { it.key == work.key }
+                    val cards = if (requestedMode == "playlists") playlistShelf.page?.rows.orEmpty() else rows
+                    val card = cards.firstOrNull { it.key == work.key }
                     detail = work.copy(year = work.year ?: card?.year, rating = work.rating ?: card?.rating,
                         ratingMax = if (work.rating == null) card?.ratingMax else work.ratingMax)
                 } else if (requestedMode == "works") loadWorks(p, search, next)
@@ -207,8 +207,48 @@ private fun MdcCatalogState.Browse(
         }
     }
     val layoutToggle = mode == "works" || mode == "playlists" && selectedPlaylist.isNotBlank() && modernLists
+    val detailList = if (mode == "playlists") MdcListQuery(selectedPlaylist,
+        if (modernLists) memberText.trim() else "", modernLists) else null
+    val window = remember(provider, workId, search, loadedQuery, rows, total, cursor, detailList, playlistShelf.page) {
+        val id = workId ?: return@remember null
+        val key = com.shadow.media.model.MediaKey(provider?.descriptor?.id ?: return@remember null, id)
+        workWindow(key, search, playlistShelf, detailList)
+    }
+    fun showWork(source: MdcWorkWindow, index: Int) {
+        if (workId != source.current.itemId) return
+        val target = source.items.getOrNull(index) ?: return
+        detail = null
+        error = null
+        workId = target.key.itemId
+        // The library and playlist grids each have one full-width header before the works.
+        libraryScroll.requestScrollToItem(index + 1)
+    }
+    fun nextPage(source: MdcWorkWindow) {
+        val p = (if (detailList == null) provider else playlistProvider) ?: return
+        if (busy || job?.isActive == true || workId != source.current.itemId) return
+        job = scope.launch {
+            busy = true
+            error = null
+            try {
+                val updated = extendWorkWindow(p, source, search, playlistShelf, detailList)
+                ensureActive()
+                if (updated == null) {
+                    libraryScroll.requestScrollToItem(0)
+                    error = "列表已变更，请返回查看"
+                } else if (updated.index < updated.items.lastIndex) showWork(updated, updated.index + 1)
+                else error = if (updated.more) "本页没有新作品，可继续查看下一页" else "已是最后一部作品"
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { error = "下一页读取失败，请重试下一部" }
+            finally { busy = false }
+        }
+    }
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
-        TopAppBar(title = { Text(detail?.title ?: connection?.takeUnless { it.isSharedMdc() }?.name ?: "Shadow MDC", maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
+        TopAppBar(title = {
+            if (window != null && (window.items.size > 1 || window.more)) {
+                MdcWorkNavigation(window, loader, busy, more = { nextPage(window) }) { showWork(window, it) }
+            } else Text(detail?.title ?: connection?.takeUnless { it.isSharedMdc() }?.name ?: "Shadow MDC",
+                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        },
             navigationIcon = { TextButton(onClick = ::back) { Text("返回") } },
             actions = { if (connection == null) TextButton(onClick = {
                 editingConnection = null; name = ""; url = ""; token = ""; preferenceSpace = ""; includeInSearch = false; allowHttp = false; editor = true
