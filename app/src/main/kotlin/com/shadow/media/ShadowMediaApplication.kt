@@ -211,10 +211,11 @@ class AppContainer(private val application: Application) {
     }
 
     fun recordExternalHistory(entry: ExternalMediaEntry, positionMs: Long, durationMs: Long?, fromCast: Boolean = false) {
-        deviceHandoff.observe(entry.sourceId, entry.id, entry.title, positionMs)
+        // Capture before switching dispatchers. The page may release its return position on disposal.
+        val progress = castPlayback.returnPositions.externalProgress(entry, positionMs, durationMs, fromCast)
+        deviceHandoff.observe(entry.sourceId, entry.id, entry.title, progress.positionMs)
         applicationScope.launch {
             val key = externalHistoryKey(entry.sourceId, entry.id, cached = entry.url.startsWith("shadow-cached:"))
-            val effectivePosition = (if (fromCast) null else castPlayback.returnedPosition(key.providerId, key.itemId)) ?: positionMs
             localMediaState.recordHistory(
                 MediaHistoryEntity(
                     stableKey = key.stableId,
@@ -223,9 +224,9 @@ class AppContainer(private val application: Application) {
                     title = entry.title,
                     subtitle = entry.group,
                     posterUrl = entry.logoUrl,
-                    positionMs = effectivePosition,
-                    durationMs = durationMs,
-                    completed = durationMs?.let { it > 0 && effectivePosition >= it * 0.92 } ?: false,
+                    positionMs = progress.positionMs,
+                    durationMs = progress.durationMs,
+                    completed = progress.durationMs?.let { it > 0 && progress.positionMs >= it * 0.92 } ?: false,
                     lastPlayedAtEpochMs = System.currentTimeMillis(),
                 )
             )
@@ -238,6 +239,13 @@ class AppContainer(private val application: Application) {
             preferences.edit { putString("device_id", it) }
         }
     }
+}
+
+internal fun CastReturnPositions.externalProgress(
+    entry: ExternalMediaEntry, positionMs: Long, durationMs: Long?, fromCast: Boolean,
+): CastProgress {
+    val remote = if (fromCast) null else get(entry.castKey)
+    return CastProgress(remote?.positionMs ?: positionMs, remote?.durationMs ?: durationMs)
 }
 
 /** Shared with resume so historical external-provider keys remain usable after an update. */

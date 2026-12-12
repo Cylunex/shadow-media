@@ -6,6 +6,8 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import androidx.work.Configuration
+import androidx.work.WorkManager
 import com.shadow.media.library.LibraryRepository
 import com.shadow.media.library.LibraryResources
 import com.shadow.media.library.NovelRepository
@@ -86,6 +88,8 @@ class NativeReaderWarmedJumpTest {
 
     @Test fun offlineWindowTurnUsesPreparedTextAndKeepsTheLatestTypographyAndProgress() = runBlocking {
         val context = RuntimeEnvironment.getApplication()
+        // Stopping a Novel reader schedules progress sync, even with an offline chapter window.
+        if (!WorkManager.isInitialized()) WorkManager.initialize(context, Configuration.Builder().build())
         val library = LibraryRepository(context)
         val novel = NovelRepository(context, library)
         val previousOffline = LibraryResources.offlineOnly

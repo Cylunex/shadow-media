@@ -1,5 +1,7 @@
 # Shadow Novel 原生接入
 
+追更、日历回看、手记、片库组合筛选与同版本续播见[小说与片库体验](NOVEL_AND_MDC_2026_12_12.md)。
+
 2026-10-23：新增在线选源搜索、发现、收录前原生详情、书源/书架管理、订阅与文件入口，详见 [最新客户端适配](NOVEL_CLIENT_ADAPTATION_2026_10_23.md)。
 
 2026-10-28：对照 Legado、Readest、Anx Reader 改善部分搜索结果的使用、停止与弱网续接、来源筛选，见 [搜源与换源交互优化](NOVEL_SOURCE_INTERACTIONS_2026_10_28.md)。
@@ -88,7 +90,7 @@ Room `novel_reading_states` 按连接/作品保存已知 revision、最新本地
 - 对隔离 Novel 实例的 5 部真实作品逐一下载 3 节点窗口，经过 Media 安全处理后验证章节 ID/路径/manifest 一致，且未修改服务端进度；另执行真实阅读包安装，验证书名/作者、Room 绑定、初始位置无待同步写、窗口末页不标整书完成。真实书目和 EPUB 未加入仓库。
 - `ruby scripts/verify-library-migration.rb 9` 验证生产 9→10 迁移与新建 schema 的列、索引、外键一致，历史数据保留。MigrationTestHelper 全版本迁移测试已更新并编译。
 
-可选实时测试读取环境变量 `NOVEL_VALIDATION_URL`，仅应指向隔离测试实例；不设置时两项实时用例跳过。常规 MockWebServer 测试不依赖外部服务。
+可选实时测试读取 `NOVEL_VALIDATION_URL`、`NOVEL_VALIDATION_TARGETS` 和 `NOVEL_VALIDATION_PACKAGES`，缺少输入时跳过相应用例。仅使用隔离测试实例。常规 MockWebServer 测试不依赖外部服务。可用[隔离联调脚本](NOVEL_AND_MDC_2026_12_12.md#隔离联调)自动准备输入。
 
 尚未进行设备验证：本机无连接 Android 设备。Readium 真实触屏翻页/字体排版、后台进程终止与重启、WorkManager 在真实网络切换下的调度、真实认证、两台设备的端到端冲突选择和数据库全版本设备迁移仍需真机验收。未部署、未打包、未签名或安装 APK。
 

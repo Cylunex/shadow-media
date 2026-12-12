@@ -19,6 +19,35 @@ class NovelToolsContractTest {
         try { block(s) } finally { s.shutdown() }
     }
 
+    @Test fun journalExportKeepsFiltersButExcludesPagination() = server { s ->
+        val text = "# 阅读手记"
+        s.enqueue(MockResponse().setHeader("Content-Type", "text/markdown").setBody(text))
+        val out = ByteArrayOutputStream()
+        val query = NovelPersonalQuery("journal", "book", " 浮生 & 故事 ", "notes")
+        NovelLibraryTools(NovelApi()).exportJournal(connection(s), query) { out }
+        val url = s.takeRequest().requestUrl!!
+        assertEquals("/novel/api/v1/me/reading/export.md", url.encodedPath)
+        assertEquals("浮生 & 故事", url.queryParameter("q"))
+        assertEquals("book", url.queryParameter("work_id"))
+        assertEquals("notes", url.queryParameter("kind"))
+        assertNull(url.queryParameter("limit"))
+        assertNull(url.queryParameter("offset"))
+        assertEquals(text, out.toString("UTF-8"))
+    }
+
+    @Test fun personalPagesRespectIndependentTotalsAndDoNotLeakIrrelevantFilters() {
+        val data = JSONObject("""{"reaction_total":37,"note_total":5}""")
+        val query = NovelPersonalQuery("journal")
+        assertEquals(37, query.pageTotal(data))
+        assertEquals(5, query.copy(filter = "notes").pageTotal(data))
+        assertEquals(37, query.copy(filter = "reviews").pageTotal(data))
+        assertEquals(48, query.pageTotal(data.put("note_total", 48)))
+        val calendar = NovelPersonalQuery("calendar", "w", "q", "like", "2026-12", 8)
+        assertEquals(mapOf("month" to "2026-12", "day" to "8", "work_id" to "w", "q" to "q",
+            "offset" to "30", "limit" to "30"), calendar.parameters(30).toMap())
+        assertEquals(mapOf("scope" to "issues", "q" to "q"), calendar.copy(section = "updates", filter = "issues").parameters().toMap())
+    }
+
     @Test fun searchKeepsPreciseGroupsProviderAndPageOnSingleSourcePagination() = server { s ->
         s.enqueue(MockResponse().setBody("""{"job_id":"job"}""")); s.enqueue(MockResponse().setBody("""{"state":"succeeded","result":{"items":[],"sources":[{"ok":true,"page":2,"raw_count":12,"count":0}]}}"""))
         val result = NovelSourceSearch(NovelApi()).search(connection(s), " 星河 ", NovelSearchOptions(true, listOf("a", "b"), listOf("source"), page = 2)) {}

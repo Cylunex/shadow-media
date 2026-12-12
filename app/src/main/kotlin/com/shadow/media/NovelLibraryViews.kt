@@ -32,37 +32,58 @@ import org.json.JSONObject
     val focus = LocalFocusManager.current
     fun submit() { if (enabled) { focus.clearFocus(); onSearch() } }
     OutlinedTextField(value, { onValue(it.take(512)) }, Modifier.fillMaxWidth(), singleLine = true, shape = RoundedCornerShape(18.dp),
-        placeholder = { Text(placeholder) }, leadingIcon = { Icon(Icons.Rounded.Search, null) },
+        placeholder = { Text(placeholder, maxLines = 1, overflow = TextOverflow.Ellipsis) }, leadingIcon = { Icon(Icons.Rounded.Search, null) },
         trailingIcon = { if (value.isNotBlank()) Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(enabled = enabled, onClick = { onValue(""); onClear?.invoke() }) { Icon(Icons.Rounded.Close, "清除找书关键词") }
             TextButton(enabled = enabled, onClick = { submit() }) { Text("搜索") }
         } }, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { submit() }))
 }
 
-@Composable internal fun NovelContinueCard(work: JSONObject, enabled: Boolean, onRead: () -> Unit, onDetail: () -> Unit, onBookmarks: (() -> Unit)? = null) {
+@Composable internal fun NovelContinueCard(work: JSONObject, enabled: Boolean, onRead: () -> Unit, onDetail: () -> Unit) {
     val progress = work.optJSONObject("progress")
     val ratio = progress?.optDouble("ratio", 0.0)?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)?.toFloat() ?: 0f
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer), shape = RoundedCornerShape(24.dp)) {
-        Row(Modifier.fillMaxWidth().padding(18.dp), horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             NovelBookCover(work, Modifier.width(64.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("接着上次读", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
                 Text(work.optString("title"), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onPrimaryContainer)
-                if (work.optString("last_chapter_title").isNotBlank()) Text(work.optString("last_chapter_title"), style = MaterialTheme.typography.bodySmall)
+                work.novelId("last_chapter_title")?.let { Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 var expanded by remember { mutableStateOf(false) }
                 val quote = progress?.optJSONObject("anchor")?.optString("quote").orEmpty()
                 if (quote.isNotBlank()) {
                     TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起上次片段" else "看看上次读到哪里") }
                     if (expanded) Text(quote, maxLines = 4, style = MaterialTheme.typography.bodySmall)
                 }
-                if (onBookmarks != null) TextButton(onClick = onBookmarks) { Text("书签与摘录") }
                 if (progress != null) {
                     Text("本章已读 ${(ratio * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
                     LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.primary, trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = .12f))
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                FlowRow {
                     Button(enabled = enabled, onClick = onRead, contentPadding = PaddingValues(horizontal = 14.dp)) { Text("继续阅读") }
                     TextButton(enabled = enabled, onClick = onDetail) { Text("详情") }
+                }
+            }
+        }
+    }
+}
+
+@Composable internal fun NovelRecentBooks(
+    recent: List<JSONObject>, enabled: Boolean, onRead: (String) -> Unit, onDetail: (String) -> Unit, onHistory: () -> Unit,
+) {
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("最近阅读", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+            TextButton(enabled = enabled, onClick = onHistory) { Text("全部历史") }
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val width = minOf(maxWidth * (if (recent.size > 1) .94f else 1f), 390.dp)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(recent, key = { it.getString("id") }) { work ->
+                    Box(Modifier.width(width)) {
+                        val id = work.getString("id")
+                        NovelContinueCard(work, enabled, { onRead(id) }, { onDetail(id) })
+                    }
                 }
             }
         }
@@ -120,6 +141,7 @@ internal fun novelSortOptions(view: String): List<Pair<String, String>> = buildL
     onSearch: (String) -> Unit, onSubmit: () -> Unit, onQuery: (NovelQuery) -> Unit, onFilter: () -> Unit,
     onMore: () -> Unit, onWork: (String) -> Unit, onRead: (String) -> Unit,
     onUpdates: ((String) -> Unit)? = null,
+    onPersonal: ((String) -> Unit)? = null,
     onBulk: (suspend (Set<String>, String, String, List<String>) -> Unit)? = null,
 ) {
     var managing by rememberSaveable { mutableStateOf(false) }
@@ -143,9 +165,9 @@ internal fun novelSortOptions(view: String): List<Pair<String, String>> = buildL
     })
     val preferences = LocalContext.current.getSharedPreferences("novel_library_ui", android.content.Context.MODE_PRIVATE)
     var grid by rememberSaveable(query.group) { mutableStateOf(preferences.getBoolean("grid:${query.group}", preferences.getBoolean("grid", true))) }
-    val items = data?.novelObjects("items").orEmpty()
+    val items = remember(data) { data?.novelObjects("items").orEmpty() }
     val total = data?.optInt("total") ?: 0
-    LaunchedEffect(items) { items.forEach { names[it.getString("id")] = it.optString("title") } }
+    LaunchedEffect(managing, items) { if (!managing) names.clear() else items.forEach { names[it.getString("id")] = it.optString("title") } }
     val labels = novelFilterLabels(query, navigation)
     val isShelf = view == "shelf"
     val gridState = rememberLazyGridState()
@@ -166,6 +188,7 @@ internal fun novelSortOptions(view: String): List<Pair<String, String>> = buildL
         contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item(span = { GridItemSpan(maxLineSpan) }) { Column {
             NovelSearchField(search, onSearch, !busy, onSubmit, if (isShelf) "搜索我的书架" else "搜索书名、作者或题材", onClear = { onQuery(query.copy(q = "")) })
+            if (!managing && onPersonal != null && view in setOf("shelf", "history")) NovelPersonalLinks(!busy, onPersonal)
             NovelSavedFilters(view, query, onQuery)
         } }
         item(span = { GridItemSpan(maxLineSpan) }) { Column {
@@ -176,7 +199,7 @@ internal fun novelSortOptions(view: String): List<Pair<String, String>> = buildL
                 item { FilterChip(query.serialStatus == "completed", enabled = !busy, onClick = { onQuery(query.copy(serialStatus = if (query.serialStatus == "completed") "" else "completed")) }, label = { Text("完结") }) }
                 if (isShelf) item { FilterChip(query.status == "reading", enabled = !busy, onClick = { onQuery(query.copy(status = if (query.status == "reading") "" else "reading")) }, label = { Text("在读") }) }
             }
-            if (isShelf) LazyRow {
+            if (isShelf) LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 item { FilterChip(query.group.isBlank() && !query.ungrouped, { onQuery(query.copy(group = "", ungrouped = false)) }, label = { Text("全部分组") }) }
                 item { FilterChip(query.ungrouped, { onQuery(query.copy(group = "", ungrouped = !query.ungrouped)) }, label = { Text("未分组") }) }
                 items(navigation.novelStrings("groups")) { group -> FilterChip(query.group == group, { onQuery(query.copy(group = group, ungrouped = false)) }, label = { Text(group) }) }
@@ -187,11 +210,12 @@ internal fun novelSortOptions(view: String): List<Pair<String, String>> = buildL
                 item { TextButton(enabled = !busy, onClick = { onQuery(NovelQuery(view = query.view, q = query.q, sort = query.sort)) }) { Text("清除筛选") } }
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(if (data == null) { if (busy) "正在找书…" else "尚未载入" } else "$total 本书", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (onBulk != null) TextButton(enabled = !busy && !applying && !selecting, onClick = { managing = !managing; selected = emptySet() }) { Text(if (managing) "完成管理" else "批量操作") }
+                Text(if (data == null) { if (busy) "找书中" else "待载入" } else "${total}本", Modifier.weight(1f),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (onBulk != null) TextButton(contentPadding = PaddingValues(horizontal = 4.dp), enabled = !busy && !applying && !selecting, onClick = { managing = !managing; selected = emptySet() }) { Text(if (managing) "完成管理" else "批量操作") }
                 var sorting by remember { mutableStateOf(false) }
                 Box {
-                    TextButton(enabled = !busy, onClick = { sorting = true }) { Text(when (query.sort) { "last_read" -> "最近阅读"; "title" -> "书名"; "popularity" -> "热度"; else -> if (view == "history") "最近阅读" else "最近收录" }); Icon(Icons.Rounded.ExpandMore, null, Modifier.size(18.dp)) }
+                    TextButton(contentPadding = PaddingValues(horizontal = 4.dp), enabled = !busy, onClick = { sorting = true }) { Text(when (query.sort) { "last_read" -> "最近阅读"; "title" -> "书名"; "popularity" -> "热度"; else -> if (view == "history") "最近阅读" else "最近收录" }); Icon(Icons.Rounded.ExpandMore, null, Modifier.size(18.dp)) }
                     DropdownMenu(sorting, onDismissRequest = { sorting = false }) {
                         novelSortOptions(view).forEach { (key, text) ->
                             DropdownMenuItem(text = { Text(text) }, onClick = { sorting = false; onQuery(query.copy(sort = key)) })
@@ -223,7 +247,7 @@ internal fun novelSortOptions(view: String): List<Pair<String, String>> = buildL
             } else NovelWorkCard(work, !busy, detail)
             }
         }
-        if (items.size < total) item(span = { GridItemSpan(maxLineSpan) }) { OutlinedButton(enabled = !busy, onClick = onMore, modifier = Modifier.fillMaxWidth()) { Text(if (busy) "正在加载…" else "加载更多 · 已显示 ${items.size} 本") } }
+        if (data?.optBoolean("_has_more", items.size < total) == true) item(span = { GridItemSpan(maxLineSpan) }) { OutlinedButton(enabled = !busy, onClick = onMore, modifier = Modifier.fillMaxWidth()) { Text(if (busy) "正在加载…" else "加载更多 · 已显示 ${items.size} 本") } }
     }
     if (managing) Surface(tonalElevation = 3.dp) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {

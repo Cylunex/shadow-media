@@ -41,13 +41,22 @@ internal class MdcTagTree(values: JSONArray?) {
 }
 
 @Composable
-internal fun MdcTagFilters(values: JSONArray?, selected: String, onSelect: (String) -> Unit) {
+internal fun MdcTagFilters(values: JSONArray?, filters: MdcFilters, change: (MdcFilters) -> Unit) {
     val tree = remember(values) { MdcTagTree(values) }
     var browsing by rememberSaveable { mutableStateOf<String?>(null) }
+    var exclude by rememberSaveable { mutableStateOf(false) }
     val parent = tree.byId[browsing]
     val children = tree.children(parent?.id)
     if (tree.nodes.isEmpty()) return
-    Text("标签树", style = MaterialTheme.typography.titleSmall)
+    val selected = if (exclude) filters.excludeTags else filters.tags
+    Text("标签", style = MaterialTheme.typography.titleSmall)
+    LazyRow {
+        item { FilterChip(!exclude, { exclude = false }, { Text("包含标签") }) }
+        item { FilterChip(exclude, { exclude = true }, { Text("排除标签") }) }
+        if (filters.tags.size > 1) item {
+            FilterChip(filters.tagsAll, { change(filters.copy(tagsAll = !filters.tagsAll)) }, { Text("须包含全部") })
+        }
+    }
     if (parent != null) {
         LazyRow {
             item { TextButton(onClick = { browsing = null }) { Text("全部标签") } }
@@ -55,16 +64,13 @@ internal fun MdcTagFilters(values: JSONArray?, selected: String, onSelect: (Stri
                 TextButton(onClick = { browsing = node.id }) { Text("› ${node.name}") }
             }
         }
-        FilterChip(selected == parent.id, { onSelect(if (selected == parent.id) "" else parent.id) },
+        FilterChip(parent.id in selected, { change(filters.toggleTag(parent.id, parent.name, exclude)) },
             { Text("${parent.name}全部 · ${parent.count}") })
-    }
-    tree.byId[selected]?.let { node ->
-        FilterChip(true, { onSelect("") }, { Text("已选：${tree.path(node.id).joinToString(" › ") { it.name }} · 清除") })
     }
     LazyRow {
         items(children, key = { it.id }) { node ->
             Column {
-                FilterChip(selected == node.id, { onSelect(if (selected == node.id) "" else node.id) },
+                FilterChip(node.id in selected, { change(filters.toggleTag(node.id, node.name, exclude)) },
                     { Text("${node.name} · ${node.count}") })
                 if (tree.children(node.id).isNotEmpty()) {
                     TextButton(onClick = { browsing = node.id }) { Text("下级标签 ›") }

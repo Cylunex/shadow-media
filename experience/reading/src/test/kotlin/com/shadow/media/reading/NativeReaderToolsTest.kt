@@ -16,6 +16,17 @@ class NativeReaderToolsTest {
         NativeChapterRef("c$index", "第 $index 章", index, "chapters/c$index.xhtml"), text, "v1", 5_000)
     private fun location(index: Int, offset: Int = 0) = NativeReaderLocation("window-$index", chapter(index, "正文".repeat(100)).locator(offset).toString())
 
+    @Test fun revisitingAnOldPositionSplitsLongParagraphsWithoutSplittingSurrogatePairs() {
+        val text = "字".repeat(239) + "𠀀" + "字".repeat(590) + "\n最后一段"
+        val offsets = revisitOffsets(text)
+        assertEquals(0, offsets.first())
+        assertEquals(239, offsets[1])
+        assertEquals(text.indexOf("最后一段"), offsets.last())
+        assertTrue(offsets.none { text[it].isLowSurrogate() })
+        assertTrue((offsets + text.length).zipWithNext().all { (a, b) -> b - a in 1..240 })
+        assertTrue(revisitOffsets("").isEmpty())
+    }
+
     @Test fun chineseSearchAndBackwardSearchKeepOriginalTextAndUtf16Locator() = runBlocking {
         val text = "𠀀😀前言 龍門ＡＢＣ 歸來，龙门abc 再現"
         val content = chapter(0, text)

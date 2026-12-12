@@ -24,6 +24,37 @@ class NovelSyncTest {
     private fun database() = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), ShadowMediaDatabase::class.java).allowMainThreadQueries().build()
     private fun connection(server: MockWebServer) = CatalogConnection(name = "test", kind = CatalogKind.OPDS, url = server.url("/").toString(), allowHttp = true)
 
+    @Test fun realServerPersonalPagesAndCalendarPreviewLeaveProgressUntouched() = runBlocking {
+        val root = System.getenv("NOVEL_VALIDATION_URL").orEmpty()
+        assumeTrue("Set NOVEL_VALIDATION_URL to an isolated server", root.isNotBlank())
+        val c = CatalogConnection(name = "validation", kind = CatalogKind.OPDS, url = root, allowHttp = true)
+        val repo = NovelRepository(RuntimeEnvironment.getApplication())
+        suspend fun page(query: NovelPersonalQuery) = repo.live(c, query.path, query.parameters(0)).also {
+            assertTrue(query.pageTotal(it) >= 0)
+        }
+        assertTrue(page(NovelPersonalQuery("updates", filter = "issues")).has("items"))
+        val journal = NovelPersonalQuery("journal")
+        val entries = page(journal)
+        assertTrue(entries.has("note_total") && entries.has("reaction_total"))
+        val markdown = java.io.ByteArrayOutputStream()
+        repo.tools.exportJournal(c, journal) { markdown }
+        assertTrue(markdown.size() > 0)
+        val calendar = page(NovelPersonalQuery("calendar"))
+        val visits = calendar.novelObjects("items")
+        assertEquals(minOf(calendar.getInt("total"), 30), visits.size)
+        // Prefer an older receipt so the preview cannot quietly open the current chapter.
+        for (visit in visits.take(2).reversed()) {
+            val work = visit.getString("work_id")
+            val progress = listOf("me", "progress", work)
+            val before = repo.live(c, progress).toString()
+            val preview = repo.revisit(c, visit, historical = true)
+            assertEquals(visit.getString("chapter_id"), preview.chapterId)
+            assertEquals(visit.getString("version_id"), preview.publication.versionId)
+            assertNull(repo.dao.state(NovelRepository.stateId(novelScope(c), work)))
+            assertEquals(before, repo.live(c, progress).toString())
+        }
+    }
+
     @Test fun realServerPackageInstallsItsTitleAndPartialEndNeverCompletesTheBook() = runBlocking {
         val root = System.getenv("NOVEL_VALIDATION_URL").orEmpty()
         assumeTrue("Set NOVEL_VALIDATION_URL to an isolated server", root.isNotBlank())

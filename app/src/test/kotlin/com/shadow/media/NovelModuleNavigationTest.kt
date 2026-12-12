@@ -27,17 +27,25 @@ class NovelModuleNavigationTest {
     @get:Rule val compose = createMediaComposeRule()
     private val server = MockWebServer()
     private var shelfDelayMillis = 0L
+    private var partialPages = false
+    private var failedRecommendations = false
     private val requests = CopyOnWriteArrayList<String>()
     private val books = """[{"id":"1","title":"山海来信","author":"行舟"},{"id":"2","title":"长夜与星河","author":"林间"},{"id":"3","title":"远山灯火","author":"西川"},{"id":"4","title":"群山之间","author":"行舟"},{"id":"5","title":"听风经过","author":"青禾"},{"id":"6","title":"春日手记","author":"北岛"}]"""
     @Before fun start() {
-        try { androidx.work.WorkManager.getInstance(compose.activity.applicationContext) }
-        catch (_: IllegalStateException) {
+        if (!androidx.work.WorkManager.isInitialized()) {
             androidx.work.WorkManager.initialize(compose.activity.applicationContext, androidx.work.Configuration.Builder().build())
         }
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 requests += request.path.orEmpty()
+                val url = request.requestUrl!!
+                if (failedRecommendations && url.encodedPath.endsWith("/city/home")) return MockResponse().setResponseCode(503)
                 val body = when {
+                    failedRecommendations && url.queryParameter("view") == "history" -> """{"items":[{"id":"h","title":"故园","availability":["local"]}]}"""
+                    partialPages && url.encodedPath.endsWith("/works") && url.queryParameter("offset") == "6" ->
+                        """{"total":8,"items":[{"id":"6","title":"春日手记"},{"id":"7","title":"又见青山"}]}"""
+                    partialPages && url.encodedPath.endsWith("/works") -> """{"total":8,"items":$books}"""
+                    url.encodedPath.endsWith("/me/updates") -> """{"items":[{"work_id":"1","title":"追更中的书","status":"disabled"}],"total":1}"""
                     request.requestUrl!!.encodedPath.endsWith("/source-browser") -> """{"items":[{"id":"s","name":"测试书源"}]}"""
                     request.requestUrl!!.encodedPath.endsWith("/search-jobs") -> """{"job_id":"search"}"""
                     request.requestUrl!!.encodedPath.endsWith("/jobs/search") -> """{"state":"succeeded","result":{"items":[{"provider_id":"s","bookUrl":"https://example.com/book","name":"在线来信","author":"行舟"}],"sources":[]}}"""
@@ -86,6 +94,55 @@ class NovelModuleNavigationTest {
         }
         compose.waitForIdle()
     }
+    @Test fun shelfOpensPersonalPagesAndLocalNotesWithoutCallingUnknownRoutes() {
+        launch("浅色")
+        compose.onNodeWithText("追更动态").performClick()
+        waitText("追更中的书")
+        compose.onNodeWithContentDescription("返回").performClick()
+        waitText("山海来信")
+        compose.onNodeWithText("阅读手记").performClick()
+        waitText("本机书签与摘录")
+        compose.onNodeWithText("本机书签与摘录").performClick()
+        waitText("书签与摘录")
+        compose.onNodeWithText("未知 Novel 页面").assertDoesNotExist()
+        compose.onNodeWithContentDescription("返回").performClick()
+        waitText("本机书签与摘录")
+        compose.onNodeWithContentDescription("返回").performClick()
+        compose.onNodeWithText("阅读日历").performClick()
+        waitText("按北京时间记录保存位置")
+        compose.waitUntil(5000) { requests.any { it.contains("/me/reading-calendar?") } }
+    }
+
+    @Test fun historyStillLoadsIfRecommendationsFail() {
+        failedRecommendations = true
+        launch("浅色")
+        compose.onNodeWithTag("destination-CITY").performClick()
+        waitText("故园")
+        assertTrue(requests.any { it.contains("view=history&limit=6") })
+    }
+
+    @Test fun shortPageUsesActualOffsetAndResumeKeepsLoadedShelfWithoutRepeatingFacets() {
+        partialPages = true
+        launch("浅色")
+        val grid = compose.onNode(hasScrollToIndexAction() and hasScrollAction() and
+            SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange))
+        grid.performScrollToNode(hasText("加载更多", substring = true))
+        compose.onNodeWithText("加载更多", substring = true).performClick()
+        compose.waitUntil(5000) { requests.any { it.contains("offset=6&") } }
+        grid.performScrollToNode(hasText("又见青山"))
+        compose.onNodeWithText("又见青山").assertIsDisplayed()
+        compose.onNodeWithText("加载更多", substring = true).assertDoesNotExist()
+        compose.runOnIdle {
+            val lifecycle = compose.activity.lifecycle as androidx.lifecycle.LifecycleRegistry
+            lifecycle.handleLifecycleEvent(androidx.lifecycle.Lifecycle.Event.ON_PAUSE)
+            lifecycle.handleLifecycleEvent(androidx.lifecycle.Lifecycle.Event.ON_RESUME)
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("又见青山").assertIsDisplayed()
+        assertEquals(1, requests.count { it.contains("/navigation?") })
+        assertEquals(2, requests.count { it.contains("/works?") })
+    }
+
     @Test fun cityOnlineSearchStartsImmediatelyAndReturningDoesNotRepeatIt() {
         launch("浅色")
         compose.onNodeWithTag("destination-CITY").performClick()

@@ -47,6 +47,10 @@ class NovelLibraryTools(private val api: NovelApi) {
     suspend fun upload(c: CatalogConnection, filename: String, input: () -> InputStream) = api.upload(c, filename, input)
     suspend fun export(c: CatalogConnection, path: List<String>, output: () -> OutputStream, body: JSONObject? = null) =
         api.export(c, path, output, if (body == null) "GET" else "POST", body)
+    suspend fun exportJournal(c: CatalogConnection, filter: NovelPersonalQuery, output: () -> OutputStream) {
+        require(filter.section == "journal")
+        api.export(c, listOf("me", "reading", "export.md"), output, query = filter.parameters())
+    }
     suspend fun import(c: CatalogConnection, path: List<String>, input: () -> InputStream): JSONObject {
         val content = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             input().use { SafeArchives.readBounded(it, 8L * 1024 * 1024).toString(Charsets.UTF_8) }

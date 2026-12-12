@@ -15,7 +15,7 @@ Audiobookshelf，多 Emby 与已导入书库可渐进搜索和继续翻页。界
 设计参考、菜单分工与验证范围见 [模块导航与黑白界面](docs/MODULE_NAVIGATION_2026_10_28.md)。
 
 Shadow Novel 提供原生书城、书单、排行榜、作家、个人书架与历史，使用 Legado 原生排版按需获取章节阅读，
-支持离线位置和进度冲突选择。接入与验收范围见 [Novel 原生接入](docs/SHADOW_NOVEL_INTEGRATION.md)。
+支持离线位置和进度冲突选择。追更动态、阅读日历、手记与片库版本续播见[小说与片库体验](docs/NOVEL_AND_MDC_2026_12_12.md)。接入与验收范围见 [Novel 原生接入](docs/SHADOW_NOVEL_INTEGRATION.md)。
 书城、榜单和阅读交互说明见 [小说原生体验](docs/NOVEL_NATIVE_EXPERIENCE.md)。
 新版书架筛选、封面网格与全书目录检索见 [Novel 接口与书库体验](docs/NOVEL_LIBRARY_ADAPTATION_2026_10_22.md)。
 在线搜索、原生预览、书源分组、订阅与文件工具见 [Novel 客户端适配](docs/NOVEL_CLIENT_ADAPTATION_2026_10_23.md)。

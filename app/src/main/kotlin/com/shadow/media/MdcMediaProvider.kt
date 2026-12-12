@@ -95,18 +95,22 @@ internal class MdcMediaProvider(
                 .apply { if (body != null) post(body.toString().toRequestBody("application/json".toMediaType()))
                     else if (post) post(ByteArray(0).toRequestBody()) }.build()
             execute(request) { response ->
-                val body = response.body?.string().orEmpty()
+                val responseText = response.body?.string().orEmpty()
+                if (response.code == 400 && (
+                        path == "catalog/people-cards" && "cursor" in query ||
+                        path == "catalog/works/query" && body?.has("cursor") == true
+                    )) throw MdcStaleCursorException()
                 check(response.isSuccessful) {
                     when (response.code) {
                         401 -> if (accessToken == null) "MDC 访问令牌无效" else "统一账号登录已失效，请在 Novel 重新登录"
-                        409 -> runCatching { JSONObject(body).optString("detail") }.getOrDefault("尚未关联 Emby 条目")
+                        409 -> runCatching { JSONObject(responseText).optString("detail") }.getOrDefault("尚未关联 Emby 条目")
                         404, 502 -> if (path.startsWith("tvbox/")) {
-                            runCatching { JSONObject(body).getString("detail") }.getOrDefault("影视仓请求失败（${response.code}）")
+                            runCatching { JSONObject(responseText).getString("detail") }.getOrDefault("影视仓请求失败（${response.code}）")
                         } else "MDC 请求失败（${response.code}）"
                         else -> "MDC 请求失败（${response.code}）"
                     }
                 }
-                JSONObject(body)
+                JSONObject(responseText)
             }
         }
 
@@ -132,6 +136,8 @@ internal class MdcMediaProvider(
             connection.base().newBuilder().addPathSegments(it.removePrefix("/")).build().toString()
         },
         overview = row.optString("overview").takeUnless { it == "null" },
+        year = row.optInt("year").takeIf { it > 0 },
+        rating = row.optDouble("rating_value").takeIf { it.isFinite() && it > 0 },
         externalIds = row.optString("code").takeUnless { it.isBlank() || it == "null" }?.let { mapOf("code" to it) }.orEmpty(),
         durationMs = if (row.isNull("duration_ms")) null else row.getLong("duration_ms"),
     )
@@ -150,44 +156,57 @@ internal class MdcMediaProvider(
     internal data class PeopleBatch(val items: List<MdcPerson>, val next: String?)
     private var peoplePaging: Boolean? = null
 
-    suspend fun peoplePage(query: String, cursor: String? = null): PeopleBatch {
+    suspend fun peoplePage(query: String, cursor: String? = null, sort: String = "works"): PeopleBatch {
+        require(sort == "works" || sort == "name")
+        val term = query.trim().take(200)
         val supported = peoplePaging ?: api("capabilities").optJSONArray("features")?.let { values ->
             (0 until values.length()).any { values.optString(it) == "people_cards_paged" }
         }.also { peoplePaging = it } ?: false
-        if (!supported) return PeopleBatch(people().filter { person ->
-            (listOf(person.name) + person.aliases).any { it.contains(query, ignoreCase = true) }
-        }, null)
-        val parameters = mutableMapOf("q" to query, "limit" to "48")
+        if (!supported) {
+            val matches = people().filter { person ->
+                (listOf(person.name) + person.aliases).any { it.contains(term, ignoreCase = true) }
+            }
+            return PeopleBatch(if (sort == "name") matches.sortedBy { it.name.lowercase() } else matches, null)
+        }
+        val parameters = mutableMapOf("q" to term, "sort" to sort, "limit" to "48")
         if (cursor != null) parameters["cursor"] = cursor
         val page = api("catalog/people-cards", parameters)
         val items = page.getJSONArray("items")
         return PeopleBatch((0 until items.length()).map { personCard(items.getJSONObject(it)) },
-            page.optString("next_cursor").takeUnless { it.isBlank() || it == "null" })
+            page.optString("next_cursor").takeUnless { it.isBlank() || it == "null" || it == cursor })
     }
 
     private fun personCard(row: JSONObject): MdcPerson {
         val id = row.getString("id")
         val aliases = row.getJSONArray("aliases")
-        val url = connection.base().newBuilder().addPathSegments("api/media/v1/catalog/people/$id/image")
-            .addQueryParameter("v", row.optInt("revision", 1).toString()).build().toString()
         return MdcPerson(id, row.getString("name"), (0 until aliases.length()).map { aliases.getString(it) },
-            row.optInt("work_count", row.optJSONArray("work_ids")?.length() ?: 0), url)
+            row.optInt("work_count", row.optJSONArray("work_ids")?.length() ?: 0), portrait(row), row.optBoolean("same_name"))
+    }
+
+    fun portrait(row: JSONObject): String {
+        val id = row.getString("id")
+        val version = row.optString("image_url").substringAfter("/api/media/v1/catalog/people/$id/image?v=", "")
+            .takeIf { it.matches(Regex("[a-zA-Z0-9_-]{1,128}")) } ?: row.optInt("revision", 1).toString()
+        return base.newBuilder().addPathSegments("api/media/v1/catalog/people").addPathSegment(id)
+            .addPathSegment("image").addQueryParameter("v", version).build().toString()
     }
 
     suspend fun person(id: String): JSONObject = api("catalog/people/$id")
 
-    private suspend fun array(path: String): org.json.JSONArray = withContext(Dispatchers.IO) {
-        val url = connection.base().newBuilder().addPathSegments("api/media/v1/catalog/$path").build()
+    private suspend fun array(path: String, compact: Boolean = false): org.json.JSONArray = withContext(Dispatchers.IO) {
+        val url = connection.base().newBuilder().addPathSegments("api/media/v1/catalog/$path").apply {
+            if (compact) addQueryParameter("compact", "true")
+        }.build()
         execute(Request.Builder().url(url).build()) {
             check(it.isSuccessful) { "目录读取失败（${it.code}）" }
             org.json.JSONArray(it.body?.string().orEmpty())
         }
     }
     suspend fun playlists(): List<MdcPlaylist> {
-        val rows = array("playlists")
+        val rows = array("playlists", compact = true)
         return (0 until rows.length()).map { index ->
             val row = rows.getJSONObject(index)
-            MdcPlaylist(row.getString("id"), row.getString("name"), row.getJSONArray("work_ids").length())
+            MdcPlaylist(row.getString("id"), row.getString("name"), row.optInt("work_count", row.optJSONArray("work_ids")?.length() ?: 0))
         }
     }
     suspend fun playlistWorks(id: String): List<Pair<String, String>> {
@@ -202,7 +221,9 @@ internal class MdcMediaProvider(
         val result = api("catalog/works/query", body = filters)
         val rows = result.getJSONArray("items")
         return UnifiedMediaPage((0 until rows.length()).map { item(rows.getJSONObject(it)) },
-            nextPageToken = result.optString("next_cursor").takeUnless { it.isBlank() || it == "null" }) to result.getInt("total")
+            nextPageToken = result.optString("next_cursor").takeUnless {
+                it.isBlank() || it == "null" || it == filters.optString("cursor")
+            }) to result.getInt("total")
     }
     suspend fun facets(filters: JSONObject): JSONObject = api("catalog/facets", body = filters)
     suspend fun workFilters(key: MediaKey): List<MdcWorkFilter> {
@@ -276,24 +297,25 @@ internal class MdcMediaProvider(
         val workId = request.key.itemId.substringBefore(":version:")
         val versionId = request.key.itemId.substringAfter(":version:", "")
         val resolved = plan(MediaKey(descriptor.id, workId), online = true)
-        val sources = resolved.optJSONArray("sources") ?: return emptyList()
-        return (0 until sources.length()).map { sources.getJSONObject(it) }.filter {
+        return resolved.mdcPlayableSources().filter {
             versionId.isBlank() || it.optString("version_id") == versionId
-        }.map { PlaybackCandidate(it.getString("url"), PlayMethod.DIRECT_STREAM, emptyMap()) }
+        }.map { source ->
+            PlaybackCandidate(source.getString("url"), PlayMethod.DIRECT_STREAM, emptyMap(),
+                mimeType = source.optString("mime_type").takeUnless { it.isBlank() || it == "null" })
+        }
     }
 
 }
 
-internal data class MdcPerson(val id: String, val name: String, val aliases: List<String>, val workCount: Int, val imageUrl: String? = null)
+internal class MdcStaleCursorException : IllegalStateException("片库已更新，请重新加载")
+internal data class MdcPerson(val id: String, val name: String, val aliases: List<String>, val workCount: Int,
+    val imageUrl: String? = null, val sameName: Boolean = false)
 
 
 internal fun selectMdcRecoverySource(
     plan: JSONObject, versionId: String, sourceId: String,
 ): JSONObject? {
-    val sources = plan.optJSONArray("sources") ?: return null
-    val matching = (0 until sources.length()).map { sources.getJSONObject(it) }
-        .filter { it.optString("version_id") == versionId && it.optBoolean("playable_in_app") &&
-            !it.isNull("url") && it.optString("url").isNotBlank() }
+    val matching = plan.mdcPlayableSources().filter { it.getString("version_id") == versionId }
     return matching.firstOrNull { it.optString("source_id") == sourceId } ?: matching.firstOrNull()
 }
 

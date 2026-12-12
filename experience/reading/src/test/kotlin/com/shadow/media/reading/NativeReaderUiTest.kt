@@ -210,6 +210,44 @@ class NativeReaderUiTest {
         compose.runOnIdle { assertEquals(1, seeks) }
     }
 
+    @Test @Config(qualifiers = "w320dp-h640dp-mdpi")
+    fun chapterAndToolActionsFitOnOneRowAndQuickSpeechIsIndependentOfSettings() {
+        var selected = ""
+        compose.setContent { MaterialTheme { Surface { Column(Modifier.width(320.dp).height(180.dp)) {
+            NativeReaderControls("月下归舟", "12 / 36 页", .35f, true, false, true,
+                onReturn = { selected = "返回" }, onSeek = {}, onPrevious = { selected = "上一章" }, onNext = { selected = "下一章" },
+                onSpeak = { selected = "朗读" }, onPanel = { selected = it })
+        } } } }
+        compose.onNodeWithText("本章 35% · 12 / 36 页").assertIsDisplayed()
+        val labels = listOf("上一章", "目录", "排版", "听读", "更多", "下一章")
+        val positions = labels.map { label ->
+            val node = compose.onNodeWithText(label).assertIsDisplayed().performClick()
+            compose.runOnIdle { assertEquals(label, selected) }
+            node.fetchSemanticsNode().boundsInRoot.center.y
+        }
+        assertEquals(1, positions.distinct().size)
+        compose.onNodeWithText("朗读").assertIsDisplayed().performClick()
+        assertEquals("朗读", selected)
+        compose.onNodeWithContentDescription("返回跳转前的位置").performClick()
+        assertEquals("返回", selected)
+    }
+
+    @Test fun moreOffersChapterStartAndOnlyShowsVersionSwitchingForOnlineBooks() {
+        var online by mutableStateOf(false)
+        var selected = ""
+        compose.setContent { MaterialTheme { Surface {
+            NativeReaderMoreTools(online, true, onStart = { selected = "章首" }, onPanel = { selected = it })
+        } } }
+        compose.onNodeWithText("换源与版本").assertDoesNotExist()
+        compose.onNodeWithText("回到章首").performClick()
+        assertEquals("章首", selected)
+        compose.runOnIdle { online = true }
+        for ((label, panel) in listOf("换源与版本" to "书源", "搜正文" to "搜索", "正文替换" to "替换", "书签与摘录" to "书签")) {
+            compose.onNodeWithText(label).performScrollTo().performClick()
+            assertEquals(panel, selected)
+        }
+    }
+
     @Test fun bookmarkRowsOfferSeparateOpenAndDeleteTargetsAndAnEmptyState() {
         val mark = ContentAnnotationEntity("mark", "asset", "{}", "山风吹散了昨日的阴霾。", 0)
         var marks by mutableStateOf(listOf(mark))

@@ -141,8 +141,9 @@ class NovelApi(private val client: OkHttpClient = OkHttpClient.Builder()
 
     /** Export responses may be JSON arrays, OPML, or large backup archives. Never parse as JSONObject. */
     suspend fun export(c: CatalogConnection, path: List<String>, output: () -> java.io.OutputStream,
-        method: String = "GET", body: JSONObject? = null, maximum: Long = 2L * 1024 * 1024 * 1024) =
-        execute(c, url(c, path), method, body?.toString()?.toRequestBody("application/json".toMediaType())) { response ->
+        method: String = "GET", body: JSONObject? = null, maximum: Long = 2L * 1024 * 1024 * 1024,
+        query: List<Pair<String, String>> = emptyList()) =
+        execute(c, url(c, path, query), method, body?.toString()?.toRequestBody("application/json".toMediaType())) { response ->
             requireNotNull(response.body).byteStream().use { source -> output().use { sink ->
                 val buffer = ByteArray(64 * 1024); var total = 0L
                 while (true) {

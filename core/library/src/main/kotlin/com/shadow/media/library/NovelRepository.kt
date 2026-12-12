@@ -290,6 +290,34 @@ class NovelRepository(private val context: Context, private val library: Library
         prepared
     }
 
+    /** Only an explicit choice to continue here turns the preview into a local progress mutation. */
+    suspend fun continueRevisit(target: NovelRevisit, locator: JSONObject): Prepared = readingLock.withLock {
+        ProgressWriter.flush()
+        val pub = target.publication
+        val asset = target.prepared.asset
+        val id = stateId(pub.scope, pub.workId)
+        val mapping = NovelPublicationMap(JSONObject(pub.mappingJson))
+        val position = requireNotNull(mapping.position(locator))
+        require(position.getString("chapter_id") == target.chapterId)
+        database.withTransaction {
+            val current = dao.state(id)
+            check(current == target.initial) { "阅读进度刚刚变化，请重新打开这条记录" }
+            check(current?.conflictJson.isNullOrBlank()) { "请先在阅读器中选择要保留的进度" }
+            check(dao.publication(asset.id) == pub && library.dao.asset(asset.id)?.revision == asset.revision) {
+                "章节缓存已更换，请重新打开"
+            }
+            if (current == null) dao.putState(NovelReadingStateEntity(id, pub.scope, pub.workId,
+                UUID.randomUUID().toString(), revision = target.revision))
+            library.dao.removeProgressSession(asset.id)
+            val row = requireNotNull(mapping.chapter(target.chapterId)).novelRowOffset()
+            library.dao.putProgress(ContentProgressEntity(asset.id, locatorType = "text", locatorJson = locator.toString(),
+                progression = (row + position.getDouble("ratio")) / mapping.json.getInt("total").coerceAtLeast(1),
+                updatedAt = System.currentTimeMillis()))
+            record(database, asset, locator)
+        }
+        Prepared(asset, locator.toString())
+    }
+
     /** A downloaded book becomes a reading session only when the reader intentionally opens it. */
     suspend fun beginReading(publication: NovelPublicationEntity, locator: JSONObject?) {
         val id = stateId(publication.scope, publication.workId)

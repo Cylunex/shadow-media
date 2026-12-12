@@ -36,7 +36,10 @@ class NovelReaderOpeningTest {
             val chapter = open.novelObjects("chapters").first { it.optBoolean("readable") }.getString("id")
             val prepared = repository.prepare(connection, work, version, chapter)
             assertEquals(detail.getString("title"), prepared.asset.title)
-            assertNotNull(repository.dao.publication(prepared.asset.id))
+            val installed = requireNotNull(repository.dao.publication(prepared.asset.id))
+            val packageMap = NovelPublicationMap(JSONObject(installed.mappingJson))
+            // A cold open fetches just the selected chapter. Following chapters are prefetched by the reader.
+            assertEquals(listOf(chapter), packageMap.chapters.map { it.getString("id") })
             val file = library.publicationFile(prepared.asset)
             SafeArchives.validate(file)
             val initial = Locator.fromJSON(JSONObject(requireNotNull(prepared.locator)))
@@ -44,15 +47,15 @@ class NovelReaderOpeningTest {
             val engine = ReadiumEngineAdapter(context)
             val publication = engine.open(file)
             try {
-                assertEquals(3, publication.readingOrder.size)
+                assertEquals(packageMap.chapters.map { it.getString("href") },
+                    publication.readingOrder.map { it.href.toString() })
                 for (bold in listOf(false, true)) {
                     val preferences = ReaderSettings(bold = bold).epubPreferences()
                     assertNotNull(engine.navigator(publication, initial, preferences))
                 }
                 val nativeSource = NativeTextSource(library, repository)
-                val packageMap = NovelPublicationMap(JSONObject(repository.dao.publication(prepared.asset.id)!!.mappingJson))
                 for (ref in packageMap.chapters) {
-                    val nativeChapter = nativeSource.chapter(prepared.asset, repository.dao.publication(prepared.asset.id), ref.getString("href"))
+                    val nativeChapter = nativeSource.chapter(prepared.asset, installed, ref.getString("href"))
                     assertTrue(nativeChapter.text.isNotBlank())
                     val pages = NativeTextLayout.paginate(nativeChapter, 432, 900, ReaderSettings(), 1f, 1f)
                     assertTrue(pages.pages.isNotEmpty())

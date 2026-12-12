@@ -280,6 +280,12 @@ class NativeTextReaderActivity : ComponentActivity() {
     }
     private fun location(): NativeReaderLocation? = asset?.let { item -> chapter?.let { NativeReaderLocation(item.id, it.locator(offset).toString()) } }
     private fun closePanel() { panel = null; menu = false; applyWindow() }
+    private fun seekChapter(ratio: Float) {
+        val origin = location()
+        stopAloud()
+        view?.seek(((chapter?.text?.length ?: 0) * ratio).toInt())
+        jumpHistory = jumpHistory.remember(origin, location())
+    }
     private fun openChapter(ref: NativeChapterRef, end: Boolean = false) = navigate(flushProgress = false) {
         val origin = location()
         loadChapter(ref, end)
@@ -457,6 +463,11 @@ class NativeTextReaderActivity : ComponentActivity() {
             val writerError by ProgressWriter.error.collectAsState()
             val snackbar = remember { SnackbarHostState() }
             val sourceState = remember(publication?.scope, publication?.workId) { NovelReaderSourceState() }
+            fun showPanel(target: String) {
+                if (target == "书源") sourceState.selectedVersion = null
+                panel = target
+                applyWindow()
+            }
             val fontPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                 if (uri != null) lifecycleScope.launch {
                     try { val (id, name) = ReaderFonts(this@NativeTextReaderActivity).import(uri); update(style.copy(customFontId = id, customFontName = name)); message = "已应用字体：$name" }
@@ -543,7 +554,7 @@ class NativeTextReaderActivity : ComponentActivity() {
                             onBookmark = { chapter?.let { mark(it.locator(offset), it.ref.title) } },
                             night = style.paper == ReaderPaper.NIGHT, onToggleNight = { update(style.toggleNight()) },
                             sources = publication != null,
-                            onPanel = { if (it == "书源") sourceState.selectedVersion = null; panel = it; applyWindow() },
+                            onPanel = ::showPanel,
                             conflict = if (state?.conflictJson?.isNotBlank() == true) ({
                                 FlowRow(Modifier.padding(horizontal = 12.dp)) {
                                     TextButton(onClick = { resolve(false) }, enabled = !busy) { Text("保留本机进度") }
@@ -555,13 +566,8 @@ class NativeTextReaderActivity : ComponentActivity() {
                         NativeReaderControls(chapter?.ref?.title.orEmpty(), pageLabel,
                             (offset.toFloat() / (chapter?.text?.length ?: 1).coerceAtLeast(1)).coerceIn(0f, 1f),
                             menu && !busy && chapter != null, narrating, jumpHistory.locations.isNotEmpty(),
-                            onReturn = ::returnFromJump, onSeek = { ratio ->
-                                val origin = location()
-                                stopAloud()
-                                view?.seek(((chapter?.text?.length ?: 0) * ratio).toInt())
-                                jumpHistory = jumpHistory.remember(origin, location())
-                            }, onPrevious = { skipChapter(-1) }, onNext = { skipChapter(1) },
-                            onSpeak = { speak() }, onPanel = { if (it == "书源") sourceState.selectedVersion = null; panel = it; applyWindow() }, compact = compactControls, sources = publication != null)
+                            onReturn = ::returnFromJump, onSeek = ::seekChapter, onPrevious = { skipChapter(-1) }, onNext = { skipChapter(1) },
+                            onSpeak = { speak() }, onPanel = ::showPanel, compact = compactControls)
                     }
                 if (panel == null) SnackbarHost(snackbar, Modifier.align(if (menu) Alignment.Center else Alignment.BottomCenter)
                     .navigationBarsPadding().padding(12.dp))
@@ -599,11 +605,8 @@ class NativeTextReaderActivity : ComponentActivity() {
                                     navigate { val item = requireNotNull(asset); val locator = chapter?.locator(offset); library.setTextEncoding(item.id, encoding); invalidateSource(); session = null; open(item, locator) }
                                 }) { Text(encoding) } } }
                             }) else null) }
-                            "更多" -> {
-                                TextButton(onClick = { panel = "搜索" }) { Text("搜正文") }
-                                TextButton(onClick = { panel = "书签" }) { Text("书签与摘录") }
-                                TextButton(onClick = { message = "轻点中间打开菜单，左右两侧翻页。长按正文选字，拖动两端手柄调整范围。" }) { Text("手势帮助") }
-                            }
+                            "更多" -> NativeReaderMoreTools(publication != null, !busy,
+                                onStart = { seekChapter(0f); closePanel() }, onPanel = ::showPanel)
                             "目录" -> asset?.let { item -> chapter?.let { content ->
                                 Row {
                                     TextButton(onClick = { panel = "目录" }) { Text("目录") }

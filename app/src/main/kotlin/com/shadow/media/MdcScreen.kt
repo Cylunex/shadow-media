@@ -3,9 +3,11 @@ package com.shadow.media
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.core.content.edit
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -16,18 +18,19 @@ import coil3.ImageLoader
 import coil3.compose.AsyncImage
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import com.shadow.media.library.*
-import com.shadow.media.model.UnifiedMediaItem
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 
 @Composable
-internal fun MdcScreen(viewModel: MainViewModel) {
+internal fun MdcScreen(viewModel: MainViewModel, session: MdcBrowseSession) {
     val context = LocalContext.current.applicationContext
     val store = remember { CatalogConnectionStore(context, "mdc_connections", "shadow_mdc_v1") }
-    val scope = rememberCoroutineScope()
     val stored = remember { runCatching { store.load() } }
     val connections = remember { mutableStateOf(stored.getOrDefault(emptyList())) }
     val selection = rememberSaveable { mutableStateOf<String?>(null) }
-    val catalog = remember(selection.value) { MdcCatalogState(scope, stored.exceptionOrNull()?.message) }
+    val catalog = remember(session, selection.value) {
+        session.forConnection(selection.value, stored.exceptionOrNull()?.message)
+    }
     DisposableEffect(catalog) { onDispose(catalog::close) }
     catalog.Browse(viewModel, store, connections, selection)
 }
@@ -39,18 +42,19 @@ private fun MdcCatalogState.Browse(
 ) {
     var connections by connectionState
     var selected by selectedState
-    var workId by rememberSaveable { mutableStateOf<String?>(null) }
+    var workId by rememberSaveable(selected) { mutableStateOf<String?>(null) }
     var selection by rememberSaveable(selected) { mutableStateOf(MdcFilters()) }
-    var query by rememberSaveable { mutableStateOf("") }
-    var mode by rememberSaveable { mutableStateOf("works") }
-    var selectedPlaylist by rememberSaveable { mutableStateOf("") }
-    var expandedFilters by rememberSaveable { mutableStateOf(false) }
-    var submittedQuery by rememberSaveable { mutableStateOf("") }
-    var findSources by remember(workId) { mutableStateOf(false) }
-    var pendingPlan by remember { mutableStateOf<org.json.JSONObject?>(null) }
-    var picking by remember { mutableStateOf(false) }
-    var candidates by remember { mutableStateOf(emptyList<Pair<String, String>>()) }
-    var matchQuery by remember { mutableStateOf("") }
+    var query by rememberSaveable(selected) { mutableStateOf("") }
+    var actorQuery by rememberSaveable(selected) { mutableStateOf("") }
+    var actorSort by rememberSaveable(selected) { mutableStateOf("works") }
+    var mode by rememberSaveable(selected) { mutableStateOf("works") }
+    var selectedPlaylist by rememberSaveable(selected) { mutableStateOf("") }
+    var expandedFilters by rememberSaveable(selected) { mutableStateOf(false) }
+    val context = LocalContext.current.applicationContext
+    val preferences = remember(context) { context.getSharedPreferences("mdc_display", 0) }
+    var listLayout by rememberSaveable { mutableStateOf(preferences.getBoolean("list_layout", false)) }
+    val search = MdcWorkQuery(query.trim(), selection)
+    val personSearch = MdcPeopleQuery(actorQuery.trim(), actorSort)
     var editingConnection by remember { mutableStateOf<CatalogConnection?>(null) }
     var editor by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf("") }
@@ -71,12 +75,22 @@ private fun MdcCatalogState.Browse(
             catch (_: Exception) { supportsTvBox = false }
         }
     }
+    val worksScroll = key(selected) { rememberLazyGridState() }
+    val peopleScroll = key(selected) { rememberLazyGridState() }
+    val actorScroll = key(selected, selection.actor) { rememberLazyGridState() }
+    val playlistsScroll = key(selected) { rememberLazyGridState() }
+    val membersScroll = key(selected, selectedPlaylist) { rememberLazyGridState() }
+    val detailScroll = key(selected, workId) { rememberLazyGridState() }
+    val libraryScroll = when {
+        mode == "actors" -> peopleScroll
+        mode == "playlists" -> if (selectedPlaylist.isBlank()) playlistsScroll else membersScroll
+        selection.actor.isNotBlank() -> actorScroll
+        else -> worksScroll
+    }
     if (showTvBox && tvbox != null) {
         MdcTvBoxScreen(tvbox, viewModel, onBack = { showTvBox = false })
         return
     }
-    val libraryScroll = rememberLazyGridState()
-    val detailScroll = rememberLazyGridState()
     val loader = rememberMdcImageLoader(provider)
     var discoveryAttempt by remember { mutableIntStateOf(0) }
     var discoveryError by remember { mutableStateOf<String?>(null) }
@@ -97,69 +111,91 @@ private fun MdcCatalogState.Browse(
         val requestedWork = workId
         val requestedMode = mode
         val requestedPlaylist = selectedPlaylist
-        val requestedActor = selection.actor
-        if (next == null) submittedQuery = query
-        val filters = if (next != null) {
-            org.json.JSONObject(loadedFilters?.toString() ?: return).put("cursor", next)
-        } else selection.request(submittedQuery)
-
-        if (next == null && requestedWork == null) {
-            facetJob?.cancel()
-            actorJob?.cancel()
-            if (requestedMode == "works") {
-                facetData = org.json.JSONObject()
-                loadFacets(p, filters)
-                loadActor(p, requestedActor)
-            }
-        }
         job = scope.launch {
             previous?.join()
             busy = true; error = null
             try {
-                if (requestedWork != null) detail = p.detail(com.shadow.media.model.MediaKey(p.descriptor.id, requestedWork)).item
-                else if (requestedMode == "playlists") {
-                    playlists = p.playlists()
-                    if (requestedPlaylist.isNotBlank()) playlistWorks = p.playlistWorks(requestedPlaylist)
-                } else {
-                    val (page, count) = p.catalog(filters)
+                if (requestedWork != null) {
+                    val work = p.detail(com.shadow.media.model.MediaKey(p.descriptor.id, requestedWork)).item
                     ensureActive()
-                    rows = if (next == null) page.items else (rows + page.items).distinctBy { it.key }
-                    if (next == null) loadedFilters = filters
-                    cursor = page.nextPageToken
-                    total = count
-                }
+                    val card = rows.firstOrNull { it.key == work.key }
+                    detail = work.copy(year = work.year ?: card?.year, rating = work.rating ?: card?.rating)
+                } else if (requestedMode == "playlists") {
+                    if (requestedPlaylist.isBlank() || !playlistsLoaded) {
+                        val result = p.playlists()
+                        ensureActive()
+                        playlists = result
+                        playlistsLoaded = true
+                    }
+                    if (requestedPlaylist.isNotBlank()) {
+                        val result = p.playlistWorks(requestedPlaylist)
+                        ensureActive()
+                        playlistWorks = result
+                        loadedPlaylist = requestedPlaylist
+                    }
+                } else if (requestedMode == "works") loadWorks(p, search, next)
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = e.message }
+            catch (e: Exception) { error = e.message ?: "片库请求失败" }
             finally { busy = false }
         }
     }
-    LaunchedEffect(provider, mode, query) {
+    LaunchedEffect(provider, mode, personSearch) {
         peoplePageJob?.cancel()
-        val generation = ++peopleGeneration
-        peopleCursor = null
-        if (mode != "actors") return@LaunchedEffect
-        val p = provider ?: return@LaunchedEffect
-        people = emptyList()
-        delay(180)
-        loadPeoplePage(p, query.trim(), null, generation)
+        if (mode != "actors" || provider == null || loadedPeople == personSearch) return@LaunchedEffect
+        loadPeople(provider, personSearch, debounce = personSearch.text.isNotEmpty())
     }
-    LaunchedEffect(provider, workId) { if (provider != null) load() }
+    LaunchedEffect(provider, mode, workId, search, selectedPlaylist) {
+        if (provider == null) return@LaunchedEffect
+        job?.cancel()
+        error = null
+        when {
+            workId != null -> load()
+            mode == "playlists" -> if (!playlistsLoaded || selectedPlaylist.isNotBlank() && selectedPlaylist != loadedPlaylist) load()
+            mode == "works" && loadedQuery != search -> {
+                if (search.text.isNotBlank() && search.text != loadedQuery?.text) delay(300)
+                if (loadedQuery != search && job?.isActive != true) load()
+            }
+        }
+    }
+    LaunchedEffect(provider, mode, selection.actor) {
+        if (provider != null) loadActor(provider, if (mode == "works") selection.actor else "")
+    }
+    LaunchedEffect(provider, mode, search, expandedFilters, workId) {
+        facetJob?.cancel()
+        if (provider == null || mode != "works" || !expandedFilters || workId != null || loadedFacets == search) return@LaunchedEffect
+        if (search.text.isNotBlank() && loadedFacets?.text != search.text) delay(300)
+        loadFacets(provider, search)
+    }
+    LaunchedEffect(provider, mode, workId, search, personSearch, cursor, peopleCursor) {
+        if (provider == null || workId != null) return@LaunchedEffect
+        val next = when (mode) {
+            "works" -> cursor?.takeIf { loadedQuery == search }
+            "actors" -> peopleCursor?.takeIf { loadedPeople == personSearch }
+            else -> null
+        } ?: return@LaunchedEffect
+        snapshotFlow {
+            val info = libraryScroll.layoutInfo
+            val count = if (mode == "actors") people.size else rows.size
+            libraryScroll.firstVisibleItemIndex > 0 && info.totalItemsCount > count &&
+                (info.visibleItemsInfo.lastOrNull()?.index ?: -1) >= info.totalItemsCount - 5
+        }.first { it }
+        if (mode == "actors" && !peopleBusy && peopleError == null) loadPeople(provider, personSearch, next)
+        if (mode == "works" && !busy && error == null) load(next)
+    }
+    fun leaveActor() {
+        if (selection.actor.isBlank()) return
+        selection = MdcFilters()
+        expandedFilters = false
+        query = ""
+    }
     fun back() {
         job?.cancel()
         when {
             workId != null -> { workId = null; detail = null }
-            selected != null -> {
-                selected = null
-                rows = emptyList()
-                selection = MdcFilters()
-                query = ""
-                actorProfile = null
-                mode = "works"
-                selectedPlaylist = ""
-                playlistWorks = emptyList()
-                cursor = null
-                loadedFilters = null
-            }
+            mode == "playlists" && selectedPlaylist.isNotBlank() -> selectedPlaylist = ""
+            mode == "works" && selection.actor.isNotBlank() -> { mode = "actors"; leaveActor() }
+            mode != "works" -> mode = "works"
+            selected != null -> selected = null
             else -> viewModel.back()
         }
     }
@@ -169,10 +205,28 @@ private fun MdcCatalogState.Browse(
             navigationIcon = { TextButton(onClick = ::back) { Text("返回") } },
             actions = { if (connection == null) TextButton(onClick = {
                 editingConnection = null; name = ""; url = ""; token = ""; preferenceSpace = ""; includeInSearch = false; allowHttp = false; editor = true
-            }) { Text("添加来源") } })
+            }) { Text("添加来源") }
+            else if (mode == "works" && workId == null) TextButton(onClick = {
+                listLayout = !listLayout
+                preferences.edit { putBoolean("list_layout", listLayout) }
+            }) { Text(if (listLayout) "海报视图" else "列表视图") } })
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         error?.let { Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error) }
-        LazyVerticalGrid(GridCells.Adaptive(150.dp), state = if (workId == null) libraryScroll else detailScroll, contentPadding = PaddingValues(16.dp),
+        if (connection != null && workId == null) {
+            LazyRow(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                item { FilterChip(mode == "works" && selection.actor.isBlank(), {
+                    leaveActor()
+                    mode = "works"
+                }, { Text("作品库") }) }
+                item { FilterChip(mode == "actors" || mode == "works" && selection.actor.isNotBlank(),
+                    { leaveActor(); mode = "actors" }, { Text("演员库") }) }
+                item { FilterChip(mode == "playlists", { leaveActor(); selectedPlaylist = ""; mode = "playlists" }, { Text("我的片单") }) }
+                if (supportsTvBox) item { TextButton(onClick = { showTvBox = true }) { Text("TVBox") } }
+            }
+        }
+        val list = mode == "works" && listLayout && connection != null && workId == null
+        LazyVerticalGrid(if (list) GridCells.Fixed(1) else GridCells.Adaptive(136.dp), state = if (workId == null) libraryScroll else detailScroll, contentPadding = PaddingValues(16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (connection == null) {
                 discoveryError?.let { message -> item(span = { GridItemSpan(maxLineSpan) }) {
@@ -197,287 +251,140 @@ private fun MdcCatalogState.Browse(
                     }
                 } }
             } else if (workId != null) {
-                detail?.let { item ->
+                val work = detail
+                if (work != null && provider != null) {
+                    item(key = work.key.stableId, span = { GridItemSpan(maxLineSpan) }) {
+                        MdcWorkDetail(viewModel, provider, work, loader) { filters ->
+                            selection = filters
+                            query = ""
+                            mode = "works"
+                            workId = null
+                            detail = null
+                        }
+                    }
+                } else if (!busy && error != null) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            item.posterUrl?.let { if (loader != null) MdcArtwork(it, item.title, loader, Modifier.height(240.dp).fillMaxWidth()) }
-                            Text(item.title, style = MaterialTheme.typography.headlineSmall)
-                            Text(item.subtitle.orEmpty())
-                            MdcRelatedFilters(provider!!, item) { filters ->
-                                selection = filters
-                                query = ""
-                                mode = "works"
-                                workId = null
-                                detail = null
+                        OutlinedButton(onClick = { load() }) { Text("重试作品详情") }
+                    }
+                }
+            } else if (provider != null) {
+                item(key = "mdc-header-" + mode, span = { GridItemSpan(maxLineSpan) }) {
+                    Column(Modifier.fillMaxWidth()) {
+                        when (mode) {
+                            "actors" -> {
+                                MdcSearchField(actorQuery, "搜索演员姓名或别名", { actorQuery = it }) {
+                                    loadPeople(provider, personSearch)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    FilterChip(actorSort == "works", { actorSort = "works" }, { Text("库内作品数") })
+                                    FilterChip(actorSort == "name", { actorSort = "name" }, { Text("姓名") })
+                                    Text("已显示 ${people.size} 位", style = MaterialTheme.typography.labelLarge)
+                                }
+                                if (peopleBusy && people.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
+                                if (people.isEmpty() && !peopleBusy && peopleError == null && loadedPeople == personSearch) {
+                                    Text("没有匹配的演员，试试姓名或别名")
+                                }
                             }
-                            Button(enabled = !busy, onClick = {
-                                job?.cancel()
-                                job = scope.launch {
-                                    busy = true; error = null
-                                    try {
-                                        val plan = provider!!.plan(item.key)
-                                        if (plan.optJSONObject("emby") == null &&
-                                            (plan.optJSONArray("sources")?.length() ?: 0) > 1) {
-                                            pendingPlan = plan
-                                        } else if (plan.optJSONObject("emby") == null && (plan.optJSONArray("sources")?.length() ?: 0) == 0) {
-                                            findSources = true
-                                        } else viewModel.playMdc(provider!!, item.key, preparedPlan = plan)
+                            "playlists" -> {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    val current = playlists.find { it.id == selectedPlaylist }
+                                    Text(current?.name ?: "我的片单", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                                    if (selectedPlaylist.isNotBlank()) TextButton(onClick = { selectedPlaylist = "" }) { Text("所有片单") }
+                                    TextButton(enabled = !busy, onClick = { load() }) { Text("刷新") }
+                                }
+                                if (!busy && error == null) {
+                                    if (selectedPlaylist.isBlank() && playlistsLoaded && playlists.isEmpty()) Text("暂无片单")
+                                    if (selectedPlaylist == loadedPlaylist && playlistWorks.isEmpty()) Text("这份片单暂无作品")
+                                }
+                            }
+                            else -> {
+                                if (selection.actor.isNotBlank()) {
+                                    val profile = actorProfile?.takeIf { it.optString("id") == selection.actor }
+                                    when {
+                                        profile != null -> {
+                                            val portrait = people.find { it.id == selection.actor }?.imageUrl ?: provider.portrait(profile)
+                                            MdcActorHeader(profile, portrait, loader, selection) { selection = it }
+                                        }
+                                        actorError != null -> TextButton(onClick = { loadActor(provider, selection.actor) }) {
+                                            Text("演员资料暂不可用 · 重试")
+                                        }
+                                        else -> Text("正在读取演员资料…")
                                     }
-                                    catch (e: CancellationException) { throw e }
-                                    catch (e: Exception) { error = e.message }
-                                    finally { busy = false }
                                 }
-                            }) { Text("播放 / 继续观看") }
-                            TextButton(enabled = !busy, onClick = {
-                                job = scope.launch {
-                                    busy = true; error = null
-                                    try {
-                                        val plan = provider!!.plan(item.key, online = true)
-                                        if ((plan.optJSONArray("sources")?.length() ?: 0) == 0) {
-                                            findSources = true
-                                        } else pendingPlan = plan
-                                    } catch (e: CancellationException) { throw e }
-                                    catch (e: Exception) { error = e.message }
-                                    finally { busy = false }
+                                MdcSearchField(query, "片名、番号、演员、片商", { query = it }) { load() }
+                                MdcWorkControls(selection, facetData, rows.size, total, expandedFilters,
+                                    toggle = { expandedFilters = !expandedFilters }, change = { selection = it },
+                                    clear = { selection = MdcFilters(); query = "" })
+                                if (expandedFilters) {
+                                    when {
+                                        facetError != null -> TextButton(onClick = { loadFacets(provider, search) }) { Text("筛选统计暂不可用 · 重试") }
+                                        loadedFacets != search -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                                    }
+                                    MdcAdvancedFilters(provider, selection, facetData) { selection = it }
+                                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                                        expandedFilters = false
+                                        scope.launch { libraryScroll.scrollToItem(0) }
+                                    }) { Text("收起筛选 · 查看作品") }
                                 }
-                            }) { Text("在线版本与线路") }
-                            TextButton(enabled = !busy, onClick = {
-                                matchQuery = item.subtitle?.substringBefore(" · ").orEmpty().ifBlank { item.title }
-                                picking = true
-                            }) { Text("选择或更换 Emby 影片") }
-                            TextButton(onClick = { findSources = true }) { Text("在影视仓跨站找片") }
-                            Text(item.overview.orEmpty())
+                                if (loadedQuery == search && rows.isEmpty() && !busy && error == null) {
+                                    Text("没有匹配的作品，试试其他关键词或筛选条件")
+                                    TextButton(onClick = { selection = MdcFilters(); query = "" }) { Text("清除条件") }
+                                }
+                            }
                         }
                     }
                 }
-            } else {
-                item(span = { GridItemSpan(maxLineSpan) }) { Column {
-                    Row {
-                        if (supportsTvBox) TextButton(onClick = { showTvBox = true }) { Text("TVBox") }
-                        TextButton(onClick = { mode = "works"; selection = MdcFilters(); query = ""; load() }) { Text("全部作品") }
-                        TextButton(enabled = !busy, onClick = { mode = "playlists"; load() }) { Text("我的片单") }
-                        TextButton(enabled = !busy, onClick = { mode = "actors"; query = "" }) { Text("演员库") }
-                    }
-                    if (mode == "works" && selection.actor.isNotBlank()) actorProfile?.let { profile ->
-                        Text(profile.optString("name"), style = MaterialTheme.typography.headlineSmall)
-                        profile.optJSONArray("aliases")?.let { aliases ->
-                            Text((0 until aliases.length()).joinToString(" / ") { aliases.getString(it) })
-                        }
-                        profile.optString("biography").takeUnless { it.isBlank() || it == "null" }?.let { Text(it) }
-                        val years = profile.optJSONArray("years")
-                        if (years != null && years.length() > 0) Text("本库作品年份：${years.getInt(years.length() - 1)}–${years.getInt(0)}")
-                        listOf("collaborators" to "合作演员", "organizations" to "合作机构", "series" to "参演系列").forEach { (key, caption) ->
-                            val values = profile.optJSONArray(key)
-                            if (values != null && values.length() > 0) {
-                                Text(caption, style = MaterialTheme.typography.titleSmall)
-                                androidx.compose.foundation.lazy.LazyRow {
-                                    items(values.length()) { index ->
-                                        val value = values.getJSONObject(index)
-                                        SuggestionChip(onClick = {
-                                            when (key) {
-                                                "collaborators" -> selection = selection.copy(actor = value.getString("id"))
-                                                "series" -> selection = selection.copy(series = value.getString("id"))
-                                                else -> selection = selection.copy(studio = value.getString("id"))
-                                            }
-                                            query = ""; load()
-                                        }, label = { Text("${value.getString("name")} · ${value.getInt("count")}") })
+                when (mode) {
+                    "playlists" -> {
+                        if (selectedPlaylist.isBlank()) {
+                            items(playlists, key = { "playlist:" + it.id }) { playlist ->
+                                Card(onClick = { selectedPlaylist = playlist.id }) {
+                                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(playlist.name, style = MaterialTheme.typography.titleMedium)
+                                        Text("${playlist.workCount} 部作品", color = MaterialTheme.colorScheme.primary)
                                     }
                                 }
                             }
-                        }
-                    }
-                    OutlinedTextField(query, { query = it }, label = { Text(if (mode == "actors") "搜索演员姓名或别名" else "番号、标题或演员") }, modifier = Modifier.fillMaxWidth())
-                    if (mode == "works") {
-                    Text("$total 部作品", style = MaterialTheme.typography.titleSmall)
-                    TextButton(onClick = { expandedFilters = !expandedFilters }) { Text(if (expandedFilters) "收起筛选" else "分类与筛选") }
-                    if (expandedFilters) {
-                    OutlinedTextField(selection.year, { selection = selection.copy(year = it) }, label = { Text("发行年份") }, modifier = Modifier.fillMaxWidth())
-                    val decades = facetData.optJSONArray("decades")
-                    if (decades != null) androidx.compose.foundation.lazy.LazyRow {
-                        items(decades.length()) { index ->
-                            val value = decades.getJSONObject(index)
-                            if (value.getString("id") != "unknown") FilterChip(selection.decade == value.getString("id"), {
-                                selection = selection.copy(decade = if (selection.decade == value.getString("id")) "" else value.getString("id"), year = "", unknownYear = false); load()
-                            }, { Text("${value.getString("name")} 年代 · ${value.getInt("count")}") })
-                        }
-                    }
-                    val organizations = facetData.optJSONArray("organizations")
-                    if (organizations != null && organizations.length() > 0) Text("片商及制作机构")
-                    if (organizations != null) androidx.compose.foundation.lazy.LazyRow {
-                        items(organizations.length()) { index ->
-                            val value = organizations.getJSONObject(index)
-                            FilterChip(selection.studio == value.getString("id"), {
-                                selection = selection.copy(studio = if (selection.studio == value.getString("id")) "" else value.getString("id"))
-                                load()
-                            }, { Text(value.getString("name")) })
-                        }
-                    }
-                    listOf("labels" to "厂牌", "platforms" to "发布平台", "series" to "作品系列").forEach { (key, caption) ->
-                        val choices = facetData.optJSONArray(key)
-                        if (choices != null && choices.length() > 0) {
-                            Text(caption, style = MaterialTheme.typography.titleSmall)
-                            androidx.compose.foundation.lazy.LazyRow {
-                                items(choices.length()) { index ->
-                                    val choice = choices.getJSONObject(index)
-                                    val id = choice.getString("id")
-                                    val current = when (key) { "labels" -> selection.label; "platforms" -> selection.platform; else -> selection.series }
-                                    FilterChip(current == id, {
-                                        val next = if (current == id) "" else id
-                                        when (key) { "labels" -> selection = selection.copy(label = next); "platforms" -> selection = selection.copy(platform = next); else -> selection = selection.copy(series = next) }
-                                        load()
-                                    }, { Text("${choice.getString("name")} · ${choice.getInt("count")}") })
+                        } else if (loadedPlaylist == selectedPlaylist) {
+                            itemsIndexed(playlistWorks, key = { _, item -> "playlist-work:" + item.first },
+                                span = { _, _ -> GridItemSpan(maxLineSpan) }) { index, work ->
+                                Card(onClick = { workId = work.first; detail = null }, modifier = Modifier.fillMaxWidth()) {
+                                    Text("${index + 1}  ·  ${work.second}", Modifier.padding(16.dp))
                                 }
                             }
                         }
                     }
-                    if (facetError != null) TextButton(onClick = {
-                        val p = provider
-                        val current = loadedFilters
-                        if (p != null && current != null) loadFacets(p, current)
-                    }) { Text("重试筛选统计") }
-                    if (actorError != null && selection.actor.isNotBlank()) TextButton(onClick = {
-                        provider?.let { loadActor(it, selection.actor) }
-                    }) { Text("重试演员资料") }
-                    MdcTagFilters(facetData.optJSONArray("tags"), selection.tag) { selection = selection.copy(tag = it); load() }
-                    Row {
-                        Checkbox(selection.unknownYear, { selection = selection.copy(unknownYear = it, year = "", decade = ""); load() })
-                        Text("发行年待补")
-                    }
-                    Row {
-                        listOf("added" to "最近入库", "newest" to "最新发行", "title" to "片名").forEach { (key, text) ->
-                            FilterChip(selection.sort == key, { selection = selection.copy(sort = key); load() }, { Text(text) })
+                    "actors" -> {
+                        items(people, key = { "actor:" + it.id }) { person ->
+                            MdcActorCard(person, loader) {
+                                selection = MdcFilters(actor = person.id, actorName = person.name)
+                                mode = "works"; query = ""; expandedFilters = false
+                            }
                         }
-                    }
-                    listOf("genres" to "题材", "forms" to "形式", "regions" to "制作地区").forEach { (key, label) ->
-                        val values = facetData.optJSONArray(key)
-                        if (values != null && values.length() > 0) {
-                            Text(label)
-                            androidx.compose.foundation.lazy.LazyRow {
-                                items(values.length()) { index ->
-                                    val value = values.getJSONObject(index)
-                                    val current = when (key) { "genres" -> selection.genre; "forms" -> selection.form; else -> selection.region }
-                                    FilterChip(current == value.getString("id"), {
-                                        val next = if (current == value.getString("id")) "" else value.getString("id")
-                                        when (key) { "genres" -> selection = selection.copy(genre = next); "forms" -> selection = selection.copy(form = next); else -> selection = selection.copy(region = next) }
-                                        load()
-                                    }, { Text(value.getString("name")) })
+                        if (peopleCursor != null || peopleError != null || peopleBusy && people.isNotEmpty()) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                if (peopleBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                                else OutlinedButton(onClick = { loadPeople(provider, personSearch, peopleCursor) }) {
+                                    Text(if (peopleError == null) "加载更多演员" else "重试演员目录")
                                 }
                             }
                         }
                     }
-                    Row {
-                        listOf("all" to "全部", "emby" to "Emby", "files" to "有文件", "metadata" to "仅资料").forEach { (key, label) ->
-                            FilterChip(selection.status == key, { selection = selection.copy(status = key); load() }, { Text(label) })
+                    else -> {
+                        items(rows, key = { it.key.stableId }) { item ->
+                            MdcCatalogCard(item, loader, list) { detail = null; workId = item.key.itemId }
                         }
-                    }
-                    TextButton(onClick = {
-                        selection = MdcFilters()
-                        query = ""
-                        load()
-                    }) { Text("清除条件") }
-                    }
-                    }
-                    TextButton(enabled = !busy, onClick = { load() }) { Text("搜索 / 刷新") }
-                } }
-                if (mode == "playlists") {
-                    if (!busy && playlists.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { Text("暂无片单") }
-                    items(playlists, key = { "playlist:" + it.id }) { playlist ->
-                        Card(onClick = { selectedPlaylist = playlist.id; load() }) {
-                            Column(Modifier.padding(16.dp)) { Text(playlist.name); Text("${playlist.workCount} 部") }
-                        }
-                    }
-                    items(playlistWorks, key = { "playlist-work:" + it.first }) { work ->
-                        Card(onClick = { workId = work.first; detail = null }) {
-                            Text(work.second, Modifier.padding(16.dp))
+                        if (cursor != null || error != null) item(span = { GridItemSpan(maxLineSpan) }) {
+                            OutlinedButton(enabled = !busy && (loadedQuery == search || error != null),
+                                onClick = { load(if (error != null) failedCursor else cursor) }) {
+                                Text(if (error == null) "加载下一页" else "重试作品")
+                            }
                         }
                     }
                 }
-                if (mode == "actors") items(people, key = { it.id }) { person ->
-                    Card(onClick = { selection = selection.copy(actor = person.id); mode = "works"; query = ""; actorProfile = null; load() }) {
-                        Column(Modifier.padding(16.dp)) {
-                            if (loader != null) MdcArtwork(person.imageUrl, person.name, loader,
-                                Modifier.fillMaxWidth().height(150.dp), "暂无头像")
-                            Text(person.name)
-                            Text(person.aliases.joinToString(" / "))
-                            Text("${person.workCount} 部作品")
-                        }
-                    }
-                }
-                if (mode == "actors" && (peopleCursor != null || peopleError != null || peopleBusy)) item(span = { GridItemSpan(maxLineSpan) }) {
-                    if (peopleBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    else TextButton(onClick = {
-                        val p = provider ?: return@TextButton
-                        val generation = peopleGeneration
-                        val next = peopleCursor.takeIf { peopleError == null }
-                        peoplePageJob = scope.launch { loadPeoplePage(p, query.trim(), next, generation) }
-                    }) { Text(if (peopleError == null) "加载更多演员" else "重试演员目录") }
-                }
-                if (mode == "works") {
-                items(rows, key = { it.key.stableId }) { item ->
-                    Card(onClick = { detail = null; workId = item.key.itemId }) { Column(Modifier.padding(8.dp)) {
-                        if (loader != null) MdcArtwork(item.posterUrl, item.title, loader, Modifier.fillMaxWidth().height(180.dp))
-                        Text(item.title, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                        Text(item.subtitle.orEmpty(), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-                    } }
-                }
-                }
-                cursor?.takeIf { mode == "works" }?.let { next -> item(span = { GridItemSpan(maxLineSpan) }) {
-                    OutlinedButton(enabled = !busy, onClick = { load(next) }) { Text("加载下一页") }
-                } }
             }
         }
     }
-    if (findSources) detail?.let { work ->
-        MdcCrossSiteSearch(work, viewModel, onClose = { findSources = false })
-    }
-    pendingPlan?.let { plan ->
-        AlertDialog(onDismissRequest = { pendingPlan = null }, title = { Text("版本与线路") },
-            text = { Column {
-                val sources = plan.getJSONArray("sources")
-                repeat(sources.length()) { index ->
-                    val source = sources.getJSONObject(index)
-                    TextButton(enabled = !busy, onClick = {
-                        job = scope.launch {
-                            busy = true; error = null
-                            try {
-                                viewModel.playMdc(provider!!, detail!!.key, plan, source)
-                                pendingPlan = null
-                            } catch (e: CancellationException) { throw e }
-                            catch (e: Exception) { error = e.message }
-                            finally { busy = false }
-                        }
-                    }) { Text(source.optString("label", "线路 ${index + 1}")) }
-                }
-            } }, confirmButton = { TextButton(onClick = { pendingPlan = null }) { Text("关闭") } })
-    }
-    if (picking) AlertDialog(onDismissRequest = { if (!busy) picking = false }, title = { Text("关联 Emby 影片") },
-        text = { Column {
-            OutlinedTextField(matchQuery, { matchQuery = it }, label = { Text("搜索 Emby 条目") })
-            TextButton(enabled = !busy, onClick = {
-                job = scope.launch {
-                    busy = true; error = null
-                    try { candidates = provider!!.candidates(detail!!.key, matchQuery) }
-                    catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { error = e.message }
-                    finally { busy = false }
-                }
-            }) { Text("查找") }
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 320.dp)) {
-                items(candidates.size) { index ->
-                    val candidate = candidates[index]
-                    TextButton(enabled = !busy, onClick = {
-                        job = scope.launch {
-                            busy = true; error = null
-                            try { provider!!.bind(detail!!.key, candidate.first); picking = false; candidates = emptyList() }
-                            catch (e: CancellationException) { throw e }
-                            catch (e: Exception) { error = e.message }
-                            finally { busy = false }
-                        }
-                    }) { Text(candidate.second + " · " + candidate.first) }
-                }
-            }
-        } }, confirmButton = { TextButton(enabled = !busy, onClick = { picking = false }) { Text("关闭") } })
     if (editor) AlertDialog(onDismissRequest = { if (!busy) editor = false }, title = { Text(if (editingConnection == null) "添加 MDC" else "编辑 MDC") },
         text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }

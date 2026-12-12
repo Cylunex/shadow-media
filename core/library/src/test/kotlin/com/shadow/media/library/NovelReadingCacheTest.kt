@@ -28,6 +28,8 @@ class NovelReadingCacheTest {
         val requests = CopyOnWriteArrayList<String>()
         val progressBodies = CopyOnWriteArrayList<String>()
         @Volatile var remotePosition: JSONObject? = null
+        var historical: JSONObject? = null
+        var savedAt: String? = null
         var canonical = "work"
         var detail = "work"
         var badVersion = false
@@ -76,7 +78,9 @@ class NovelReadingCacheTest {
                             val opening = JSONObject().put("version_id", version).put("quality", "exact").put("revision", remote?.getLong("revision") ?: 0)
                                 .put("first_chapter_id", "c0").put("position", remote ?: JSONObject.NULL)
                                 .put("chapters", if (sparse || remote != null) JSONArray() else JSONArray((0 until total).map(::chapter)))
-                            if (remote != null) opening.put("chapter_offset", requireNotNull(selected).removePrefix("c").toInt())
+                            savedAt = url.queryParameter("saved_at")
+                            if (savedAt != null && historical != null) opening.put("mapping_basis", "saved_position").put("position", historical)
+                            if (selected != null) opening.put("chapter_offset", selected.removePrefix("c").toInt())
                             json(opening)
                         }
                         path.endsWith("/contents") && sparse -> {
@@ -134,6 +138,69 @@ class NovelReadingCacheTest {
 
     private fun remote(row: Int, revision: Int) = JSONObject().put("version_id", "v1").put("chapter_id", "c$row")
         .put("ratio", .5).put("revision", revision).put("anchor", JSONObject())
+
+    private fun visit() = JSONObject("""{"work_id":"work","version_id":"v1","chapter_id":"c2","last":1797000001.125}""")
+
+    @Test fun calendarRevisitDoesNotSeedProgressAndOnlyExplicitResumeUsesCurrentRevision() = runBlocking {
+        Service().use { service ->
+            service.remotePosition = remote(5, 12)
+            service.historical = remote(2, 4).put("updated_at", 1797000001.125).put("ratio", .25)
+            val repo = repository(service)
+            val library = LibraryRepository(RuntimeEnvironment.getApplication())
+            val id = NovelRepository.stateId(novelScope(service.c), "work")
+            val preview = repo.revisit(service.c, visit(), historical = true)
+            assertEquals(1797000001.125, service.savedAt!!.toDouble(), 0.0)
+            val location = JSONObject(preview.prepared.locator!!)
+            assertEquals(.25, location.getJSONObject("locations").getDouble("progression"), .00001)
+            assertNull(repo.dao.state(id))
+            assertNull(library.dao.progress(preview.prepared.asset.id))
+            assertTrue(service.progressBodies.isEmpty())
+            location.getJSONObject("locations").put("progression", .42)
+            repo.continueRevisit(preview, location)
+            assertTrue(repo.dao.state(id)!!.pending)
+            assertTrue(repo.sync())
+            val body = JSONObject(service.progressBodies.single())
+            assertEquals("c2", body.getString("chapter_id"))
+            assertEquals(.42, body.getDouble("ratio"), .00001)
+            assertEquals(12L, body.getLong("expected_revision"))
+        }
+    }
+
+    @Test fun ignoreMissingHistoricalBasisMismatchedChapterOrTimestampEvenWithCachedBody() = runBlocking {
+        Service().use { service ->
+            val repo = repository(service)
+            service.remotePosition = remote(2, 7)
+            val regular = repo.prepare(service.c, "work")
+            val id = NovelRepository.stateId(novelScope(service.c), "work")
+            val previous = repo.dao.state(id)
+            for (position in listOf(null, remote(3, 1).put("updated_at", 1797000001.125), remote(2, 3).put("updated_at", 1797000001.0))) {
+                service.historical = position
+                assertTrue(runCatching { repo.revisit(service.c, visit(), true) }.isFailure)
+            }
+            assertEquals(previous, repo.dao.state(id))
+            assertEquals("chapters/c2.xhtml", JSONObject(regular.locator!!).getString("href"))
+        }
+    }
+
+    @Test fun journalRetainsPreciseAnchorAndRefusesToReplacePositionChangedDuringPreview() = runBlocking {
+        Service().use { service ->
+            val repo = repository(service)
+            val id = NovelRepository.stateId(novelScope(service.c), "work")
+            service.remotePosition = remote(1, 6)
+            val anchor = JSONObject().put("text_v1", JSONObject().put("offset", 7).put("text_hash", "a".repeat(64)))
+            val note = visit().put("ratio", .27).put("anchor", anchor)
+            val target = repo.revisit(service.c, note, historical = false)
+            assertNull(service.savedAt)
+            val locator = JSONObject(target.prepared.locator!!)
+            assertEquals(7, locator.getJSONObject("native_text").getInt("offset"))
+            assertEquals("chapters/c2.xhtml", locator.getString("href"))
+            repo.prepare(service.c, "work")
+            val previous = repo.dao.state(id)
+            assertTrue(runCatching { repo.continueRevisit(target, locator) }.isFailure)
+            assertEquals(previous, repo.dao.state(id))
+            assertTrue(service.progressBodies.isEmpty())
+        }
+    }
 
     @Test fun cachedAndUncachedChapterTurnsPreserveTheRevisionUntilRemoteProgressIsAccepted() = runBlocking {
         for (cached in listOf(false, true)) {

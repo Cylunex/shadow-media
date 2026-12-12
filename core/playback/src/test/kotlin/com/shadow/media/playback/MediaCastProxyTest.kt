@@ -20,6 +20,34 @@ class MediaCastProxyTest {
     private val context: android.content.Context get() = RuntimeEnvironment.getApplication()
     private val loopback = InetAddress.getByName("127.0.0.1")
     private val client = OkHttpClient()
+    @Test fun explicitHlsOnlyOverridesGenericMimeAtTheRoot() {
+        MockWebServer().use { upstream ->
+            val generic = "application/octet-stream"
+            val playlist = "application/vnd.apple.mpegurl"
+            upstream.enqueue(MockResponse().setHeader("Content-Type", "$generic; charset=UTF-8")
+                .setBody("#EXTM3U\n#EXTINF:2,\nchunk?signature=private\n#EXT-X-ENDLIST"))
+            upstream.enqueue(MockResponse().setHeader("Content-Type", generic).setBody("binary media"))
+            upstream.enqueue(MockResponse().setHeader("Content-Type", "video/mp4").setBody("explicit video"))
+            val entry = ExternalMediaEntry("id", "mdc:test", "Movie", upstream.url("/stream").toString(), mimeType = playlist)
+            MediaCastProxy(context, entry, loopback, loopback, null, playlist).use { proxy ->
+                val manifest = client.newCall(Request.Builder().url(proxy.url).build()).execute().use {
+                    assertEquals(playlist, it.header("Content-Type"))
+                    it.body.string()
+                }
+                assertFalse(manifest.contains("private"))
+                val chunk = manifest.lineSequence().first { it.startsWith("http:") }
+                client.newCall(Request.Builder().url(chunk).build()).execute().use {
+                    assertEquals(generic, it.header("Content-Type"))
+                    assertEquals("binary media", it.body.string())
+                }
+                client.newCall(Request.Builder().url(proxy.url).build()).execute().use {
+                    assertEquals("video/mp4", it.header("Content-Type"))
+                    assertEquals("explicit video", it.body.string())
+                }
+            }
+        }
+    }
+
     @Test fun `file bridge serves bounded inclusive ranges and HEAD then closes its listener`() {
         val file = java.io.File(context.cacheDir, "cast.mp4").apply { writeText("0123456789") }
         val proxy = MediaCastProxy(context, ExternalMediaEntry("id", "local", "movie", file.toURI().toString()), loopback, loopback, null)

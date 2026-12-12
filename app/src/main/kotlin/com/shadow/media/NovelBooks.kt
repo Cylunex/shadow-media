@@ -2,30 +2,29 @@ package com.shadow.media
 
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.shadow.media.library.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import org.json.JSONObject
 
 internal data class NovelArtwork(val repository: NovelRepository, val connection: CatalogConnection)
@@ -53,24 +52,9 @@ internal val LocalNovelArtwork = staticCompositionLocalOf<NovelArtwork?> { null 
             } }
         }
     }
-    val scheme = MaterialTheme.colorScheme
-    val (paper, ink) = when ((work.optString("title").hashCode() and Int.MAX_VALUE) % 3) {
-        0 -> scheme.primaryContainer to scheme.onPrimaryContainer
-        1 -> scheme.secondaryContainer to scheme.onSecondaryContainer
-        else -> scheme.tertiaryContainer to scheme.onTertiaryContainer
-    }
-    Box(modifier.aspectRatio(aspectRatio).clip(RoundedCornerShape(14.dp)).background(Brush.verticalGradient(
-        listOf(paper, paper.copy(alpha = .78f)))), contentAlignment = Alignment.Center) {
+    Box(modifier.aspectRatio(aspectRatio).clip(RoundedCornerShape(10.dp))) {
         if (bitmap != null) Image(bitmap!!, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        else {
-            Box(Modifier.align(Alignment.CenterStart).width(5.dp).fillMaxHeight().background(ink.copy(alpha = .10f)))
-            Column(Modifier.padding(horizontal = if (showAuthor) 12.dp else 8.dp, vertical = if (showAuthor) 10.dp else 6.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(work.optString("title").take(18), style = if (showAuthor) MaterialTheme.typography.titleSmall else MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Serif,
-                    fontWeight = FontWeight.Medium, color = ink, maxLines = if (showAuthor) 4 else 3, overflow = TextOverflow.Ellipsis)
-                if (showAuthor && work.optString("author").isNotBlank()) Text(work.optString("author"), style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1, color = ink.copy(alpha = .8f), overflow = TextOverflow.Ellipsis)
-            }
-        }
+        else NovelFallbackCover(work.optString("title"), if (showAuthor) work.optString("author") else "")
     }
 }
 
@@ -129,7 +113,9 @@ internal val LocalNovelArtwork = staticCompositionLocalOf<NovelArtwork?> { null 
 internal fun serialLabel(value: String) = when (value) { "completed" -> "完结"; "ongoing" -> "连载"; "hiatus" -> "停更"; else -> "" }
 
 @OptIn(ExperimentalLayoutApi::class)
-@Composable internal fun NovelWorkOverview(work: JSONObject, enabled: Boolean, canSearch: Boolean, onRead: () -> Unit, onAuthor: () -> Unit, onSearch: () -> Unit) {
+@Composable internal fun NovelWorkOverview(work: JSONObject, enabled: Boolean, canSearch: Boolean, onRead: () -> Unit,
+    onAuthor: () -> Unit, onSearch: () -> Unit, actions: NovelWorkActions? = null,
+    onContents: (() -> Unit)? = null, progress: JSONObject? = work.optJSONObject("progress")) {
     val readable = novelCanRead(work) && work.novelObjects("versions").any { !it.isNull("id") && it.optString("id").isNotBlank() }
     var expanded by rememberSaveable(work.optString("id")) { mutableStateOf(false) }
     var overflowing by remember(work.optString("description")) { mutableStateOf(false) }
@@ -145,14 +131,61 @@ internal fun serialLabel(value: String) = when (value) { "completed" -> "完结"
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(enabled = enabled && readable, onClick = onRead, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
-                Icon(Icons.AutoMirrored.Rounded.MenuBook, null, Modifier.size(20.dp)); Spacer(Modifier.width(8.dp))
-                Text(if (!readable) "暂无可读版本" else if (work.optJSONObject("progress") != null) "继续阅读" else "开始阅读")
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(enabled = enabled && readable, onClick = onRead, modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp)) {
+                if (readable && onContents == null) { Icon(Icons.AutoMirrored.Rounded.MenuBook, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)) }
+                Text(if (!readable) "暂无可读版本" else if (progress != null) "继续阅读" else "开始阅读")
             }
-            FilledTonalButton(enabled = enabled && canSearch, onClick = onSearch, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) {
-                Icon(Icons.Rounded.Search, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("找书源")
+            if (onContents != null) {
+                FilledTonalButton(enabled = enabled, onClick = onContents, modifier = Modifier.heightIn(min = 48.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp)) { Text("目录") }
+            } else {
+                FilledTonalButton(enabled = enabled && canSearch, onClick = onSearch, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) {
+                    Icon(Icons.Rounded.Search, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("找书源")
+                }
             }
+            if (actions != null) {
+                if (onContents != null) OutlinedButton(enabled = enabled && actions.onShelf != null, onClick = { actions.onShelf?.invoke() },
+                    modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text(if (work.optBoolean("on_shelf")) "已在书架" else "加入书架")
+                }
+                var expandedMenu by remember { mutableStateOf(false) }
+                Box {
+                    IconButton(enabled = enabled, onClick = { expandedMenu = true }) { Icon(Icons.Rounded.MoreHoriz, "更多作品操作") }
+                    DropdownMenu(expandedMenu, onDismissRequest = { expandedMenu = false }) {
+                        if (onContents != null) DropdownMenuItem(enabled = canSearch, text = { Text("换源 / 找书源") },
+                            onClick = { expandedMenu = false; onSearch() })
+                        DropdownMenuItem(text = { Text("本书日历") }, onClick = { expandedMenu = false; actions.onCalendar() })
+                        DropdownMenuItem(text = { Text("阅读手记") }, onClick = { expandedMenu = false; actions.onJournal() })
+                        DropdownMenuItem(text = { Text("本机摘录") }, onClick = { expandedMenu = false; actions.onNotes() })
+                        if (actions.onEdit != null || actions.onDeleteOrRestore != null) HorizontalDivider()
+                        actions.onEdit?.let { edit ->
+                            DropdownMenuItem(text = { Text("编辑资料") }, onClick = { expandedMenu = false; edit() })
+                        }
+                        actions.onDeleteOrRestore?.let { change ->
+                            val deleted = !work.isNull("deleted_at")
+                            DropdownMenuItem(text = { Text(if (deleted) "恢复作品" else "删除作品",
+                                color = if (deleted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error) },
+                                onClick = { expandedMenu = false; change() })
+                        }
+                    }
+                }
+            }
+        }
+        val lastChapter = progress?.let { position ->
+            val remote = work.optJSONObject("progress")
+            work.novelId("last_chapter_title")?.takeIf {
+                position.novelId("chapter_id") == remote?.novelId("chapter_id") && position.novelId("version_id") == remote?.novelId("version_id")
+            } ?: position.optJSONObject("anchor")?.optJSONObject("media_locator")?.novelId("title")
+        }
+        if (progress != null) {
+            val ratio = progress.optDouble("ratio", Double.NaN).takeIf { it.isFinite() && it in 0.0..1.0 }
+            Text(listOfNotNull(lastChapter?.let { "读至 $it" } ?: "已保存阅读位置", ratio?.let { "本章 ${(it * 100).roundToInt()}%" }).joinToString(" · "),
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+        }
+        work.novelId("latest_chapter_title")?.takeUnless { it == lastChapter }?.let {
+            Text("最新 $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         work.optJSONObject("reading_summary")?.let {
             Text("${it.optInt("versions")} 个版本 · 最多 ${it.optInt("chapters")} 章 · 本地约 ${it.optLong("local_characters")} 字", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

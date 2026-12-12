@@ -14,6 +14,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.core.content.edit
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,6 +82,24 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
     val rankingBrowsers = remember(connection?.id) { mutableMapOf<NovelRankingEntry, NovelBrowserState>() }
     val rootStacks = remember(connection?.id) { mutableMapOf<MediaDestination, List<NovelDestination>>() }
     val rootStates = remember(connection?.id) { mutableMapOf<MediaDestination, NovelDestination>() }
+    var recentBooks by remember(connection?.id) { mutableStateOf(emptyList<JSONObject>()) }
+    var recentLists by remember(connection?.id) { mutableStateOf(emptyList<JSONObject>()) }
+    var homeRefresh by remember(connection?.id) { mutableIntStateOf(0) }
+    // Personal rows load independently. A slow or unavailable recommendation feed must not hide history.
+    LaunchedEffect(connection?.id, homeRefresh) {
+        val c = connection ?: return@LaunchedEffect
+        if (homeRefresh == 0) return@LaunchedEffect
+        suspend fun rows(path: String, parameters: List<Pair<String, String>>, apply: (List<JSONObject>) -> Unit) {
+            try {
+                val items = repository.get(c, listOf(path), parameters).novelObjects("items")
+                ensureActive()
+                apply(items.distinctBy { it.getString("id") })
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Retain the previous section until the next refresh. */ }
+        }
+        launch { rows("works", listOf("view" to "history", "limit" to "6")) { recentBooks = it.filter(::novelCanRead) } }
+        launch { rows("booklists", listOf("limit" to "3")) { recentLists = it } }
+    }
     var previousRoot by remember { mutableStateOf(rootSection) }
     var refreshRoot by remember { mutableIntStateOf(0) }
     var refreshing by remember { mutableStateOf(false) }
@@ -134,11 +153,14 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
         val requestedRoute = route
         val requestedQuery = query
         if (route.kind == "offline") { disconnectedDownloads = repository.downloaded(novelScope(c)); data = JSONObject(); return }
-        val start = if (next) offset + PAGE else 0
+        val start = if (next) data?.optInt("_next", offset + PAGE) ?: (offset + PAGE) else 0
         val pagination = listOf("offset" to start.toString(), "limit" to PAGE.toString())
         val result = when (route.kind) {
-            "home" -> repository.get(c, listOf("city", "home")).put("_home_id", java.util.UUID.randomUUID().toString())
-            "rankings", "contents", "sources", "tools", "discovery" -> JSONObject()
+            "home" -> {
+                homeRefresh++
+                repository.get(c, listOf("city", "home"))
+            }
+            "rankings", "contents", "sources", "tools", "discovery", "notes", in novelPersonalSections -> JSONObject()
             "works" -> repository.get(c, listOf("works"), query.copy(view = route.id).parameters() + pagination)
             "authors" -> repository.get(c, listOf("authors"), listOf("q" to search) + pagination)
             "author" -> repository.get(c, listOf("authors", "detail"), listOf("name" to route.name, "q" to search, "sort" to query.sort, "serial_status" to query.serialStatus) + pagination)
@@ -149,29 +171,21 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
         }
         currentCoroutineContext().ensureActive()
         if (connection?.id != c.id || route != requestedRoute || query != requestedQuery) return
+        if (requestedRoute.kind == "works") {
+            val raw = result.novelObjects("items").size
+            result.put("_has_more", raw > 0 && start + raw < result.optInt("total"))
+            result.put("_next", start + raw)
+        }
         if (next) {
             val combined = JSONArray()
-            (data?.novelObjects("items").orEmpty() + result.novelObjects("items")).forEach(combined::put)
+            val combinedRows = data?.novelObjects("items").orEmpty() + result.novelObjects("items")
+            val rows = if (requestedRoute.kind == "works") combinedRows.distinctBy { it.getString("id") } else combinedRows
+            rows.forEach(combined::put)
             result.put("items", combined)
         }
         if (requestedRoute.kind == "work") result.novelId("id")?.let { route = requestedRoute.copy(id = it) }
         data = result; offset = start
-        if (requestedRoute.kind == "home") {
-            val token = result.getString("_home_id")
-            fun augment(path: List<String>, parameters: List<Pair<String, String>>, key: String) {
-                scope.launch {
-                    try {
-                        val extra = repository.get(c, path, parameters)
-                        if (connection?.id == c.id && route == requestedRoute && data?.optString("_home_id") == token) {
-                            data = JSONObject(requireNotNull(data).toString()).put(key, if (key == "_continue") extra.novelObjects("items").firstOrNull() else extra.optJSONArray("items") ?: JSONArray())
-                        }
-                    } catch (e: CancellationException) { throw e } catch (_: Exception) { /* Optional sections can retry on refresh. */ }
-                }
-            }
-            augment(listOf("works"), listOf("view" to "history", "limit" to "1"), "_continue")
-            augment(listOf("booklists"), listOf("limit" to "3"), "_booklists")
-        }
-        if (route.kind == "works") {
+        if (route.kind == "works" && !next) {
             val facets = try { repository.get(c, listOf("navigation"), requestedQuery.copy(view = requestedRoute.id).parameters()) }
                 catch (e: CancellationException) { throw e } catch (_: Exception) { JSONObject() }
             if (connection?.id == c.id && route == requestedRoute && query == requestedQuery) navigation = facets
@@ -238,8 +252,9 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
         }
     } catch (e: Exception) { error = e.message } }
     LaunchedEffect(connection?.id) {
-        if (rootSection != null && connection != null) context.getSharedPreferences("novel_library_ui", 0)
-            .edit().putString("module_connection", connection!!.id).apply()
+        val activeId = connection?.id ?: return@LaunchedEffect
+        if (rootSection != null) context.getSharedPreferences("novel_library_ui", 0)
+            .edit { putString("module_connection", activeId) }
     }
     LaunchedEffect(connection?.id, route, query, deletedLists, data == null) {
         if (connection != null && data == null) { while (busy) delay(40); execute { load() } }
@@ -261,7 +276,8 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME && connection != null) {
             if (initialResume) { initialResume = false; return@LifecycleEventObserver }
             NovelRepository.schedule(context)
-            if (!busy && (route.kind in setOf("work", "home", "offline") || route.kind == "works" && route.id in setOf("shelf", "history"))) execute { load() }
+            if (!busy && (route.kind in setOf("work", "home", "offline") ||
+                route.kind == "works" && offset == 0 && route.id in setOf("shelf", "history"))) execute { load() }
         } }
         lifecycle.addObserver(observer); onDispose { lifecycle.removeObserver(observer) }
     }
@@ -273,7 +289,7 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
         TopAppBar(title = { Row(verticalAlignment = Alignment.CenterVertically) { Text(if (c == null) { if (rootSection == null) "Shadow Novel" else "连接小说服务" } else when (route.kind) {
             "work" -> data?.optString("title") ?: "作品"; "author" -> route.name; "list" -> data?.optString("title") ?: "书单"; "contents" -> "版本目录"
             "sources" -> route.ranking?.name ?: "在线找书"; "tools" -> "书库工具"; "home" -> "书城"; "lists" -> "我的书单"; "rankings" -> "排行榜"; "offline" -> "离线阅读"; "discovery" -> "发现"
-            "works" -> if (route.id == "shelf") "我的书架" else if (route.id == "history") "阅读历史" else if (route.id == "trash") "已删除作品" else "发现好书"; else -> c.name
+            "works" -> if (route.id == "shelf") "我的书架" else if (route.id == "history") "阅读历史" else if (route.id == "trash") "已删除作品" else "发现好书"; "notes" -> "本机书签与摘录"; else -> novelPersonalSections[route.kind] ?: c.name
         }, maxLines = 1, style = MaterialTheme.typography.titleLarge,
             modifier = Modifier.weight(1f, fill = false))
         } },
@@ -282,7 +298,7 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
             if (rootSection == null || stack.isNotEmpty()) IconButton(onClick = ::back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回") }
         }, actions = {
             if (c == null) IconButton(onClick = { editingConnection = null; connectionEditor = true }) { Icon(Icons.Rounded.Add, "添加 Novel") }
-            else if (route.kind !in setOf("rankings", "contents", "sources", "tools", "discovery")) IconButton(enabled = !busy, onClick = { execute { load() } }) { Icon(Icons.Rounded.Refresh, "刷新") }
+            else if (route.kind !in novelPersonalSections && route.kind !in setOf("rankings", "contents", "sources", "tools", "discovery", "notes")) IconButton(enabled = !busy, onClick = { execute { load() } }) { Icon(Icons.Rounded.Refresh, "刷新") }
             Box {
                 IconButton(onClick = { pageTools = true }) { Icon(Icons.Rounded.MoreHoriz, "书库选项") }
                 DropdownMenu(pageTools, { pageTools = false }) {
@@ -362,6 +378,9 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
                     else -> navigate(NovelRoute("works", "city"))
                 }
             }
+            else if (route.kind in novelPersonalSections) NovelPersonalScreen(repository, c, route.kind, route.id,
+                onWork = { navigate(NovelRoute("work", it)) }, onRead = ::open,
+                onLocal = { navigate(NovelRoute("notes", route.id)) })
             else if (route.kind == "notes") NovelNotesLibrary(repository, novelScope(c), route.id.takeIf(String::isNotBlank))
             else if (route.kind == "offline") NovelOfflineLibrary(repository, novelScope(c)) { asset -> context.startActivity(Intent(context, ReaderActivity::class.java).putExtra("assetId", asset.id)) }
             else if (route.kind == "sources") {
@@ -377,20 +396,27 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
             else if (route.kind == "rankings") NovelRankingsScreen(repository, c, onWork = { navigate(NovelRoute("work", it)) }, onSearch = { title -> browserState.requestSearch(title); navigate(NovelRoute("sources")) }, onLogin = { signIn(c.name, c.url, c) },
                 onExplore = { browserState.selectMode(true); browserState.discoveryKind = "排行榜"; browserState.entry = null; navigate(NovelRoute("sources")) },
                 onEntry = { navigate(NovelRoute("sources", ranking = it)) }, pickerState = rankingPicker) else if (route.kind == "contents") {
-                NovelContentsPanel(repository, c, route.id, route.version, !busy, onOpen = { open(route.id, route.version, it.getString("id")) },
-                    modifier = Modifier.weight(1f).fillMaxWidth().imePadding().padding(horizontal = 20.dp))
+                val fromWork = stack.lastOrNull()?.takeIf { it.route.kind == "work" && it.data?.novelId("id") == route.id }?.data
+                val current = fromWork?.let { novelWorkProgress(repository, c, it)?.chapterInVersion(route.version) }
+                key(current) {
+                    NovelContentsPanel(repository, c, route.id, route.version, !busy, onOpen = { open(route.id, route.version, it.getString("id")) },
+                        currentId = current, currentLabel = "上次读到",
+                        modifier = Modifier.weight(1f).fillMaxWidth().imePadding().padding(horizontal = 20.dp))
+                }
             } else if (route.kind == "works") {
                 NovelWorksPage(route.id, query, search, navigation, data, busy,
                     onSearch = { search = it }, onSubmit = { rememberSearch(search); if (query.q != search.trim()) { query = query.copy(q = search.trim()); data = null } else execute { load() } },
                     onQuery = ::updateQuery, onFilter = { filter = true }, onMore = { execute { load(true) } },
                     onWork = { navigate(NovelRoute("work", it)) }, onRead = { open(it) },
+                    onPersonal = { navigate(NovelRoute(it)) },
                     onUpdates = { work -> execute {
                         val summary = repository.get(c, listOf("works", work, "reading-summary"))
                         val unread = summary.opt("unread_chapters")?.takeUnless { it == JSONObject.NULL }
                         message = "新增 ${summary.optInt("new_chapters")} 章" + (unread?.let { " · 还有 $it 章未读" } ?: "")
                         val chapter = summary.novelId("first_new_chapter_id")
-                        if (chapter != null) {
-                            val prepared = repository.prepare(c, work, summary.getString("version_id"), chapter)
+                        val version = summary.novelId("version_id")
+                        if (chapter != null && version != null) {
+                            val prepared = repository.prepare(c, work, version, chapter)
                             context.startActivity(Intent(context, ReaderActivity::class.java).putExtra("assetId", prepared.asset.id).putExtra("novelLocator", prepared.locator))
                         }
                     } },
@@ -403,7 +429,9 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
                             repository.downloads.start(novelScope(c), work, opening.getString("version_id"), title, wifiOnly = true)
                             JSONObject()
                         } else if (action == "booklist") repository.mutate(c, listOf("booklists", value, "items", "bulk"), "POST", JSONObject().put("work_ids", JSONArray(ids))) else repository.tools.bulkBooks(c, ids, action, value, tags)
-                        undoOperation = result.novelId("operation_id"); load(); message = if (action == "delete") "已删除 ${result.optInt("changed")} 本，可在书城的已删除列表恢复" else if (action == "restore") "已恢复 ${result.optInt("changed")} 本" else "已整理 ${ids.size} 本作品"
+                        undoOperation = result.novelId("operation_id"); load(); message = if (action == "refresh_following")
+                            "新建 ${result.optInt("queued")} 项，复用 ${result.optInt("reused")} 项，跳过 ${result.optInt("skipped")} 本"
+                        else if (action == "delete") "已删除 ${result.optInt("changed")} 本，可在书城的已删除列表恢复" else if (action == "restore") "已恢复 ${result.optInt("changed")} 本" else "已整理 ${ids.size} 本作品"
                     })
             } else LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (route.kind == "home") {
@@ -422,19 +450,21 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
                                 }
                             } })
                     }
-                    item { FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(enabled = !busy, onClick = { browserState.requestSearch(search); navigate(NovelRoute("sources")) }) { Text("搜索在线书源") }
-                        TextButton(enabled = !busy, onClick = { browserState.selectMode(true); navigate(NovelRoute("sources")) }) { Text("书源发现") }
-                        TextButton(enabled = !busy, onClick = { navigate(NovelRoute("works", "city"), NovelQuery()) }) { Text("管理作品") }
-                        TextButton(enabled = !busy, onClick = { navigate(NovelRoute("works", "trash"), NovelQuery()) }) { Text("已删除") }
+                    item { LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item { FilledTonalButton(enabled = !busy, onClick = { browserState.requestSearch(search); navigate(NovelRoute("sources")) }) { Text("搜索在线书源") } }
+                        item { TextButton(enabled = !busy, onClick = { browserState.selectMode(true); navigate(NovelRoute("sources")) }) { Text("书源发现") } }
+                        item { TextButton(enabled = !busy, onClick = { navigate(NovelRoute("works", "city"), NovelQuery()) }) { Text("管理作品") } }
+                        item { TextButton(enabled = !busy, onClick = { navigate(NovelRoute("works", "trash"), NovelQuery()) }) { Text("已删除") } }
                     } }
-                    data?.optJSONObject("_continue")?.takeIf(::novelCanRead)?.let { work -> item {
-                        NovelContinueCard(work, !busy, onRead = { open(work.getString("id")) }, onDetail = { navigate(NovelRoute("work", work.getString("id"))) }, onBookmarks = { navigate(NovelRoute("notes", work.getString("id"))) })
-                    } }
-                    if (data?.novelObjects("_booklists")?.isNotEmpty() == true) {
+                    if (recentBooks.isNotEmpty()) item(key = "recent") {
+                        NovelRecentBooks(recentBooks, !busy, onRead = { open(it) }, onDetail = { navigate(NovelRoute("work", it)) },
+                            onHistory = { navigate(NovelRoute("works", "history"), NovelQuery()) })
+                    }
+                    item(key = "personal") { NovelPersonalLinks(!busy) { navigate(NovelRoute(it)) } }
+                    if (recentLists.isNotEmpty()) {
                         item { Text("我的主题书单", style = MaterialTheme.typography.titleLarge) }
                         item { LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(data!!.novelObjects("_booklists"), key = { it.getString("id") }) { list ->
+                            items(recentLists, key = { it.getString("id") }) { list ->
                                 Box(Modifier.width(300.dp)) { NovelBooklistCard(list, !busy, { navigate(NovelRoute("list", list.getString("id"))) }) }
                             }
                         } }
@@ -458,22 +488,45 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
                     Text("书城里还没有作品，收录到 Novel 的作品会出现在这里。", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (route.kind == "work") data?.let { work ->
+                    val workId = work.novelId("id")
+                    if (workId == null) {
+                        item { Text("作品资料不完整，请刷新后重试。", color = MaterialTheme.colorScheme.error) }
+                        return@let
+                    }
                     item {
-                        NovelWorkOverview(work, !busy, !LibraryResources.offlineOnly && work.optString("title").isNotBlank(),
-                            onRead = { open(route.id) }, onAuthor = { navigate(NovelRoute("author", name = work.getString("author"))) },
-                            onSearch = { sourceSearch = true })
+                        fun editWork() {
+                            editor = NovelEdit("编辑作品资料", listOf("书名" to work.optString("title"), "作者" to work.optString("author"),
+                                "简介" to work.optString("description"), "别名" to work.optString("aliases"))) { values ->
+                                change(listOf("works", workId, "metadata"), "PATCH", JSONObject().put("title", values.getValue("书名"))
+                                    .put("author", values.getValue("作者")).put("description", values.getValue("简介")).put("aliases", values.getValue("别名")))
+                            }
+                        }
+                        fun deleteOrRestore() = execute {
+                            val deleted = !work.isNull("deleted_at")
+                            val result = repository.tools.bulkBooks(c, listOf(workId), if (deleted) "restore" else "delete")
+                            undoOperation = result.novelId("operation_id")
+                            load()
+                            message = if (deleted) "作品已恢复" else "作品已删除，可在书城的已删除列表恢复"
+                        }
+                        NovelWorkDetails(repository, c, work, !busy,
+                            actions = NovelWorkActions(
+                                onShelf = if (editable) ({ execute { change(listOf("me", "books", workId), "PATCH", JSONObject().put("on_shelf", !work.optBoolean("on_shelf"))) } }) else null,
+                                onCalendar = { navigate(NovelRoute("calendar", workId)) },
+                                onJournal = { navigate(NovelRoute("journal", workId)) },
+                                onNotes = { navigate(NovelRoute("notes", workId)) },
+                                onEdit = if (editable) ::editWork else null,
+                                onDeleteOrRestore = if (editable) ::deleteOrRestore else null),
+                            onRead = { open(workId) }, onAuthor = { navigate(NovelRoute("author", name = work.getString("author"))) },
+                            onSearch = { sourceSearch = true },
+                            onChapter = { version, chapter -> open(workId, version, chapter) },
+                            onFullContents = { navigate(NovelRoute("contents", workId, version = it)) })
                     }
                     item {
                         Text("我的阅读", style = MaterialTheme.typography.titleMedium)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(work.optBoolean("on_shelf"), enabled = editable && !busy, onClick = { execute { change(listOf("me", "books", route.id), "PATCH", JSONObject().put("on_shelf", !work.optBoolean("on_shelf"))) } }, label = { Text(if (work.optBoolean("on_shelf")) "已在书架" else "加入书架") })
+                            if (work.novelObjects("versions").none { it.novelId("id") != null })
+                                FilterChip(work.optBoolean("on_shelf"), enabled = editable && !busy, onClick = { execute { change(listOf("me", "books", workId), "PATCH", JSONObject().put("on_shelf", !work.optBoolean("on_shelf"))) } }, label = { Text(if (work.optBoolean("on_shelf")) "已在书架" else "加入书架") })
                             TextButton(enabled = editable && !busy, onClick = { execute { val result = repository.get(c, listOf("booklists"), listOf("work_id" to route.id, "limit" to PAGE.toString())); memberships = result.novelObjects("items"); membershipOffset = 0; membershipTotal = result.optInt("total") } }) { Text("加入书单") }
-                            TextButton(enabled = editable && !busy, onClick = { execute {
-                                val deleted = !work.isNull("deleted_at")
-                                val result = repository.tools.bulkBooks(c, listOf(route.id), if (deleted) "restore" else "delete")
-                                undoOperation = result.novelId("operation_id"); load()
-                                message = if (deleted) "作品已恢复" else "作品已删除，可在书城的已删除列表恢复"
-                            } }) { Text(if (!work.isNull("deleted_at")) "恢复作品" else "删除作品") }
                             TextButton(enabled = editable && !busy, onClick = { editor = NovelEdit("个人阅读资料", listOf("分组" to work.optString("group_name"), "标签（逗号分隔）" to work.novelStrings("tags").joinToString(","))) { values -> change(listOf("me", "books", route.id), "PATCH", JSONObject().put("group_name", values.getValue("分组")).put("tags", JSONArray(splitTags(values.getValue("标签（逗号分隔）"))))) } }) { Text("分组与标签") }
                         }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf("want" to "想读", "reading" to "在读", "read" to "已读", "paused" to "暂停").forEach { (value, title) ->
@@ -488,8 +541,8 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
                             if (version.optString("format") == "online") "在线章节" else version.optString("format").uppercase()).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         FlowRow {
                             if (!version.isNull("id") && version.optString("id").isNotBlank()) {
-                                TextButton(enabled = !busy, onClick = { navigate(NovelRoute("contents", route.id, version = version.getString("id"))) }) { Text("目录") }
-                                TextButton(enabled = !busy, onClick = { open(route.id, version.getString("id")) }) { Text("阅读此版本") }
+                                TextButton(enabled = !busy, onClick = { navigate(NovelRoute("contents", workId, version = version.getString("id"))) }) { Text("完整目录") }
+                                TextButton(enabled = !busy, onClick = { open(workId, version.getString("id")) }) { Text("阅读此版本") }
                             }
                             if (!version.isNull("binding_id") && version.optString("binding_id").isNotBlank()) {
                                 TextButton(enabled = editable && !busy, onClick = { execute { change(listOf("me", "books", route.id), "PATCH", JSONObject().put("following_binding_id", version.getString("binding_id"))) } }) { Text("追更此来源") }
@@ -500,9 +553,6 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
                     if (work.novelObjects("versions").isEmpty()) item { Text("此作品尚无可读内容。资料保留在书城，可先加入书架。") }
                     item { Text("所属书单", style = MaterialTheme.typography.titleMedium) }
                     items(work.novelObjects("booklists")) { list -> TextButton(enabled = !busy, onClick = { navigate(NovelRoute("list", list.getString("id"))) }) { Text(list.optString("title")) } }
-                    item { TextButton(enabled = editable && !busy, onClick = { editor = NovelEdit("编辑作品资料", listOf("书名" to work.optString("title"), "作者" to work.optString("author"), "简介" to work.optString("description"), "别名" to work.optString("aliases"))) { values ->
-                        change(listOf("works", route.id, "metadata"), "PATCH", JSONObject().put("title", values.getValue("书名")).put("author", values.getValue("作者")).put("description", values.getValue("简介")).put("aliases", values.getValue("别名")))
-                    } }) { Text("编辑资料") } }
                 }
                 if (route.kind == "author") data?.let { author -> item {
                     Text(author.optString("biography").ifBlank { "暂无作家简介" }); Text("${author.optJSONObject("stats")?.optInt("works") ?: 0} 部作品 · ${author.optJSONObject("stats")?.optInt("readable") ?: 0} 部可读 · ${author.optJSONObject("stats")?.optInt("completed") ?: 0} 部完结", style = MaterialTheme.typography.bodySmall)

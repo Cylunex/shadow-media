@@ -48,14 +48,18 @@ fun NovelContentsPanel(
     contentScope: String? = connection?.let(::novelScope),
     retainedPages: MutableMap<Pair<NovelContentsQuery, String?>, JSONObject>? = null,
     currentLabel: String = "正在阅读",
+    onFullContents: (() -> Unit)? = null,
 ) {
-    key(connection?.id, contentScope, workId, versionId) {
+    val preview = onFullContents != null
+    val limit = if (preview) 5 else 100
+    key(connection?.id, contentScope, workId, versionId, limit) {
         var term by rememberSaveable { mutableStateOf("") }
         var descending by rememberSaveable { mutableStateOf(false) }
-        var offset by rememberSaveable { mutableIntStateOf((currentOrdinal ?: 0).coerceAtLeast(0) / 100 * 100) }
+        var offset by rememberSaveable { mutableIntStateOf((currentOrdinal ?: 0).coerceAtLeast(0) / limit * limit) }
         var anchorId by rememberSaveable { mutableStateOf(currentId) }
         var positionInitialized by rememberSaveable { mutableStateOf(currentId != null) }
-        val query = NovelContentsQuery(versionId, term, descending, offset)
+        var locatedRow by rememberSaveable(currentId) { mutableStateOf<Int?>(null) }
+        val query = NovelContentsQuery(versionId, term, descending, offset, limit)
         var onlyDownloads by rememberSaveable { mutableStateOf(false) }
         val pageKey = query to anchorId
         var page by remember(pageKey, onlyDownloads) { mutableStateOf<JSONObject?>(retainedPages?.get(pageKey).takeUnless { onlyDownloads }) }
@@ -64,20 +68,28 @@ fun NovelContentsPanel(
         var retry by remember { mutableIntStateOf(0) }
         var showDownloads by rememberSaveable { mutableStateOf(false) }
         val cacheUpdates by repository.cache.changes.collectAsState()
-        // Share one inventory per cache revision across paging, badge rendering and offline queries.
-        val inventory = produceState<Result<List<JSONObject>>?>(null, contentScope, cacheUpdates, retry) {
+        suspend fun downloadedRows() = withContext(Dispatchers.IO) {
+            if (contentScope != null) repository.cache.chapters(contentScope, workId, versionId) else downloadedChapters()
+        }
+        // A book preview only needs badges for its visible rows, even with thousands of local chapters.
+        val previewPage = page.takeIf { preview }
+        val inventory = produceState<Result<List<JSONObject>>?>(null, contentScope, cacheUpdates, retry, previewPage) {
             value = null
+            if (preview && previewPage == null) return@produceState
             value = try {
-                Result.success(withContext(Dispatchers.IO) {
-                    if (contentScope != null) repository.cache.chapters(contentScope, workId, versionId) else downloadedChapters()
-                })
+                if (previewPage != null && contentScope != null) {
+                    val rows = previewPage.novelObjects("items")
+                    val available = repository.cache.chapterWindows(contentScope, workId, versionId, rows.map { it.getString("id") })
+                    Result.success(rows.filter { it.getString("id") in available })
+                } else Result.success(downloadedRows())
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { Result.failure(e) }
         }
         val downloaded = remember(inventory.value) {
             inventory.value?.getOrNull().orEmpty().mapTo(mutableSetOf()) { it.getString("id") }
         }
-        suspend fun cachedChapters() = snapshotFlow { inventory.value }.filterNotNull().first().getOrThrow()
+        suspend fun cachedChapters() = if (preview) downloadedRows()
+            else snapshotFlow { inventory.value }.filterNotNull().first().getOrThrow()
         LaunchedEffect(currentId) {
             if (!positionInitialized && currentId != null) { anchorId = currentId; positionInitialized = true }
         }
@@ -112,20 +124,31 @@ fun NovelContentsPanel(
                 loading = false
             }
         }
+        LaunchedEffect(page, currentId) {
+            val result = page ?: return@LaunchedEffect
+            if (currentId == null || currentOrdinal != null || query.q.isNotBlank() || result.optBoolean("_downloaded_only")) return@LaunchedEffect
+            val index = result.novelObjects("items").indexOfFirst { it.optString("id") == currentId }
+            if (index >= 0) {
+                val position = result.optInt("offset", query.offset) + index
+                val total = result.optInt("total")
+                if (position in 0 until total) locatedRow = if (query.descending) total - position - 1 else position
+            }
+        }
+        val currentRow = currentOrdinal ?: locatedRow
         Column(modifier) {
-            if (contentScope != null) {
+            if (contentScope != null && !preview) {
                 TextButton(onClick = { showDownloads = !showDownloads }) { Icon(Icons.Rounded.Download, null); Spacer(Modifier.width(6.dp)); Text(if (showDownloads) "收起缓存与下载" else "缓存与下载") }
                 if (showDownloads) Dialog(onDismissRequest = { showDownloads = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
                     Surface(shape = MaterialTheme.shapes.extraLarge, modifier = Modifier.fillMaxWidth(.94f).widthIn(max = 560.dp)
                         .heightIn(max = (LocalConfiguration.current.screenHeightDp * .9f).dp).imePadding()) {
                         Column(Modifier.verticalScroll(rememberScrollState())) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { IconButton(onClick = { showDownloads = false }) { Icon(Icons.Rounded.Close, "关闭缓存与下载") } }
-                            NovelDownloadPanel(repository, connection, contentScope, workId, versionId, currentOrdinal)
+                            NovelDownloadPanel(repository, connection, contentScope, workId, versionId, currentRow)
                         }
                     }
                 }
             }
-            NovelContentsBody(query, page, loading, error, downloaded, currentId, currentOrdinal, enabled,
+            NovelContentsBody(query, page, loading, error, downloaded, currentId, currentRow, enabled,
                 onQuery = { next, position ->
                     term = next.q; descending = next.descending; offset = next.offset
                     anchorId = currentId.takeIf { position == ContentsPosition.CURRENT_CHAPTER }
@@ -133,7 +156,7 @@ fun NovelContentsPanel(
                     val chapter = page?.novelObjects("items")?.firstOrNull { it.optString("id") == id }
                         ?: page?.optJSONObject("latest")?.takeIf { it.optString("id") == id }
                     chapter?.let(onOpen)
-                }, currentLabel = currentLabel, onlyDownloads = onlyDownloads, onToggleDownloads = {
+                }, currentLabel = currentLabel, onlyDownloads = onlyDownloads, onFullContents = onFullContents, onToggleDownloads = {
                     onlyDownloads = !onlyDownloads
                     offset = 0
                     anchorId = null
@@ -149,6 +172,7 @@ internal fun ColumnScope.NovelContentsBody(
     onQuery: (NovelContentsQuery, ContentsPosition) -> Unit, onRetry: () -> Unit, onOpen: (String) -> Unit,
     currentLabel: String = "正在阅读",
     onlyDownloads: Boolean = false, onToggleDownloads: (() -> Unit)? = null,
+    onFullContents: (() -> Unit)? = null,
 ) {
     var draft by rememberSaveable(query.q) { mutableStateOf(query.q) }
     var jump by rememberSaveable { mutableStateOf(false) }
@@ -175,7 +199,7 @@ internal fun ColumnScope.NovelContentsBody(
         val position = pendingPosition ?: return@LaunchedEffect
         if (loading || page == null) return@LaunchedEffect
         val index = if (position == ContentsPosition.CURRENT_CHAPTER) entries.indexOfFirst { it.optString("id") == currentId } else 0
-        list.scrollToItem(index.coerceAtLeast(0))
+        if (onFullContents == null) list.scrollToItem(index.coerceAtLeast(0))
         pendingPosition = null
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -186,7 +210,7 @@ internal fun ColumnScope.NovelContentsBody(
         Box {
             IconButton(onClick = { more = true }) { Icon(Icons.Rounded.MoreVert, "更多目录操作") }
             DropdownMenu(more, onDismissRequest = { more = false }) {
-                if (onToggleDownloads != null) DropdownMenuItem(text = { Text(if (onlyDownloads) "显示完整目录" else "只看已下载") }, onClick = {
+                if (onToggleDownloads != null && onFullContents == null) DropdownMenuItem(text = { Text(if (onlyDownloads) "显示完整目录" else "只看已下载") }, onClick = {
                     more = false
                     pendingPosition = ContentsPosition.PAGE_START
                     onToggleDownloads()
@@ -217,39 +241,51 @@ internal fun ColumnScope.NovelContentsBody(
         TextButton(enabled = !loading, onClick = onRetry) { Text("重试") }
     } else if (page?.has("_directory_cached") == true) Text("完整目录已缓存 · 未下载章节需联网获取", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     else if (page?.has("_cached_at") == true) Text("缓存目录 · 联网后可刷新", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, overscrollEffect = null,
-        contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (!loading && page != null && entries.isEmpty()) item {
-            ReaderEmptyState(Icons.Rounded.SearchOff, "没有匹配的章节", if (localOnly && query.q.isBlank()) "此版本暂无已下载章节。" else if (query.q.isBlank()) "此版本暂无目录，可返回选择其他版本。" else "试试更短的章节名，或清除关键词。")
-        }
-        itemsIndexed(entries, key = { _, row -> row.getString("id") }) { index, entry ->
-            val id = entry.getString("id")
-            val active = id == currentId
-            val readable = entry.optBoolean("readable")
-            val missingDownload = localOnly && readable && id !in downloaded
-            Surface(onClick = { focus.clearFocus(); onOpen(id) }, enabled = enabled && !loading && readable && !missingDownload,
-                modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
-                color = if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface) {
-                Row(Modifier.heightIn(min = 60.dp).padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    // Server ordinals may be sparse. A filtered page without row offsets has no reliable book-wide number.
-                    val number = when {
-                        entry.optInt("row_offset", -1) >= 0 -> entry.getInt("row_offset") + 1
-                        localOnly || query.q.isNotBlank() -> null
-                        query.descending -> total - start - index
-                        else -> start + index + 1
-                    }
-                    if (number != null) Text(number.toString(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        entry.optJSONObject("source_meta")?.let { meta ->
-                            if (meta.optBoolean("vip")) Text(if (meta.optBoolean("paid")) "VIP · 已购" else "VIP · 正文可用性待获取", style = MaterialTheme.typography.labelSmall)
-                        }
-                        Text(entry.optString("title"), maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
-                        if (missingDownload) Text("本机缓存已移除", style = MaterialTheme.typography.labelSmall)
-                        else if (active || !readable) Text(if (active) currentLabel else "卷标题", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                    }
-                    if (id in downloaded) Icon(Icons.Rounded.OfflinePin, "已下载", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    @Composable fun chapterRow(index: Int, entry: JSONObject) {
+        val id = entry.getString("id")
+        val active = id == currentId
+        val readable = entry.optBoolean("readable")
+        val missingDownload = localOnly && readable && id !in downloaded
+        Surface(onClick = { focus.clearFocus(); onOpen(id) }, enabled = enabled && !loading && readable && !missingDownload,
+            modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
+            color = if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface) {
+            Row(Modifier.heightIn(min = if (onFullContents == null) 60.dp else 48.dp).padding(horizontal = 12.dp, vertical = if (onFullContents == null) 12.dp else 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                // Server ordinals may be sparse. A filtered page without row offsets has no reliable book-wide number.
+                val number = when {
+                    entry.optInt("row_offset", -1) >= 0 -> entry.getInt("row_offset") + 1
+                    localOnly || query.q.isNotBlank() -> null
+                    query.descending -> total - start - index
+                    else -> start + index + 1
                 }
+                if (number != null) Text(number.toString(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    entry.optJSONObject("source_meta")?.let { meta ->
+                        if (meta.optBoolean("vip")) Text(if (meta.optBoolean("paid")) "VIP · 已购" else "VIP · 正文可用性待获取", style = MaterialTheme.typography.labelSmall)
+                    }
+                    Text(entry.optString("title"), maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
+                    if (missingDownload) Text("本机缓存已移除", style = MaterialTheme.typography.labelSmall)
+                    else if (active || !readable) Text(if (active) currentLabel else "卷标题", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                }
+                if (id in downloaded) Icon(Icons.Rounded.OfflinePin, "已下载", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+        }
+    }
+    val empty = !loading && page != null && entries.isEmpty()
+    @Composable fun emptyState() {
+        ReaderEmptyState(Icons.Rounded.SearchOff, "没有匹配的章节", if (localOnly && query.q.isBlank()) "此版本暂无已下载章节。" else if (query.q.isBlank()) "此版本暂无目录，可返回选择其他版本。" else "试试更短的章节名，或清除关键词。")
+    }
+    if (onFullContents != null) {
+        // Keep a single vertical scroll owner on the work detail page.
+        if (empty) emptyState()
+        entries.take(query.limit).forEachIndexed { index, entry -> chapterRow(index, entry) }
+        TextButton(onClick = onFullContents, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+            Text("完整目录与下载")
+        }
+    } else {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, overscrollEffect = null,
+            contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (empty) item { emptyState() }
+            itemsIndexed(entries, key = { _, row -> row.getString("id") }) { index, entry -> chapterRow(index, entry) }
         }
     }
     HorizontalDivider()

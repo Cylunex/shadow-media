@@ -111,6 +111,10 @@ import com.shadow.media.reading.ReaderActivity
     var catalogScreen by rememberSaveable { mutableStateOf(false) }
     var allCatalogs by rememberSaveable { mutableStateOf(false) }
     val playerScreen = state.screen in setOf(Screen.PLAYER, Screen.EXTERNAL_PLAYER)
+    val inMdc = state.screen == Screen.MDC ||
+        state.screen == Screen.PLAYER && state.playerReturnScreen == Screen.MDC ||
+        state.screen == Screen.EXTERNAL_PLAYER && state.externalPlayerReturnScreen == Screen.MDC
+    val mdcSession = remember(module, inMdc) { MdcBrowseSession(scope) }
     val television = LocalConfiguration.current.uiMode and Configuration.UI_MODE_TYPE_MASK == Configuration.UI_MODE_TYPE_TELEVISION
     DisposableEffect(Unit) {
         val future = AudiobookController.connect(context.applicationContext)
@@ -241,7 +245,7 @@ import com.shadow.media.reading.ReaderActivity
         if (showContinue) HomeContinue(container, state, module, ::resumeRow) { resetUtility(); continueModule = module; continueScreen = true }
     }
     fun returnToModule() { resetUtility(); viewModel.showHome() }
-    if (playerScreen) { LegacyMediaRoot(viewModel, container); return }
+    if (playerScreen) { LegacyMediaRoot(viewModel, container, mdcSession); return }
     BackHandler(enabled = audioExpanded) { audioExpanded = false }
     BackHandler(enabled = localShelf || generalSettings) { returnToModule() }
     BackHandler(enabled = settingsRoot) { selectDestination(module.destinations.first()) }
@@ -286,7 +290,7 @@ import com.shadow.media.reading.ReaderActivity
                     })
                     novelAccountScreen -> NovelScreen(container.novel, onBack = ::returnToModule)
                     state.screen != Screen.HOME || destination == MediaDestination.VIDEO_SOURCES -> LegacyMediaRoot(
-                        viewModel, container,
+                        viewModel, container, mdcSession,
                         rootScreen = Screen.SOURCES.takeIf { destination == MediaDestination.VIDEO_SOURCES },
                         videoWarehouse = module != MediaModule.LIVE,
                         onWarehouseBack = {
@@ -358,7 +362,7 @@ import com.shadow.media.reading.ReaderActivity
                         } })
                     module == MediaModule.LIVE -> LiveLanding(state, viewModel)
                     destination == MediaDestination.LIBRARIES -> VideoLibraryLanding(state, viewModel, onLocal = { localVideoScreen = true })
-                    else -> LegacyMediaRoot(viewModel, container)
+                    else -> LegacyMediaRoot(viewModel, container, mdcSession)
                 }
                 }
             }

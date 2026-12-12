@@ -137,9 +137,10 @@ import com.shadow.media.ui.ServerCard
 import com.shadow.media.ui.rememberEmbyImageLoader
 
 @Composable
-fun LegacyMediaRoot(
+internal fun LegacyMediaRoot(
     viewModel: MainViewModel,
     container: AppContainer,
+    mdcSession: MdcBrowseSession,
     rootScreen: Screen? = null,
     videoWarehouse: Boolean = true,
     onWarehouseBack: () -> Unit = viewModel::back,
@@ -177,7 +178,7 @@ fun LegacyMediaRoot(
                 Screen.EXTERNAL_PLAYER -> if (screen == state.screen) ExternalPlayerScreen(state, viewModel, container)
                 Screen.DISCOVER -> DiscoverScreen(state, viewModel)
                 Screen.PROVIDER_DETAIL -> UnifiedDetailScreen(state, viewModel)
-                Screen.MDC -> mdcPageState.SaveableStateProvider("mdc") { MdcScreen(viewModel) }
+                Screen.MDC -> mdcPageState.SaveableStateProvider("mdc") { MdcScreen(viewModel, mdcSession) }
                 Screen.NETWORK_STORAGES -> NetworkStorageScreen(viewModel)
                 Screen.INTEGRATIONS -> IntegrationScreen(viewModel)
                 Screen.INSIGHTS -> InsightsScreen(viewModel)
@@ -249,10 +250,19 @@ private fun ExternalPlayerScreen(
     }
     val playbackError by runtime.error.collectAsStateWithLifecycle()
     val recovery by runtime.recovery.collectAsStateWithLifecycle()
+    fun currentExternalPosition() = container.castPlayback.returnedPosition(entry.sourceId, entry.id)
+        ?: runtime.player.currentPosition.coerceAtLeast(0L)
+    fun resumeFromCast() {
+        val player = runtime.player
+        if (!player.playWhenReady || player.playbackState != androidx.media3.common.Player.STATE_READY) return
+        container.castPlayback.takeReturnPosition(entry.sourceId, entry.id)?.let { position ->
+            if (player.isCurrentMediaItemSeekable) player.seekTo(position)
+        }
+    }
     LaunchedEffect(runtime) {
         while (true) {
             kotlinx.coroutines.delay(5000)
-            entry.queueEntryId?.let { container.videoQueue.position(it, container.castPlayback.returnedPosition(entry.sourceId, entry.id) ?: runtime.player.currentPosition) }
+            entry.queueEntryId?.let { container.videoQueue.position(it, currentExternalPosition()) }
             container.recordExternalHistory(entry, runtime.player.currentPosition.coerceAtLeast(0L), runtime.player.duration.takeIf { it > 0 })
         }
     }
@@ -262,12 +272,13 @@ private fun ExternalPlayerScreen(
             private var healthy = false
             override fun onPlaybackStateChanged(playbackState: Int) {
                 ended = playbackState == androidx.media3.common.Player.STATE_ENDED
+                if (playbackState == androidx.media3.common.Player.STATE_READY) resumeFromCast()
             }
             override fun onRenderedFirstFrame() {
                 if (!cached && !healthy) { healthy = true; viewModel.externalPlaybackHealthy(entry, android.os.SystemClock.elapsedRealtime() - started) }
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                if (playWhenReady) container.castPlayback.takeReturnPosition(entry.sourceId, entry.id)?.let { if (runtime.player.isCurrentMediaItemSeekable) runtime.player.seekTo(it) }
+                if (playWhenReady) resumeFromCast()
             }
         }
         runtime.player.addListener(listener)
@@ -276,6 +287,8 @@ private fun ExternalPlayerScreen(
     val focusRequester = remember(runtime) { FocusRequester() }
     LaunchedEffect(runtime) { runCatching { focusRequester.requestFocus() } }
     DisposableEffect(runtime, lifecycleOwner) {
+        container.castPlayback.returnPositions.externalPlayer(entry.castKey, attached = true)
+        resumeFromCast()
         var resumeAfterBackground = false
         var backgroundAt = 0L
         runtime.setForeground(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
@@ -308,6 +321,7 @@ private fun ExternalPlayerScreen(
                 runtime.player.currentPosition.coerceAtLeast(0L),
                 runtime.player.duration.takeIf { it > 0 },
             )
+            container.castPlayback.returnPositions.externalPlayer(entry.castKey, attached = false)
             runtime.close()
         }
     }
@@ -386,15 +400,14 @@ private fun ExternalPlayerScreen(
         Box(Modifier.align(Alignment.BottomCenter).navigationBarsPadding()) { CastPlaybackBar(container) }
         if (showCast) CastPlaybackPanel(container, entry, runtime.player, onDismiss = { showCast = false }, prepare = {
             val provider = container.providerRegistry.provider(entry.sourceId)
-            val candidate = provider?.resolve(com.shadow.media.model.UnifiedPlaybackRequest(com.shadow.media.model.MediaKey(provider.descriptor.id, entry.id), runtime.player.currentPosition))?.firstOrNull()
-            val resolved = if (candidate == null) entry else entry.copy(url = candidate.url, requestHeaders = candidate.requiredHeaders, credentialOrigin = candidate.credentialOrigin)
-            PreparedCastMedia(resolved, runtime.player.currentPosition, com.shadow.media.playback.castMimeType(resolved.url))
+            val candidate = provider?.resolve(com.shadow.media.model.UnifiedPlaybackRequest(com.shadow.media.model.MediaKey(provider.descriptor.id, entry.id), currentExternalPosition()))?.firstOrNull()
+            prepareExternalCast(entry, candidate, currentExternalPosition())
         })
         if (showHandoff) DeviceHandoffPanel(container.deviceHandoff, viewModel,
-            { container.deviceHandoff.playback(entry.sourceId, entry.id, entry.title, runtime.player.currentPosition) }, { showHandoff = false })
+            { container.deviceHandoff.playback(entry.sourceId, entry.id, entry.title, currentExternalPosition()) }, { showHandoff = false })
         VideoPlayerFeatures(runtime.player, matchedSubtitleCount = entry.subtitles.size, onHandoff = { showHandoff = true }, onSubtitle = runtime::addSubtitle, onCast = { showCast = true }, preferenceKey = "${entry.sourceId}:${entry.id}",
             onDecoderChange = { mode ->
-                decoderResume = VideoRestartSnapshot(runtime.player.currentPosition, runtime.player.playWhenReady, runtime.player.playbackParameters.speed)
+                decoderResume = VideoRestartSnapshot(currentExternalPosition(), runtime.player.playWhenReady, runtime.player.playbackParameters.speed)
                 preferences.update { it.copy(decoder = mode) }
             })
     }

@@ -13,7 +13,10 @@ import kotlinx.coroutines.sync.withLock
 import java.net.DatagramSocket
 import java.net.InetAddress
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import com.shadow.media.model.ExternalMediaEntry
+import com.shadow.media.model.MediaKey
+import com.shadow.media.model.PlaybackCandidate
 import com.shadow.media.model.PlaybackCoordinator
 import com.shadow.media.network.*
 import com.shadow.media.playback.MediaCastProxy
@@ -21,6 +24,59 @@ import com.shadow.media.playback.castMimeType
 
 data class CastPlaybackState(val deviceName: String? = null, val title: String = "", val connecting: Boolean = false,
     val connected: Boolean = false, val playing: Boolean = false, val positionMs: Long = 0, val durationMs: Long = 0, val error: String? = null)
+
+internal data class CastProgress(val positionMs: Long, val durationMs: Long?)
+
+internal fun CastPlaybackState.pollPosition(value: DlnaPosition, offset: Long, external: Boolean): CastPlaybackState {
+    // Some renderers clear RelTime as they release the track. A real seek to zero while playing
+    // or paused is still authoritative.
+    val reset = external && value.positionMs == 0L &&
+        (value.transport == "STOPPED" || value.transport == "NO_MEDIA_PRESENT")
+    return copy(
+        positionMs = if (reset) positionMs else value.positionMs + offset,
+        durationMs = if (value.durationMs > 0) value.durationMs + offset else if (reset) durationMs else 0L,
+        playing = value.transport == "PLAYING",
+        error = null,
+    )
+}
+
+/** Use the original player identity. Only database history keys add an external: prefix.
+ * Writes and lifetime changes run on main. The Emby history writer also reads on IO. */
+internal class CastReturnPositions {
+    private val saved = java.util.concurrent.ConcurrentHashMap<MediaKey, CastProgress>()
+    private var active: MediaKey? = null
+    private var localAttached = false
+
+    fun start(key: MediaKey) {
+        active = key
+        localAttached = true
+    }
+
+    fun save(key: MediaKey, state: CastPlaybackState) {
+        if (active == key) saved[key] = CastProgress(state.positionMs, state.durationMs.takeIf { it > 0 })
+    }
+
+    fun get(key: MediaKey) = saved[key]
+
+    fun take(key: MediaKey): Long? {
+        // Invalidate before the asynchronous stop so its final callback cannot re-arm the seek.
+        if (active == key) active = null
+        return saved.remove(key)?.positionMs
+    }
+
+    fun finish(key: MediaKey) {
+        if (active != key) return
+        active = null
+        // A paused local player still needs a single return seek after "stop casting".
+        if (!localAttached) saved.remove(key)
+    }
+
+    fun externalPlayer(key: MediaKey, attached: Boolean) {
+        if (active == key) localAttached = attached else saved.remove(key)
+    }
+}
+
+internal val ExternalMediaEntry.castKey get() = MediaKey(sourceId, id)
 
 /** Single owner across pages. URLs, credentials and device control addresses are never persisted. */
 class CastPlaybackController(private val context: Context, private val repository: NetworkStorageRepository,
@@ -37,16 +93,15 @@ class CastPlaybackController(private val context: Context, private val repositor
     private var transition: Job? = null
     private var generation = 0L
     private var positionOffsetMs = 0L
-    private var takingBackKey: String? = null
     private var reportStarted = false
-    private val returnedPositions = java.util.concurrent.ConcurrentHashMap<String, Long>()
-    fun returnedPosition(provider: String, item: String): Long? = returnedPositions["$provider:$item"]
+    internal val returnPositions = CastReturnPositions()
+    fun returnedPosition(provider: String, item: String): Long? = returnPositions.get(MediaKey(provider, item))?.positionMs
     fun takeReturnPosition(provider: String, item: String): Long? {
-        takingBackKey = "$provider:$item"
+        val position = returnPositions.take(MediaKey(provider, item))
         if (entry?.sourceId == provider && entry?.id == item) stop()
-        return returnedPositions.remove("$provider:$item")
+        return position
     }
-    private fun savePosition() { entry?.let { if (takingBackKey != "${it.sourceId}:${it.id}") returnedPositions["${it.sourceId}:${it.id}"] = state.value.positionMs } }
+    private fun savePosition() { entry?.let { returnPositions.save(it.castKey, state.value) } }
     private var report: (suspend (PlaybackEvent, Long, Boolean) -> Unit)? = null
     private data class Report(val send: suspend (PlaybackEvent, Long, Boolean) -> Unit, val event: PlaybackEvent, val position: Long, val paused: Boolean)
     private val reports = Channel<Report>(Channel.UNLIMITED)
@@ -65,7 +120,8 @@ class CastPlaybackController(private val context: Context, private val repositor
                 dispose(sendStop = true, releaseOwner = false)
                 if (request != generation) return@withLock
                 mutableState.value = CastPlaybackState(target.name, media.title, connecting = true, positionMs = positionMs)
-                device = target; entry = media; report = onProgress; positionOffsetMs = offsetMs; takingBackKey = null; reportStarted = false
+                device = target; entry = media; report = onProgress; positionOffsetMs = offsetMs; reportStarted = false
+                returnPositions.start(media.castKey)
                 savePosition()
                 try {
                     val address = withContext(Dispatchers.IO) { InetAddress.getAllByName(target.controlUrl.toHttpUrl().host).first() }
@@ -113,8 +169,7 @@ class CastPlaybackController(private val context: Context, private val repositor
                             context.stopService(Intent(context, CastPlaybackService::class.java)); return@launch
                         }
                         failures = 0
-                        mutableState.value = state.value.copy(positionMs = value.positionMs + positionOffsetMs, durationMs = if (value.durationMs > 0) value.durationMs + positionOffsetMs else 0,
-                            playing = value.transport == "PLAYING", error = null)
+                        mutableState.value = state.value.pollPosition(value, positionOffsetMs, external = report == null)
                         savePosition()
                         val now = android.os.SystemClock.elapsedRealtime()
                         if (now - lastReport >= 10_000) {
@@ -149,6 +204,7 @@ class CastPlaybackController(private val context: Context, private val repositor
                 if (request == generation) {
                     val previous = state.value
                     mutableState.value = update(previous).copy(error = null)
+                    savePosition()
                     report(if (previous.playing != state.value.playing) { if (state.value.playing) PlaybackEvent.UNPAUSE else PlaybackEvent.PAUSE } else PlaybackEvent.TIME_UPDATE)
                 }
             }
@@ -174,7 +230,10 @@ class CastPlaybackController(private val context: Context, private val repositor
         reportStarted = false
         report = null
         val previous = entry; entry = null
-        previous?.let { record(it, state.value.positionMs, state.value.durationMs.takeIf { d -> d > 0 }) }
+        previous?.let {
+            returnPositions.finish(it.castKey)
+            record(it, state.value.positionMs, state.value.durationMs.takeIf { d -> d > 0 })
+        }
         proxy?.close(); proxy = null; if (releaseOwner) owner.abandon()
         if (sendStop && target != null) try { client.stop(target) } catch (e: CancellationException) { throw e } catch (_: Exception) { }
     }
@@ -182,3 +241,23 @@ class CastPlaybackController(private val context: Context, private val repositor
 
 internal data class PreparedCastMedia(val entry: ExternalMediaEntry, val positionMs: Long, val mime: String,
     val offsetMs: Long = 0, val onProgress: (suspend (PlaybackEvent, Long, Boolean) -> Unit)? = null)
+
+private fun String?.castMediaType(): String? {
+    val parsed = this?.trim()?.toMediaTypeOrNull() ?: return null
+    val mime = "${parsed.type}/${parsed.subtype}"
+    return when (mime) {
+        "application/vnd.apple.mpegurl", "application/x-mpegurl", "application/mpegurl",
+        "audio/mpegurl", "audio/x-mpegurl" -> "application/vnd.apple.mpegurl"
+        "application/ogg", "application/mp4", "application/dash+xml" -> mime
+        else -> mime.takeIf { parsed.subtype != "*" && (parsed.type == "video" || parsed.type == "audio") }
+    }
+}
+
+internal fun prepareExternalCast(entry: ExternalMediaEntry, candidate: PlaybackCandidate?, positionMs: Long): PreparedCastMedia {
+    val declared = candidate?.mimeType.castMediaType() ?: entry.mimeType.castMediaType()
+    val resolved = if (candidate == null) entry.copy(mimeType = declared) else entry.copy(
+        url = candidate.url, requestHeaders = candidate.requiredHeaders, credentialOrigin = candidate.credentialOrigin,
+        mimeType = declared,
+    )
+    return PreparedCastMedia(resolved, positionMs, declared ?: castMimeType(resolved.url))
+}

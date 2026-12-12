@@ -480,6 +480,31 @@ class NovelReaderToolsUiTest {
         assertEquals(1, requests.size)
     }
 
+    @Test fun workDirectoryUsesTheAnchoredPageToLocateDownloadsEvenAfterFiltering() {
+        handler = { request ->
+            if (request.requestUrl?.queryParameter("q").isNullOrBlank()) json("""{"version_id":"v1","total":150,"offset":100,"limit":100,
+                "next_offset":null,"items":[{"id":"heading","title":"第二卷","ordinal":900,"readable":false},
+                    {"id":"saved","title":"云中来信","ordinal":999,"readable":true}]}""")
+            else json("""{"version_id":"v1","total":1,"offset":0,"limit":100,"next_offset":null,
+                "items":[{"id":"saved","title":"云中来信","ordinal":999,"readable":true}]}""")
+        }
+        val repo = repository()
+        compose.setContent { MaterialTheme { Column(Modifier.fillMaxSize()) {
+            NovelContentsPanel(repo, c, "work", "v1", true, {}, currentId = "saved", currentLabel = "上次读到")
+        } } }
+        waitText("上次读到")
+        compose.onNodeWithText("102").assertIsDisplayed()
+        assertTrue(requests.first().first.contains("anchor_id=saved"))
+        compose.onNodeWithText("搜索全书章节标题").performTextInput("云中")
+        compose.onNode(hasSetTextAction()).performImeAction()
+        waitText("找到 1 节")
+        compose.onNodeWithText("缓存与下载").performClick()
+        compose.onNodeWithText("从当前缓存 50 节").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("选择范围").performScrollTo().performClick()
+        compose.onNodeWithText("起始序号").performScrollTo().assertTextContains("102")
+        assertEquals(2, requests.size)
+    }
+
     @Test fun downloadedFilterSearchesAcrossLocalPagesWithoutNetworkAndCanReturnToFullDirectory() {
         handler = { json("""{"version_id":"v1","total":1,"offset":0,"limit":100,"next_offset":null,"items":[{"id":"remote","title":"联网目录","ordinal":0,"readable":true}]}""") }
         val rows = (1..220).map { JSONObject().put("id", "d$it").put("ordinal", it * 3).put("readable", true).put("title", "本机第${it}章") }

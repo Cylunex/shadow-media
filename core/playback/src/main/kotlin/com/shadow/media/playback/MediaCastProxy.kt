@@ -35,6 +35,7 @@ class MediaCastProxy(
     val mimeType: String = castMimeType(entry.url),
 ) : Closeable {
     private val token = UUID.randomUUID().toString().replace("-", "")
+    private val declaredPlaylist = externalVideoMimeType(entry.mimeType) == androidx.media3.common.MimeTypes.APPLICATION_M3U8
     private val resources = ConcurrentHashMap<String, String>().apply { put("0", entry.url) }
     private val resourceIds = ConcurrentHashMap<String, String>().apply { put(entry.url, "0") }
     private val closed = AtomicBoolean()
@@ -98,8 +99,17 @@ class MediaCastProxy(
                 available = source.open(DataSpec.Builder().setUri(resource).setPosition(start).build())
             }
             val total = if (available >= 0) start + available else -1
-            val responseMime = source.responseHeaders.entries.firstOrNull { it.key.equals("Content-Type", true) }?.value?.firstOrNull()?.substringBefore(';')
-                ?: if (resource == resources["0"]) mimeType else castMimeType(resource)
+            val headerMime = source.responseHeaders.entries.firstOrNull { it.key.equals("Content-Type", true) }
+                ?.value?.firstOrNull()?.substringBefore(';')?.trim()
+            val root = resource == resources["0"]
+            val responseMime = when {
+                // Only the top-level URL inherits an explicit playlist type. Keys and segments can be binary.
+                root && declaredPlaylist && (headerMime.isNullOrEmpty() || headerMime.equals("application/octet-stream", true) ||
+                    headerMime.equals("binary/octet-stream", true)) -> "application/vnd.apple.mpegurl"
+                !headerMime.isNullOrEmpty() -> headerMime
+                root -> mimeType
+                else -> castMimeType(resource)
+            }
             val playlist = responseMime.contains("mpegurl", true) || resource.substringBefore('?').endsWith(".m3u8", true)
             if (playlist && request[0] != "HEAD") {
                 val content = ByteArrayOutputStream()
