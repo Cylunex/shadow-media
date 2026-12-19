@@ -39,6 +39,27 @@ class MdcMediaProviderTest {
         }
     }
 
+    @Test fun queueSearchKeepsItsScopeAndDoesNotLeakIntoWorkDetails() = runBlocking {
+        MockWebServer().use { server ->
+            val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
+                url = server.url("/").toString(), allowHttp = true), OkHttpClient())
+            repeat(3) { server.enqueue(MockResponse().setBody("""{"items":[]}""")) }
+            provider.queuePage(7, null, libraryOnly = true, query = "  ABC-123  ")
+            provider.queuePage(7, "next", query = "ABC-123")
+            provider.queuePage(7, null, workId = "work", query = "ABC-123")
+            val local = org.json.JSONObject(server.takeRequest().body.readUtf8())
+            assertEquals("library", local.getString("mode"))
+            assertEquals("ABC-123", local.getString("query"))
+            val more = org.json.JSONObject(server.takeRequest().body.readUtf8())
+            assertEquals("mixed", more.getString("mode"))
+            assertEquals("next", more.getString("cursor"))
+            assertEquals("ABC-123", more.getString("query"))
+            val work = org.json.JSONObject(server.takeRequest().body.readUtf8())
+            assertEquals("work", work.getString("workId"))
+            assertFalse(work.has("query"))
+        }
+    }
+
     @Test fun mixedQueueUsesScopedStreamAndPreservesTheChosenVersion() = runBlocking {
         MockWebServer().use { server ->
             val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,

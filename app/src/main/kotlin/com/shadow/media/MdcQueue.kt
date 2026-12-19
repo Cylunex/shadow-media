@@ -20,9 +20,11 @@ private fun JSONObject.optional(key: String) = if (isNull(key)) null else getStr
 
 internal suspend fun MdcMediaProvider.queuePage(
     seed: Int, cursor: String?, workId: String? = null, libraryOnly: Boolean = false,
+    query: String = "",
 ): QueuePage {
     val body = JSONObject().put("seed", seed).put("cursor", cursor).put("workId", workId)
         .put("mode", if (libraryOnly) "library" else "mixed").put("limit", 12)
+    if (workId == null && query.isNotBlank()) body.put("query", query.trim())
     val payload = api("swipe/queue/page", body = body)
     val cards = payload.getJSONArray("items").rows().map { row ->
         QueueCard(row.getString("site"), row.getString("id"), row.getString("ticket"),

@@ -29,6 +29,8 @@ import kotlin.random.Random
 internal fun MdcQueueScreen(provider: MdcMediaProvider, workId: String?, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
     var libraryOnly by remember { mutableStateOf(false) }
+    var query by remember(provider, workId, libraryOnly) { mutableStateOf("") }
+    var searching by remember(provider, workId, libraryOnly) { mutableStateOf(false) }
     var seed by remember { mutableIntStateOf(Random.nextInt(1_000_000)) }
     val reload = { seed = (seed + 1) % 1_000_000 }
     Column(Modifier.fillMaxSize().systemBarsPadding()) {
@@ -40,14 +42,37 @@ internal fun MdcQueueScreen(provider: MdcMediaProvider, workId: String?, onBack:
                 FilterChip(libraryOnly, { libraryOnly = true }, { Text("片库") })
             } else Text("作品来源")
             Spacer(Modifier.weight(1f))
+            if (workId == null) TextButton(onClick = { searching = true }) { Text("搜索") }
             TextButton(onClick = reload) { Text(if (workId == null) "换一批" else "刷新") }
         }
-        key(provider, workId, seed, libraryOnly) { QueuePager(provider, workId, seed, libraryOnly, reload) }
+        if (searching) {
+            var draft by remember { mutableStateOf(query) }
+            AlertDialog(
+                onDismissRequest = { searching = false },
+                title = { Text(if (libraryOnly) "搜索片库" else "搜索片库和在线站点") },
+                text = { OutlinedTextField(draft, { draft = it.take(160) }, singleLine = true,
+                    label = { Text("片名或编号") }) },
+                confirmButton = {
+                    TextButton(onClick = { query = draft.trim(); searching = false; reload() },
+                        enabled = draft.isNotBlank()) { Text("搜索") }
+                },
+                dismissButton = { TextButton(onClick = { searching = false }) { Text("取消") } },
+            )
+        }
+        if (query.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(query, Modifier.weight(1f).padding(start = 16.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            TextButton(onClick = { query = "" }) { Text("清除") }
+        }
+        key(provider, workId, seed, libraryOnly, query) {
+            QueuePager(provider, workId, seed, libraryOnly, query, reload)
+        }
     }
 }
 
 @Composable
-private fun QueuePager(provider: MdcMediaProvider, workId: String?, seed: Int, libraryOnly: Boolean, reload: () -> Unit) {
+private fun QueuePager(
+    provider: MdcMediaProvider, workId: String?, seed: Int, libraryOnly: Boolean, query: String, reload: () -> Unit,
+) {
     val cards = remember { mutableStateListOf<QueueCard>() }
     var next by remember { mutableStateOf<String?>(null) }
     var finished by remember { mutableStateOf(false) }
@@ -76,7 +101,7 @@ private fun QueuePager(provider: MdcMediaProvider, workId: String?, seed: Int, l
         try {
             var emptyPages = 0
             do {
-                val page = provider.queuePage(seed, next, workId, libraryOnly)
+                val page = provider.queuePage(seed, next, workId, libraryOnly, query)
                 val known = cards.mapTo(mutableSetOf()) { it.key }
                 val additions = page.items.filter { known.add(it.key) }
                 cards.addAll(additions)
@@ -128,20 +153,22 @@ private fun QueuePager(provider: MdcMediaProvider, workId: String?, seed: Int, l
 @Composable
 private fun QueueVideo(provider: MdcMediaProvider, card: QueueCard, reload: () -> Unit, advance: () -> Unit) {
     var choice by remember { mutableStateOf<QueueChoice?>(null) }
-    var attempt by remember { mutableIntStateOf(0) }
+    var attempt by remember(choice) { mutableIntStateOf(0) }
     var quality by remember { mutableIntStateOf(0) }
     var playback by remember { mutableStateOf<QueuePlayback?>(null) }
+    var loading by remember(card, choice, attempt) { mutableStateOf(true) }
     var failed by remember { mutableStateOf(false) }
     var expired by remember { mutableStateOf(false) }
     LaunchedEffect(card, choice, attempt) {
         failed = false
         expired = false
         quality = 0
-        playback = null
+        // Keep the source picker available while switching, including failed selections.
         try { playback = provider.queueResolve(card, choice, attempt > 0) }
         catch (e: CancellationException) { throw e }
         catch (_: MdcStaleCursorException) { expired = true }
         catch (_: Exception) { failed = true }
+        loading = false
     }
     val result = playback
     Column(Modifier.fillMaxSize()) {
@@ -149,7 +176,7 @@ private fun QueueVideo(provider: MdcMediaProvider, card: QueueCard, reload: () -
             when {
                 expired -> Button(onClick = reload) { Text("来源已过期 · 重新加载") }
                 failed -> Button(onClick = { attempt++ }) { Text("重新解析") }
-                result == null -> CircularProgressIndicator()
+                loading || result == null -> CircularProgressIndicator()
                 else -> key(result, quality) {
                     QueuePlayer(result.streams[quality].second, advance) {
                         if (quality < result.streams.lastIndex) quality++ else failed = true
@@ -159,11 +186,19 @@ private fun QueueVideo(provider: MdcMediaProvider, card: QueueCard, reload: () -
         }
         if (result != null) Surface {
             Row(Modifier.fillMaxWidth()) {
-                QueueMenu(result.selected.label, result.choices.map { it.label }, Modifier.weight(1f)) {
-                    choice = result.choices[it]
+                val active = choice ?: result.selected
+                val resolved = active.id == result.selected.id && active.playlist == result.selected.playlist
+                val label = if (resolved) result.selected.label else active.label
+                QueueMenu(label, result.choices.map { it.label }, Modifier.weight(1f)) {
+                    if (choice == result.choices[it]) attempt++ else choice = result.choices[it]
                 }
-                if (result.streams.size > 1) QueueMenu(result.streams[quality].first,
-                    result.streams.map { it.first }, Modifier.widthIn(max = 140.dp)) { failed = false; quality = it }
+                if (!loading && !expired && resolved && result.streams.size > 1) {
+                    QueueMenu(result.streams[quality].first,
+                        result.streams.map { it.first }, Modifier.widthIn(max = 140.dp)) {
+                        failed = false
+                        quality = it
+                    }
+                }
             }
         }
     }

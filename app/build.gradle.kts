@@ -98,6 +98,8 @@ dependencies {
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     inputs.property("mdcValidationReceipt", providers.environmentVariable("MDC_VALIDATION_RECEIPT").orElse(""))
     inputs.property("mdcValidationUrl", providers.environmentVariable("MDC_VALIDATION_URL").orElse(""))
+    inputs.property("mdcAssociationConfig", providers.environmentVariable("MDC_ASSOCIATION_CONFIG").orElse(""))
+    outputs.upToDateWhen { System.getenv("MDC_ASSOCIATION_CONFIG").isNullOrEmpty() }
     inputs.property("nativeReaderScreenshots", providers.environmentVariable("NATIVE_READER_SCREENSHOTS").orElse(""))
 }
 
