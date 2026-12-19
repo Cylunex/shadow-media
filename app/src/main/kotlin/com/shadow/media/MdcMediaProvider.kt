@@ -113,6 +113,9 @@ internal class MdcMediaProvider(
                     else if (post) post(ByteArray(0).toRequestBody()) }.build()
             execute(request) { response ->
                 val responseText = response.body?.string().orEmpty()
+                if (response.code == 404 && path.startsWith("swipe/") &&
+                    (path.endsWith("/resolve") || body?.has("cursor") == true)
+                ) throw MdcStaleCursorException()
                 if (response.code == 409 && path.startsWith("catalog/playlists/") && path.endsWith("/page")) {
                     throw MdcStaleCursorException()
                 }

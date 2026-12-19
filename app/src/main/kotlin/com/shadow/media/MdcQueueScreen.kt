@@ -30,6 +30,7 @@ internal fun MdcQueueScreen(provider: MdcMediaProvider, workId: String?, onBack:
     BackHandler(onBack = onBack)
     var libraryOnly by remember { mutableStateOf(false) }
     var seed by remember { mutableIntStateOf(Random.nextInt(1_000_000)) }
+    val reload = { seed = (seed + 1) % 1_000_000 }
     Column(Modifier.fillMaxSize().systemBarsPadding()) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             TextButton(onClick = onBack) { Text("返回") }
@@ -39,24 +40,37 @@ internal fun MdcQueueScreen(provider: MdcMediaProvider, workId: String?, onBack:
                 FilterChip(libraryOnly, { libraryOnly = true }, { Text("片库") })
             } else Text("作品来源")
             Spacer(Modifier.weight(1f))
-            TextButton(onClick = { seed = (seed + 1) % 1_000_000 }) { Text(if (workId == null) "换一批" else "刷新") }
+            TextButton(onClick = reload) { Text(if (workId == null) "换一批" else "刷新") }
         }
-        key(provider, workId, seed, libraryOnly) { QueuePager(provider, workId, seed, libraryOnly) }
+        key(provider, workId, seed, libraryOnly) { QueuePager(provider, workId, seed, libraryOnly, reload) }
     }
 }
 
 @Composable
-private fun QueuePager(provider: MdcMediaProvider, workId: String?, seed: Int, libraryOnly: Boolean) {
+private fun QueuePager(provider: MdcMediaProvider, workId: String?, seed: Int, libraryOnly: Boolean, reload: () -> Unit) {
     val cards = remember { mutableStateListOf<QueueCard>() }
     var next by remember { mutableStateOf<String?>(null) }
     var finished by remember { mutableStateOf(false) }
     var retry by remember { mutableIntStateOf(0) }
     var failure by remember { mutableStateOf<String?>(null) }
+    var expired by remember { mutableStateOf(false) }
+    var endedKey by remember { mutableStateOf<String?>(null) }
     var unavailable by remember { mutableIntStateOf(0) }
     val pager = rememberPagerState { cards.size }
-    val scope = rememberCoroutineScope()
     val active = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
     val nearEnd = pager.settledPage >= cards.size - 4
+    val advanceScope = rememberCoroutineScope()
+    // If playback ends while the next page is still loading, advance once it arrives.
+    LaunchedEffect(active, endedKey, cards.size, pager.settledPage, pager.isScrollInProgress) {
+        val ended = endedKey ?: return@LaunchedEffect
+        if (!active || pager.isScrollInProgress) return@LaunchedEffect
+        val page = pager.settledPage
+        if (cards.getOrNull(page)?.key != ended) endedKey = null
+        else if (page < cards.lastIndex) {
+            endedKey = null
+            advanceScope.launch { pager.animateScrollToPage(page + 1) }
+        }
+    }
     LaunchedEffect(active, nearEnd, retry) {
         if (!active || !nearEnd || finished || failure != null) return@LaunchedEffect
         try {
@@ -76,9 +90,15 @@ private fun QueuePager(provider: MdcMediaProvider, workId: String?, seed: Int, l
                 }
             } while (!finished && cards.size - pager.settledPage <= 4)
         } catch (e: CancellationException) { throw e }
+        catch (_: MdcStaleCursorException) {
+            expired = true
+            failure = "列表已过期"
+        }
         catch (_: Exception) { failure = "加载失败" }
     }
-    if (failure != null) TextButton(onClick = { failure = null; retry++ }) { Text("$failure · 继续加载") }
+    if (failure != null) TextButton(onClick = {
+        if (expired) reload() else { failure = null; retry++ }
+    }) { Text(if (expired) "列表已过期 · 重新加载" else "$failure · 继续加载") }
     if (unavailable > 0) Text("$unavailable 个来源暂不可用", style = MaterialTheme.typography.labelMedium)
     if (cards.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -94,11 +114,7 @@ private fun QueuePager(provider: MdcMediaProvider, workId: String?, seed: Int, l
         Column(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black), contentAlignment = Alignment.Center) {
                 if (active && pager.settledPage == page) {
-                    QueueVideo(provider, card) {
-                        if (!pager.isScrollInProgress && pager.settledPage == page && page < cards.lastIndex) {
-                            scope.launch { pager.animateScrollToPage(page + 1) }
-                        }
-                    }
+                    QueueVideo(provider, card, reload) { endedKey = card.key }
                 }
             }
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -110,24 +126,28 @@ private fun QueuePager(provider: MdcMediaProvider, workId: String?, seed: Int, l
 }
 
 @Composable
-private fun QueueVideo(provider: MdcMediaProvider, card: QueueCard, advance: () -> Unit) {
+private fun QueueVideo(provider: MdcMediaProvider, card: QueueCard, reload: () -> Unit, advance: () -> Unit) {
     var choice by remember { mutableStateOf<QueueChoice?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
     var quality by remember { mutableIntStateOf(0) }
     var playback by remember { mutableStateOf<QueuePlayback?>(null) }
     var failed by remember { mutableStateOf(false) }
+    var expired by remember { mutableStateOf(false) }
     LaunchedEffect(card, choice, attempt) {
         failed = false
+        expired = false
         quality = 0
         playback = null
         try { playback = provider.queueResolve(card, choice, attempt > 0) }
         catch (e: CancellationException) { throw e }
+        catch (_: MdcStaleCursorException) { expired = true }
         catch (_: Exception) { failed = true }
     }
     val result = playback
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             when {
+                expired -> Button(onClick = reload) { Text("来源已过期 · 重新加载") }
                 failed -> Button(onClick = { attempt++ }) { Text("重新解析") }
                 result == null -> CircularProgressIndicator()
                 else -> key(result, quality) {

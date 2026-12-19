@@ -24,6 +24,21 @@ import org.robolectric.RobolectricTestRunner
 @org.robolectric.annotation.Config(sdk = [28], application = android.app.Application::class)
 @RunWith(RobolectricTestRunner::class)
 class MdcMediaProviderTest {
+    @Test fun expiredQueueRequestsCanRestartWithoutRetryingTheSameTicket() = runBlocking {
+        MockWebServer().use { server ->
+            val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
+                url = server.url("/").toString(), token = "REPLACE_TEST", allowHttp = true), OkHttpClient())
+            repeat(3) { server.enqueue(MockResponse().setResponseCode(404)) }
+            val first = runCatching { provider.queuePage(1, null) }.exceptionOrNull()
+            assertTrue(first is IllegalStateException && first !is MdcStaleCursorException)
+            val page = runCatching { provider.queuePage(1, "expired") }.exceptionOrNull()
+            assertTrue(page is MdcStaleCursorException)
+            val card = QueueCard("queue", "work", "expired", "Work", "library")
+            assertTrue(runCatching { provider.queueResolve(card) }.exceptionOrNull() is MdcStaleCursorException)
+            assertEquals(3, server.requestCount)
+        }
+    }
+
     @Test fun mixedQueueUsesScopedStreamAndPreservesTheChosenVersion() = runBlocking {
         MockWebServer().use { server ->
             val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
