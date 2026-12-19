@@ -65,4 +65,14 @@ MDC 声明 `queue_v1` 后，当前连接显示「混刷」。在「混刷」和�
 
 列表请求 `POST /api/media/v1/swipe/queue/page`，保留首屏种子、范围和不透明游标。以站点加条目 ID 去重。仅当前停稳的页面解析播放，切换页面或离开前台释放播放器。归组卡片使用 `swipe/queue/resolve`，普通站点使用 `swipe/resolve`。资源路径限定在同一连接的刷流前缀内，播放器沿用现有跨域请求头检查。
 
-接口回归使用本地模拟响应。真实设备、真实网盘与已部署的统一账号网关需要在发布时联调。
+### 用实际文件验证两端播放
+
+默认运行 `scripts/verify-mdc-integration.py` 会创建临时片库，检查作品归组、在线来源切换和片单操作。另加 `--sources` 可以用本地文件和已授权的 OpenList 文件检查真实媒体。需要 MDC 的 Python 环境、JDK 17、Node.js 和 FFmpeg。检查使用独立数据库和回环地址，不会向现有片库写入记录。
+
+在仓库外准备私有 JSON 配置。`local_file` 填可读视频文件的绝对路径，`openlist_base_url` 填不带凭据和查询串的服务根地址，`remote_path` 填已导出且支持 Range 的网盘文件路径。两个样本分别登记为独立作品，避免仅凭联调同时出现就认定它们是同一部影片。
+
+```sh
+../shadow-mdc/.venv/bin/python scripts/verify-mdc-integration.py --sources /path/to/sources.json
+```
+
+验证程序依次运行 Media 的 Robolectric 客户端测试和 MDC 发布的 HGhub 插件脚本，检查片库与混刷列表、线路刷新、前 256 字节的范围读取、两帧视频解码及插件退出后会话撤销。FFmpeg 仅连接临时本机中转，不接收服务令牌。本流程不覆盖真机画面、播放器手势和部署环境的账号网关。

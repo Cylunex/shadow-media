@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Media against an isolated Shadow MDC checkout with two synthetic works."""
+"""Exercise a disposable MDC catalog using fixtures or two read-only media sources."""
 import argparse
 import json
 from contextlib import chdir
@@ -8,11 +8,49 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 from isolated_server import serve
 
 MEDIA = Path(__file__).resolve().parents[1]
+
+
+def verify_sources(args, directory, runtime, url, mdc):
+    from shadow_mdc.db.models import Library, MediaAsset, PanOfflineTask, Work
+    from shadow_mdc.services.pan import PanSettings
+    from shadow_mdc.services.strm_export import StrmEntry, export_source_scope, write_sidecar
+
+    config = json.loads(args.sources.read_text())
+    media = Path(config["local_file"]).resolve(strict=True)
+    base = urlsplit(config["openlist_base_url"])
+    remote = config["remote_path"]
+    if (not media.is_file() or not base.hostname or base.scheme not in ("http", "https")
+            or base.username or base.password or base.query or base.fragment
+            or not remote.startswith("/") or ".." in remote.split("/")):
+        raise ValueError("Expected an existing file and a clean OpenList base URL and absolute path")
+    runtime.pan_service.config_store.save(PanSettings(
+        strm_output_root=str(directory), pan_backend="openlist", openlist_base_url=base.geturl(),
+        openlist_offline_path=remote.rpartition("/")[0] or "/",
+    ))
+    write_sidecar(directory, "TEST-222", [StrmEntry("Movie.strm", remote)], work_id="test-cloud",
+                  source_scope=export_source_scope(runtime.pan_service.source_fingerprint()))
+    with runtime.database.session() as session:
+        session.add(Library(id="asset", name="Sample", root_path=str(media.parent)))
+        for name in ("local", "cloud"):
+            session.add(Work(id="test-" + name, title="Test " + name))
+        session.flush()
+        session.add(MediaAsset(id="file", work_id="test-local", library_id="asset", path=str(media),
+                               size=media.stat().st_size, hints={}))
+        session.add(PanOfflineTask(work_id="test-cloud", info_hash="c" * 40, directory_id="one",
+                                   backend="openlist", status="done", strm_path=str(directory / "Movie.strm")))
+    env = dict(os.environ, MDC_VALIDATION_URL=url, MDC_VALIDATION_RECEIPT=str(directory / "streams"))
+    command = ["./gradlew", ":app:testDebugUnitTest", "--tests", "*MdcSourcesIntegrationTest"]
+    if args.offline:
+        command.append("--offline")
+    subprocess.run(command, cwd=MEDIA, env=env, check=True)
+    subprocess.run(["node", MEDIA / "scripts/verify-mdc-sources.mjs", mdc / "web/src/plugins/mdc-swipe.js"],
+                   env=env, cwd=MEDIA, check=True)
 
 
 def verify(args, directory):
@@ -40,6 +78,8 @@ def verify(args, directory):
         runtime = app.state.runtime
         runtime.media_server_store.save(MediaServerSettings(media_client_token="REPLACE_MOBILE_TOKEN"))
         assert not runtime.swipe.tube.base
+        if args.sources:
+            return verify_sources(args, directory, runtime, url, mdc)
         plugin_dir = settings.data_dir / "swipe-plugins"
         plugin_dir.mkdir(exist_ok=True)
         (plugin_dir / "sample.js").write_text("""
@@ -86,8 +126,12 @@ def main():
     parser.add_argument("--mdc", type=Path, default=MEDIA.parent / "shadow-mdc")
     parser.add_argument("--novel", type=Path, default=MEDIA.parent / "shadow-novel")
     parser.add_argument("--offline", action="store_true", help="Use the local Gradle dependency cache")
-    parser.add_argument("--full", action="store_true", help="Include Novel, all unit tests, lint and compile checks")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--sources", type=Path, help="Private JSON file with local_file, openlist_base_url and remote_path")
+    mode.add_argument("--full", action="store_true", help="Include Novel, all unit tests, lint and compile checks")
     args = parser.parse_args()
+    if args.sources:
+        args.sources = args.sources.resolve(strict=True)
     args.mdc, args.novel = args.mdc.resolve(), args.novel.resolve()
     with TemporaryDirectory(prefix="media-mdc-") as directory, chdir(directory):
         verify(args, Path.cwd())
