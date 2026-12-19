@@ -84,7 +84,15 @@ internal class MdcMediaProvider(
 
     suspend fun tvboxStream(path: String, mimeType: String): PlaybackCandidate {
         require(TVBOX_STREAM.matches(path)) { "MDC 返回的播放地址无效" }
-        val base = connection.base()
+        return protectedStream(path, mimeType)
+    }
+
+    suspend fun swipeStream(path: String, mimeType: String): PlaybackCandidate {
+        require(SWIPE_STREAM.matches(path)) { "MDC 返回的混刷地址无效" }
+        return protectedStream(path, mimeType)
+    }
+
+    private suspend fun protectedStream(path: String, mimeType: String): PlaybackCandidate {
         val url = base.newBuilder().addPathSegments(path.removePrefix("/")).build()
         return PlaybackCandidate(url.toString(), PlayMethod.DIRECT_PLAY, mapOf("Authorization" to "Bearer ${token()}"),
             credentialOrigin = base.toString(), mimeType = mimeType)
@@ -127,6 +135,8 @@ internal class MdcMediaProvider(
         }
 
     private companion object {
+        val SWIPE_STREAM = Regex("/api/media/v1/swipe/(?:queue/file|tube|tvbox/stream|plugins/stream/[a-zA-Z0-9_-]+)" +
+            "/[a-zA-Z0-9_-]{1,128}/[a-zA-Z0-9_-]{1,128}")
         val TVBOX_STREAM = Regex("/api/media/v1/tvbox/stream/[a-zA-Z0-9_-]{32}/[a-zA-Z0-9_-]{16}")
     }
 

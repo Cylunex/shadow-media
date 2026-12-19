@@ -76,6 +76,7 @@ private fun MdcCatalogState.Browse(
         if (playlistProvider == null) MdcPlaylistShelf() else playlistShelfFor(playlistProvider.connection.username)
     }
     val tvbox = remember(provider) { provider?.let(::MdcTvBoxProvider) }
+    var showQueue by rememberSaveable(selected) { mutableStateOf(false) }
     var showTvBox by rememberSaveable { mutableStateOf(false) }
     var features by remember(tvbox) { mutableStateOf<Set<String>?>(null) }
     var featureAttempt by remember(tvbox) { mutableIntStateOf(0) }
@@ -101,6 +102,11 @@ private fun MdcCatalogState.Browse(
         mode == "playlists" -> if (selectedPlaylist.isBlank()) playlistsScroll else membersScroll
         selection.actor.isNotBlank() -> actorScroll
         else -> worksScroll
+    }
+    val supportsQueue = "queue_v1" in features.orEmpty()
+    if (showQueue && supportsQueue && provider != null) {
+        MdcQueueScreen(provider, workId, onBack = { showQueue = false })
+        return
     }
     if (showTvBox && tvbox != null) {
         MdcTvBoxScreen(tvbox, viewModel, onBack = { showTvBox = false })
@@ -273,6 +279,7 @@ private fun MdcCatalogState.Browse(
                 item { FilterChip(mode == "actors" || mode == "works" && selection.actor.isNotBlank(),
                     { leaveActor(); mode = "actors" }, { Text("演员库") }) }
                 item { FilterChip(mode == "playlists", { leaveActor(); selectedPlaylist = ""; mode = "playlists" }, { Text("我的片单") }) }
+                if (supportsQueue) item { TextButton(onClick = { showQueue = true }) { Text("混刷") } }
                 if (supportsTvBox) item { TextButton(onClick = { showTvBox = true }) { Text("TVBox") } }
             }
         }
@@ -321,6 +328,9 @@ private fun MdcCatalogState.Browse(
             } else if (workId != null) {
                 val work = detail
                 if (work != null && provider != null) {
+                    if (supportsQueue) item(span = { GridItemSpan(maxLineSpan) }) {
+                        OutlinedButton(onClick = { showQueue = true }) { Text("播放与切换来源") }
+                    }
                     item(key = work.key.stableId, span = { GridItemSpan(maxLineSpan) }) {
                         MdcWorkDetail(viewModel, provider, work, loader, playlistAction = {
                             if (modernLists && playlistProvider != null) MdcPlaylistAction(playlistProvider, work.key.itemId, playlistShelf)

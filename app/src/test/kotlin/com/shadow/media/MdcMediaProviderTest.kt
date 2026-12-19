@@ -24,6 +24,38 @@ import org.robolectric.RobolectricTestRunner
 @org.robolectric.annotation.Config(sdk = [28], application = android.app.Application::class)
 @RunWith(RobolectricTestRunner::class)
 class MdcMediaProviderTest {
+    @Test fun mixedQueueUsesScopedStreamAndPreservesTheChosenVersion() = runBlocking {
+        MockWebServer().use { server ->
+            val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
+                url = server.url("/mdc/").toString(), token = "REPLACE_TEST", allowHttp = true), OkHttpClient())
+            server.enqueue(MockResponse().setBody("""{"items":[
+                {"id":"w","ticket":"one","title":"Work","site":"queue"},
+                {"id":"w","ticket":"two","title":"Work","site":"queue"}
+            ],"nextCursor":"more","failures":["other"]}"""))
+            val page = provider.queuePage(1, null)
+            assertEquals("more", page.next)
+            assertEquals(1, page.failures)
+            val first = server.takeRequest()
+            assertEquals("/mdc/api/media/v1/swipe/queue/page", first.path)
+            assertEquals("Bearer REPLACE_TEST", first.getHeader("Authorization"))
+            val item = page.items.single()
+            val path = "/api/media/v1/swipe/queue/file/one/cloud"
+            server.enqueue(MockResponse().setBody("""{"episodes":[{"id":"cloud","title":"B"}],
+                "chosen":{"id":"cloud","title":"B"},
+                "qualities":[{"label":"B","url":"$path","mime_type":"video/mp4"}]}"""))
+            val stream = provider.queueResolve(item, QueueChoice("cloud", null, "B")).streams.single().second
+            val request = server.takeRequest()
+            assertEquals("/mdc/api/media/v1/swipe/queue/resolve", request.path)
+            assertEquals("cloud", org.json.JSONObject(request.body.readUtf8()).getJSONObject("selection").getString("id"))
+            assertEquals(server.url("/mdc$path").toString(), stream.url)
+            assertEquals("Bearer REPLACE_TEST", stream.requestHeaders["Authorization"])
+            assertTrue(stream.credentialOrigin != null)
+            for (bad in listOf("https://example.com$path", "$path/../token", "/api/media/v1/swipe/session")) {
+                assertTrue(runCatching { provider.swipeStream(bad, "video/mp4") }.isFailure)
+            }
+        }
+    }
+
     @Test fun actorAndWarehouseDiscoveryShareOneSuccessfulRequestAfterTransientFailure() = runBlocking {
         MockWebServer().use { server ->
             val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,

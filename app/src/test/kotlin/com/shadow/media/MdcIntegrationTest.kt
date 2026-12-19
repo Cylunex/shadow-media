@@ -29,6 +29,23 @@ class MdcIntegrationTest {
         val provider = MdcMediaProvider(connection, OkHttpClient())
         provider.checkConnection()
         assertTrue(MdcTvBoxProvider(provider).supported())
+        assertTrue("queue_v1" in provider.features())
+        val merged = provider.queuePage(1, null).items.single()
+        assertEquals("fixture-lighthouse", merged.id)
+        assertEquals("queue", merged.site)
+        val local = provider.queueResolve(merged)
+        assertEquals(2, local.choices.size)
+        val file = local.streams.single().second
+        val ranged = okhttp3.Request.Builder().url(file.url).header("Range", "bytes=0-3").apply {
+            file.requestHeaders.forEach { (key, value) -> header(key, value) }
+        }.build()
+        OkHttpClient().newCall(ranged).execute().use {
+            assertEquals(206, it.code)
+            assertEquals("test", it.body!!.string())
+        }
+        val remote = provider.queueResolve(merged, local.choices.last()).streams.single().second
+        assertTrue(remote.url.startsWith(url + "api/media/v1/swipe/plugins/stream/"))
+        assertEquals(file.credentialOrigin, remote.credentialOrigin)
         val first = provider.browse(ProviderBrowseRequest(pageSize = 1))
         val next = provider.browse(ProviderBrowseRequest(pageSize = 1, pageToken = requireNotNull(first.nextPageToken)))
         assertNull(next.nextPageToken)

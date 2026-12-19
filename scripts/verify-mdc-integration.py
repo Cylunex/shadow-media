@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run Media against an isolated Shadow MDC checkout with two synthetic works."""
 import argparse
+import json
 from contextlib import chdir
 import os
 from pathlib import Path
@@ -24,7 +25,7 @@ def verify(args, directory):
         if key.startswith("SHADOW_MDC_"):
             del os.environ[key]
     os.environ["SHADOW_MDC_REFERENCE_DATA_DIR"] = str(reference)
-    (directory / ".env").write_text("SHADOW_MDC_AUTO_SEED_NON_JAV_WORKS=false\nSHADOW_MDC_TRANSLATION_ENABLED=false\nSHADOW_MDC_REDIS_URL=\n")
+    (directory / ".env").write_text("SHADOW_MDC_AUTO_SEED_NON_JAV_WORKS=false\nSHADOW_MDC_TRANSLATION_ENABLED=false\nSHADOW_MDC_REDIS_URL=\nSHADOW_MDC_SWIPE_UPSTREAM_URL=\n")
     sys.path.insert(0, str(mdc / "src"))
     from shadow_mdc.config import Settings
     settings = Settings()
@@ -32,15 +33,37 @@ def verify(args, directory):
             or settings.auto_seed_non_jav_works or settings.translation_enabled or settings.redis_url):
         raise RuntimeError("Expected a fresh isolated MDC database")
     from shadow_mdc.api import app
-    from shadow_mdc.db.models import Work
+    from shadow_mdc.db.models import Library, MediaAsset, Work
     from shadow_mdc.services.media_server import MediaServerSettings
 
     with serve(app, lifespan="on") as url:
         runtime = app.state.runtime
         runtime.media_server_store.save(MediaServerSettings(media_client_token="REPLACE_MOBILE_TOKEN"))
+        assert not runtime.swipe.tube.base
+        plugin_dir = settings.data_dir / "swipe-plugins"
+        plugin_dir.mkdir(exist_ok=True)
+        (plugin_dir / "sample.js").write_text("""
+            export const meta = {id:"sample", name:"Sample", protocol:1, version:"1"};
+            export default () => ({
+              feed: {list: () => ({items:[{id:"film", title:"TEST-123", entryEpisodeId:"one"}]})},
+              media: {resolvePlayback: () => ({streams:[
+                {url:"https://example.com/video.mp4",format:"progressive"}
+              ]})}
+            });
+        """)
+        (settings.data_dir / "playback-sites.local.json").write_text(json.dumps({
+            "swipe_plugins": [{"id": "sample", "hosts": ["example.com"]}]
+        }))
+        media = directory / "fixture.mp4"
+        media.write_bytes(b"test-range")
         with runtime.database.session() as session:
+            session.add(Library(id="library", name="Sample", root_path=str(directory)))
             for name in ("Lighthouse", "Harbor"):
-                session.add(Work(id="fixture-" + name.lower(), title=name, runtime_seconds=90))
+                session.add(Work(id="fixture-" + name.lower(), title=name, runtime_seconds=90,
+                                 primary_code="TEST-123" if name == "Lighthouse" else None))
+            session.flush()
+            session.add(MediaAsset(id="local", work_id="fixture-lighthouse", library_id="library",
+                                   path=str(media), size=media.stat().st_size, hints={}))
         if args.full:
             novel = args.novel.resolve()
             command = [novel / ".venv/bin/python", "scripts/verify-novel-integration.py", "--novel", novel, "--full"]
@@ -55,7 +78,7 @@ def verify(args, directory):
             result = ET.parse(report).getroot()
             if int(result.attrib["tests"]) != 1 or any(int(result.attrib[k]) for k in ("skipped", "failures", "errors")):
                 raise RuntimeError(f"Incomplete MDC integration test for {variant}")
-    print("PASS: Media read MDC pages and details and verified playlist changes in a disposable library.")
+    print("PASS: Media read MDC pages and details and verified playlist changes, mixed sources and ranged media reads in a disposable library.")
 
 
 def main():
