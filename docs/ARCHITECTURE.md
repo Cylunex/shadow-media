@@ -49,10 +49,9 @@ Emby、直播列表和声明式 HTTP CMS 均通过 `ProviderRegistry` 注册；�
 
 ## 版本选择
 
-- AGP 8.13.2 + Gradle 8.13 + JDK 17；`compileSdk 36`，`targetSdk 36`；
-- Kotlin 2.2.21 + Compose Compiler Gradle Plugin；
-- Compose BOM 2026.01.01，而非 2026.08.00：后者的 Compose 1.12 需要 API 37 和 AGP 9.1.2；
-- Media3 1.11.0：正式包含 Material 3 `Player`、`PlayerPool`、`rememberPooledPlayer`；
+- AGP 9.5.3、Gradle 9.9.4 和 JDK 17，编译平台为 Android 37.1，目标 API 为 37，最低 API 为 26。
+- Android 模块使用内置 Kotlin，JVM 与 Compose 编译器插件使用 Kotlin 2.5.0，Room 通过 KSP 生成代码。
+- Compose BOM 2026.12.00 和 Media3 1.11.2。具体依赖版本见 `gradle/libs.versions.toml`。
 - OkHttp 作为 Emby API 与 Media3 DataSource 的统一 HTTP 栈。
 
 参考：

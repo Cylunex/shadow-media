@@ -1,7 +1,7 @@
 package com.shadow.media
 
-import android.content.Context
 import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
@@ -9,22 +9,23 @@ import android.os.SystemClock
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
-import androidx.media3.common.Player
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.currentStateAsState
+import androidx.core.content.edit
 import androidx.lifecycle.Lifecycle
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.ensureActive
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
+import androidx.media3.common.Player
 import com.shadow.media.model.FeatureId
 import com.shadow.media.model.MediaKey
 import com.shadow.media.model.NetworkPolicy
 import com.shadow.media.model.PlaybackPlan
+import com.shadow.media.network.ResourcePriority
+import com.shadow.media.network.ResourceScheduler
 import com.shadow.media.playback.FeedPreloadPool
 import com.shadow.media.playback.VideoDecoderMode
-import com.shadow.media.network.ResourceScheduler
-import com.shadow.media.network.ResourcePriority
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 
 internal fun remainingPlaybackMs(durationMs: Long, positionMs: Long, speed: Float): Long? {
     if (durationMs <= 0 || positionMs !in 0L until durationMs || !speed.isFinite() || speed <= 0f) return null
@@ -128,9 +129,16 @@ internal fun ObserveFeedPlayer(pool: FeedPreloadPool?, plan: PlaybackPlan, playe
     val pool = remember(session, lifecycle, container) {
         FeedPreloadPool(context, session, container.clientIdentity,
             allowed = { lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && connectivity.hasUnmeteredNetwork() && container.backgroundResourcesAllowed() },
-            record = { metrics -> context.getSharedPreferences("feed_preload_metrics", Context.MODE_PRIVATE).edit()
-                .putLong("bytes", metrics.bytes).putLong("discardedBytes", metrics.discardedBytes).putInt("hits", metrics.hits)
-                .putInt("failures", metrics.failures).putInt("peakPssKb", metrics.peakPssKb).apply() })
+            record = { metrics ->
+                context.getSharedPreferences("feed_preload_metrics", Context.MODE_PRIVATE).edit {
+                    putLong("bytes", metrics.bytes)
+                    putLong("discardedBytes", metrics.discardedBytes)
+                    putInt("hits", metrics.hits)
+                    putInt("failures", metrics.failures)
+                    putInt("peakPssKb", metrics.peakPssKb)
+                }
+            },
+        )
     }
     DisposableEffect(pool) {
         viewModel.feedPreloader = pool

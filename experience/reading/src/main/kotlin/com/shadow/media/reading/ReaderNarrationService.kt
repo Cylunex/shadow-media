@@ -1,9 +1,9 @@
 @file:OptIn(org.readium.r2.shared.ExperimentalReadiumApi::class)
 package com.shadow.media.reading
 
-import com.shadow.media.library.novelRowOffset
 import android.app.*
 import android.content.*
+import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -11,7 +11,9 @@ import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import com.shadow.media.library.*
+import com.shadow.media.library.novelRowOffset
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -112,7 +114,7 @@ class ReaderNarrationService : Service() {
         // Foreground ownership is established before requesting audio focus.
         startForeground(NOTIFICATION, notification())
         val issued = intent?.hasExtra("speech_request") == true
-        if (issued && intent?.action == PLAY && !requests.current(intent.getLongExtra("speech_request", -1L))) {
+        if (issued && intent.action == PLAY && !requests.current(intent.getLongExtra("speech_request", -1L))) {
             if (!snapshot.value.playing && job?.isActive != true && idle?.isActive != true) stopSelfResult(startId)
             return START_NOT_STICKY
         }
@@ -149,7 +151,11 @@ class ReaderNarrationService : Service() {
                     intent.getBooleanExtra("listening", false), speaking, SystemClock.elapsedRealtime())
                 snapshot.value = options
                 speech.speed = speed; speech.voiceName = voice
-                getSharedPreferences("reader_narration", MODE_PRIVATE).edit().putFloat("speed", speed).putString("voice", voice).putString("dialogue", dialogue).apply()
+                getSharedPreferences("reader_narration", MODE_PRIVATE).edit {
+                    putFloat("speed", speed)
+                    putString("voice", voice)
+                    putString("dialogue", dialogue)
+                }
                 if (intent.hasExtra("minutes")) armTimer()
                 updateNotification()
                 if (snapshot.value.assetId == null) stopSelf()
@@ -388,10 +394,10 @@ class ReaderNarrationService : Service() {
     }
     private fun rememberLocation(asset: String, locator: String) {
         pendingRange = null
-        getSharedPreferences("reader_narration", MODE_PRIVATE).edit().apply {
+        getSharedPreferences("reader_narration", MODE_PRIVATE).edit {
             putString("last_asset", asset); putString(asset, locator)
             resumeKey?.let { putString("resume:" + it, JSONObject().put("asset", asset).put("locator", JSONObject(locator)).toString()) }
-        }.apply()
+        }
     }
     private fun step(direction: Int, cancelRequests: Boolean = true) {
         val resume = snapshot.value.playing
@@ -457,6 +463,9 @@ class ReaderNarrationService : Service() {
     }
     private fun action(name: String): PendingIntent = PendingIntent.getService(this, name.hashCode(),
         Intent(this, ReaderNarrationService::class.java).setAction(name), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    private fun notificationAction(icon: Int, label: String, command: String): Notification.Action =
+        Notification.Action.Builder(Icon.createWithResource(this, icon), label, action(command)).build()
+
     private fun notification(): Notification {
         val state = snapshot.value
         val native = chapter != null || runCatching { state.locator?.let(::JSONObject)?.has("native_text") == true }.getOrDefault(false)
@@ -467,11 +476,13 @@ class ReaderNarrationService : Service() {
         return Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle(state.title.ifBlank { "阅读朗读" }).setContentText(state.error ?: if (state.playing) "正在朗读" else "已暂停")
             .setContentIntent(open).setOngoing(state.playing).setOnlyAlertOnce(true)
-            .addAction(Notification.Action.Builder(android.R.drawable.ic_media_previous, "上一句", action(PREVIOUS)).build())
-            .addAction(Notification.Action.Builder(if (state.playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
-                if (state.playing) "暂停" else "继续", action(if (state.playing) PAUSE else PLAY)).build())
-            .addAction(Notification.Action.Builder(android.R.drawable.ic_media_next, "下一句", action(NEXT)).build())
-            .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel, "结束", action(STOP)).build())
+            .addAction(notificationAction(android.R.drawable.ic_media_previous, "上一句", PREVIOUS))
+            .addAction(
+                if (state.playing) notificationAction(android.R.drawable.ic_media_pause, "暂停", PAUSE)
+                else notificationAction(android.R.drawable.ic_media_play, "继续", PLAY)
+            )
+            .addAction(notificationAction(android.R.drawable.ic_media_next, "下一句", NEXT))
+            .addAction(notificationAction(android.R.drawable.ic_menu_close_clear_cancel, "结束", STOP))
             .setStyle(Notification.MediaStyle().setMediaSession(media.sessionToken).setShowActionsInCompactView(0, 1, 2)).build()
     }
     private fun updateTransport() {

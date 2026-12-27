@@ -58,7 +58,7 @@ class KeystoreNetworkStorageStore(
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
         val payload = cipher.iv + cipher.doFinal(json.encodeToString(rows).encodeToByteArray())
-        check(preferences.edit().putString(KEY, Base64.encodeToString(payload, Base64.NO_WRAP)).commit())
+        check(preferences.commitChanges { putString(KEY, Base64.encodeToString(payload, Base64.NO_WRAP)) })
     }
 
     private fun secretKey(): SecretKey {

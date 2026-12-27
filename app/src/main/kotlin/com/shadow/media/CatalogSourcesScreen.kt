@@ -5,6 +5,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
@@ -13,7 +14,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import com.shadow.media.database.LibraryAssetEntity
@@ -136,8 +136,8 @@ import com.shadow.media.library.*
     var name by remember { mutableStateOf(existing?.name.orEmpty()) }
     var url by remember { mutableStateOf(existing?.url.orEmpty()) }
     var username by remember { mutableStateOf(existing?.username.orEmpty()) }
-    var password by remember { mutableStateOf(existing?.password.orEmpty()) }
-    var token by remember { mutableStateOf(existing?.token.orEmpty()) }
+    val password = remember(existing) { TextFieldState(existing?.password.orEmpty()) }
+    val token = remember(existing) { TextFieldState(existing?.token.orEmpty()) }
     var allowHttp by remember { mutableStateOf(existing?.allowHttp ?: false) }
     var error by remember { mutableStateOf<String?>(null) }
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -148,17 +148,24 @@ import com.shadow.media.library.*
             item { OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(), label = { Text(if (kind == CatalogKind.OPDS) "OPDS 目录地址" else "服务根地址") }, placeholder = { Text("https://example.com/") }) }
             if (kind != CatalogKind.AUDIOBOOKSHELF) {
                 item { OutlinedTextField(username, { username = it }, Modifier.fillMaxWidth(), label = { Text("用户名（可选）") }) }
-                item { OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("密码") }, visualTransformation = PasswordVisualTransformation()) }
+                item { CredentialField(password, "密码", Modifier.fillMaxWidth()) }
             }
-            item { OutlinedTextField(token, { token = it }, Modifier.fillMaxWidth(), label = { Text(if (kind == CatalogKind.AUDIOBOOKSHELF) "Audiobookshelf API Token" else if (kind == CatalogKind.JELLYFIN) "用户访问令牌（或填写用户名和密码）" else "API Key / Bearer Token（可选）") }, visualTransformation = PasswordVisualTransformation()) }
+            item {
+                val label = when (kind) {
+                    CatalogKind.AUDIOBOOKSHELF -> "Audiobookshelf API Token"
+                    CatalogKind.JELLYFIN -> "用户访问令牌（或填写用户名和密码）"
+                    else -> "API Key / Bearer Token（可选）"
+                }
+                CredentialField(token, label, Modifier.fillMaxWidth())
+            }
             item { Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(allowHttp, { allowHttp = it }); Text("允许 HTTP 明文传输（含凭据）") } }
             if (existing != null) item { Text("修改地址或凭据会建立新的账号作用域。旧书架与进度保留在本机，不会自动发给新账号；仅改名称不影响同步。", style = MaterialTheme.typography.bodySmall) }
             error?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
             item { Button(onClick = {
                 try {
                     require(name.isNotBlank()) { "请输入名称" }
-                    require(kind != CatalogKind.AUDIOBOOKSHELF || token.isNotBlank()) { "请填写服务端生成的 API Token" }
-                    val c = CatalogConnection(id = existing?.id ?: java.util.UUID.randomUUID().toString(), name = name.trim(), kind = kind, url = url.trim(), username = username, password = password, token = token.trim(), allowHttp = allowHttp)
+                    require(kind != CatalogKind.AUDIOBOOKSHELF || token.text.isNotBlank()) { "请填写服务端生成的 API Token" }
+                    val c = CatalogConnection(id = existing?.id ?: java.util.UUID.randomUUID().toString(), name = name.trim(), kind = kind, url = url.trim(), username = username, password = password.text.toString(), token = token.text.toString().trim(), allowHttp = allowHttp)
                     c.base(); onSave(c)
                 } catch (e: Exception) { error = e.message }
             }, Modifier.fillMaxWidth()) { Text("保存连接") } }

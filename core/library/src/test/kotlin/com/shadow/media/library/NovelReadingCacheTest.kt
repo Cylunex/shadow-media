@@ -54,7 +54,10 @@ class NovelReadingCacheTest {
                     val limit = url.queryParameter("limit")?.toInt() ?: 3
                     fun json(value: JSONObject) = MockResponse().setBody(value.toString())
                     return when {
-                        path == "integration" -> json(JSONObject().put("capabilities", JSONObject().put("reading_cache_jobs", cacheJobs)))
+                        path == "integration" -> json(JSONObject()
+                            .put("schema", "shadow.novel.integration/v1").put("api_version", 1)
+                            .put("capabilities", JSONObject().put("reading_cache_jobs", cacheJobs)
+                                .put("epub_windows", true).put("progress_sync", true)))
                         path == "works/work/cache-jobs" && request.method == "POST" -> {
                             val body = JSONObject(request.body.clone().readUtf8())
                             jobChapters = body.novelStrings("chapter_ids")
@@ -105,7 +108,7 @@ class NovelReadingCacheTest {
                                 .put("code", "publication_not_cached").put("missing_chapter_ids", JSONArray(missing.map { "c$it" }))).toString())
                             else MockResponse().setBody(okio.Buffer().write(epub(packageVersion ?: version, offset, limit)))
                         }
-                        path.startsWith("me/progress/") -> json(JSONObject().put("revision", 14))
+                        path.startsWith("me/progress/") -> json(remotePosition ?: JSONObject().put("revision", 14))
                         else -> MockResponse().setResponseCode(404).setBody("{}")
                     }
                 }
@@ -262,18 +265,30 @@ class NovelReadingCacheTest {
     @Test fun calendarRevisitDoesNotSeedProgressAndOnlyExplicitResumeUsesCurrentRevision() = runBlocking {
         Service().use { service ->
             service.remotePosition = remote(5, 12)
+            service.cached += 2
             service.historical = remote(2, 4).put("updated_at", 1797000001.125).put("ratio", .25)
             val repo = repository(service)
             val library = LibraryRepository(RuntimeEnvironment.getApplication())
             val id = NovelRepository.stateId(novelScope(service.c), "work")
             val preview = repo.revisit(service.c, visit(), historical = true)
+            assertFalse(service.requests.any { it.startsWith("GET chapters/") })
             assertEquals(1797000001.125, service.savedAt!!.toDouble(), 0.0)
             val location = JSONObject(preview.prepared.locator!!)
             assertEquals(.25, location.getJSONObject("locations").getDouble("progression"), .00001)
             assertNull(repo.dao.state(id))
             assertNull(library.dao.progress(preview.prepared.asset.id))
             assertTrue(service.progressBodies.isEmpty())
+            // The reader resolves a legacy percentage to a fresh native locator before continuing.
             location.getJSONObject("locations").put("progression", .42)
+            location.put("native_text", JSONObject()
+                .put("schema", 1).put("version_id", "v1").put("chapter_id", "c2")
+                .put("offset", 3).put("text_hash", LibraryRepository.digest("第3章\n正文2。"))
+                .put("rules_revision", 0))
+            service.remotePosition = remote(6, 13)
+            assertTrue(runCatching { repo.continueRevisit(preview, location) }.isFailure)
+            assertNull(repo.dao.state(id))
+            assertNull(library.dao.progress(preview.prepared.asset.id))
+            service.remotePosition = remote(5, 12)
             repo.continueRevisit(preview, location)
             assertTrue(repo.dao.state(id)!!.pending)
             assertTrue(repo.sync())
@@ -305,9 +320,11 @@ class NovelReadingCacheTest {
             val repo = repository(service)
             val id = NovelRepository.stateId(novelScope(service.c), "work")
             service.remotePosition = remote(1, 6)
+            service.cached += 2
             val anchor = JSONObject().put("text_v1", JSONObject().put("offset", 7).put("text_hash", "a".repeat(64)))
             val note = visit().put("ratio", .27).put("anchor", anchor)
             val target = repo.revisit(service.c, note, historical = false)
+            assertFalse(service.requests.any { it.startsWith("GET chapters/") })
             assertNull(service.savedAt)
             val locator = JSONObject(target.prepared.locator!!)
             assertEquals(7, locator.getJSONObject("native_text").getInt("offset"))

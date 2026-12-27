@@ -7,14 +7,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemKey
-import kotlinx.coroutines.launch
 import com.shadow.media.audio.MediaOfflineStore
 import com.shadow.media.database.LibraryAssetEntity
 import com.shadow.media.library.LibraryResources
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable internal fun OfflineScreen(container: AppContainer, onBack: () -> Unit, onOpen: (LibraryAssetEntity) -> Unit) {
@@ -34,17 +35,17 @@ import com.shadow.media.library.LibraryResources
             Column(Modifier.weight(1f)) { Text("仅离线"); Text("播放已保存内容，暂停网络下载、目录刷新和同步。", style = MaterialTheme.typography.bodySmall) }
             Switch(offlineOnly, onCheckedChange = { enabled ->
                 offlineOnly = enabled; LibraryResources.offlineOnly = enabled
-                context.getSharedPreferences("resource_policy", 0).edit().putBoolean("offlineOnly", enabled).apply()
+                context.getSharedPreferences("resource_policy", 0).edit { putBoolean("offlineOnly", enabled) }
                 MediaOfflineStore.get(context).setOfflineMode(enabled)
             })
         }
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             Text("新任务仅使用非计费网络", Modifier.weight(1f))
-            Switch(unmetered, { unmetered = it; preferences.edit().putBoolean("unmetered", it).apply() })
+            Switch(unmetered, { unmetered = it; preferences.edit { putBoolean("unmetered", it) } })
         }
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             Text("新任务仅在充电时下载", Modifier.weight(1f))
-            Switch(charging, { charging = it; preferences.edit().putBoolean("charging", it).apply() })
+            Switch(charging, { charging = it; preferences.edit { putBoolean("charging", it) } })
         }
         Text("离线副本不会被普通缓存清理淘汰。", Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = { run { val bytes = container.offline.cleanTemporaryFiles(); message = "已清理 ${bytes / 1024 / 1024} MiB 过期临时文件" } }) { Text("清理中断任务的临时文件") }

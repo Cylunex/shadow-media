@@ -18,11 +18,13 @@ private data class QuoteMatch(val asset: String, val chapter: String, val locato
     val preview: String, val original: Boolean)
 
 /** Candidate offsets always address the current purified original. Matching never edits the old note. */
-@Composable fun SavedQuoteLookup(repository: NovelRepository, scope: String, work: String, note: ContentAnnotationEntity) =
+@Composable
+fun SavedQuoteLookup(repository: NovelRepository, scope: String, work: String, note: ContentAnnotationEntity) {
+    var open by remember(scope, work, note.id, note.locatorJson) { mutableStateOf(false) }
+    TextButton(onClick = { open = true }) { Text("在本机重新核对原句") }
+    if (!open) return
+
     key(scope, work, note.id, note.locatorJson) {
-        var open by remember { mutableStateOf(false) }
-        TextButton(onClick = { open = true }) { Text("在本机重新核对原句") }
-        if (!open) return@key
         val context = LocalContext.current
         val library = remember { LibraryRepository(context) }
         val jobs = rememberCoroutineScope()
@@ -124,3 +126,4 @@ private data class QuoteMatch(val asset: String, val chapter: String, val locato
                 })
         }
     }
+}

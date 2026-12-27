@@ -7,11 +7,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -29,12 +29,12 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.snapshotFlow
-import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -44,6 +44,7 @@ import com.shadow.media.ui.isTelevision
 import com.shadow.media.ui.shadowTvFocus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 
 @Composable
 internal fun VideoWarehouseScreen(state: MainUiState, viewModel: MainViewModel, onBack: () -> Unit) {
@@ -51,7 +52,7 @@ internal fun VideoWarehouseScreen(state: MainUiState, viewModel: MainViewModel, 
     var loading by remember { mutableStateOf(true) }
     var importing by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable { mutableStateOf("") }
-    var discoveryAttempt by remember { mutableStateOf(0) }
+    var discoveryAttempt by remember { mutableIntStateOf(0) }
     var discoveryError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(viewModel, discoveryAttempt) {
         loading = true
@@ -138,13 +139,13 @@ internal fun MdcTvBoxScreen(
     var category by rememberSaveable(provider.descriptor.id) { mutableStateOf("") }
     var input by rememberSaveable { mutableStateOf("") }
     var query by rememberSaveable { mutableStateOf("") }
-    var reload by remember { mutableStateOf(0) }
+    var reload by remember { mutableIntStateOf(0) }
     val pages = remember(provider, site, category, query, warehouse, everywhere, reload) { TvBoxPages() }
     val television = isTelevision()
     val focus = remember(pages) { FocusRequester() }
     var lastCard by rememberSaveable(provider.descriptor.id, site, category, query, warehouse, everywhere) { mutableStateOf<String?>(null) }
-    var savedDepth by rememberSaveable { mutableStateOf(0) }
-    var savedOffset by rememberSaveable { mutableStateOf(0) }
+    var savedDepth by rememberSaveable { mutableIntStateOf(0) }
+    var savedOffset by rememberSaveable { mutableIntStateOf(0) }
     // Capture only on re-entry. Appending results must not steal focus after the user moves.
     var restore by remember(pages) { mutableStateOf(lastCard) }
     var request by remember(pages) { mutableStateOf<String?>("1") }

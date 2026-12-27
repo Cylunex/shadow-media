@@ -44,7 +44,10 @@ class NovelClientFlowTest {
     }
     @After fun stop() { server.shutdown() }
     private fun json(value: String) = MockResponse().setBody(value)
-    private fun connection() = CatalogConnection(name = "原创书库", kind = CatalogKind.OPDS, url = server.url("/novel/").toString(), allowHttp = true)
+    private val account by lazy {
+        CatalogConnection(name = "原创书库", kind = CatalogKind.OPDS, url = server.url("/novel/").toString(), allowHttp = true)
+    }
+    private fun connection() = account
     @Test fun previewConnectionFailureContinuesOriginalJobWithoutAnotherSubmission() {
         var polls = 0
         handler = { request -> when (request.route()) {
@@ -210,7 +213,7 @@ class NovelClientFlowTest {
         assertEquals("", state.filter.capability)
         assertEquals("true", state.filter.exploreEnabled)
     }
-    private fun repository() = NovelRepository(compose.activity, api = NovelApi())
+    private fun repository() = NovelRepository(compose.activity, api = NovelApi(), connectionLoader = { listOf(account) })
     private fun waitText(value: String) = compose.waitUntil(15_000) { compose.onAllNodesWithText(value, substring = true).fetchSemanticsNodes().isNotEmpty() }
     private fun scrollTo(value: String) { compose.onAllNodes(hasScrollAction()).onLast().performScrollToNode(hasText(value, substring = true)) }
     private fun screenshot(name: String) {
@@ -270,16 +273,16 @@ class NovelClientFlowTest {
         assertEquals(setOf("s"), NovelSourceScopeStore(compose.activity).load("${c.id}:search")?.selected)
     }
 
-    private fun workSearchAutomaticallyAssociates(serverAuto: Boolean) {
+    private fun workSearchRequiresExplicitSelection(serverAuto: Boolean) {
         val result = JSONObject(row)
         val other = JSONObject(row).put("author", "另一作者").put("bookUrl", "https://example.com/book/other").put("name", "同名外的候选")
         if (serverAuto) result.put("auto_bind", JSONObject().put("status", "bound").put("work_id", "work").put("binding_id", "b"))
         handler = { request -> when (request.route()) {
-            "/novel/api/v1/integration" -> json("""{"capabilities":{"source_search_modes":true,"source_intake_reuse":true,"source_search_auto_bind":$serverAuto,"source_version_prepare":$serverAuto}}""")
-            "/novel/api/v1/jobs/search" -> json("""{"state":"succeeded","result":{"items":[$other,$result]}}""")
+            "/novel/api/v1/integration" -> json("""{"capabilities":{"source_search_modes":true,"source_intake_reuse":true,"source_search_auto_bind":$serverAuto,"source_version_prepare":$serverAuto,"source_preview_search_v1":$serverAuto}}""")
+            "/novel/api/v1/jobs/search" -> json("""{"state":"succeeded","result":{"preview_only":$serverAuto,"items":[$other,$result]}}""")
             "/novel/api/v1/source-results/collect" -> if (serverAuto) json("""{"work_id":"work","binding_id":"b","version_id":"v2","job_id":null}""") else json("""{"work_id":"work","binding_id":"b","job_id":"toc"}""")
             "/novel/api/v1/jobs/toc" -> json("""{"state":"succeeded","result":{"version_id":"v2"}}""")
-            "/novel/api/v1/source-previews" -> json("""{"work_id":"work"}""")
+            "/novel/api/v1/source-previews" -> json("""{"message":"只读预览"}""")
             else -> browserResponse(request)
         } }
         val state = NovelBrowserState("山海来信")
@@ -287,28 +290,31 @@ class NovelClientFlowTest {
         var opened = ""
         val repo = repository(); val c = connection()
         compose.setContent { ShadowMediaTheme { Surface { NovelSourceBrowser(repo, c, state, {}, {}, bindingWork = target,
-            onBound = { fail("Automatic association must not dismiss search results") }, onRead = { opened = it.versionId }) } } }
+            onBound = { fail("Search must not bind a work") }, onRead = { opened = it.versionId }) } } }
         waitText("范围 · 1 源")
         compose.onNode(hasSetTextAction()).performImeAction()
-        compose.waitUntil(15_000) { state.autoReceipts.size == 1 }
-        assertEquals(if (serverAuto) 0 else 1, requests.count { it.first.endsWith("/collect") })
+        compose.waitUntil(15_000) { state.searchJobState == "succeeded" && state.rows.size == 2 }
+        assertFalse(requests.any { it.first.endsWith("/collect") })
         val body = JSONObject(requests.single { it.first.endsWith("/search-jobs") }.second)
-        assertEquals(serverAuto, body.has("work_id"))
-        if (serverAuto) assertEquals("work", body.getString("work_id"))
+        assertFalse(body.has("work_id"))
+        assertEquals(serverAuto, body.optBoolean("preview_only"))
         compose.onNodeWithText("只看同名同作者").performScrollTo().performClick()
         compose.onNodeWithText("同名外的候选").assertDoesNotExist()
         compose.onNode(hasText("山海来信") and !hasSetTextAction()).performScrollTo().performClick()
-        waitText("已自动关联")
+        waitText("只读预览")
+        assertFalse(requests.any { it.first.endsWith("/collect") || it.first.endsWith("/jobs/toc") })
         scrollTo("使用此来源继续阅读")
         compose.onNodeWithText("使用此来源继续阅读").performClick()
         compose.waitUntil(15_000) { opened == "v2" }
         assertEquals(1, requests.count { it.first.endsWith("/collect") })
-        assertEquals(serverAuto, JSONObject(requests.single { it.first.endsWith("/collect") }.second).optBoolean("reuse_version"))
+        val collected = JSONObject(requests.single { it.first.endsWith("/collect") }.second)
+        assertEquals("work", collected.getString("work_id"))
+        assertEquals(serverAuto, collected.optBoolean("reuse_version"))
         if (serverAuto) assertFalse(requests.any { it.first.endsWith("/jobs/toc") })
         assertFalse(requests.any { it.first.contains("/progress") || it.first.contains("/chapters/") })
     }
-    @Test fun existingServicesAutomaticallyAssociateExactWorkResults() = workSearchAutomaticallyAssociates(false)
-    @Test fun modernServicesUseWorkScopedSearchAndPrepareDirectoryOnlyOnRead() = workSearchAutomaticallyAssociates(true)
+    @Test fun legacySearchWaitsForExplicitSelectionToCollect() = workSearchRequiresExplicitSelection(false)
+    @Test fun modernSearchUsesPreviewModeAndPreparesDirectoryOnlyOnRead() = workSearchRequiresExplicitSelection(true)
 
     @Test fun compactSearchOpensPreviewAndReturningFromCanonicalWorkRetainsResultsAndPreciseScope() {
         handler = ::browserResponse
@@ -386,8 +392,8 @@ class NovelClientFlowTest {
         val repo = repository(); val c = connection()
         compose.setContent { ShadowMediaTheme { Surface { NovelSourcePreviewSheet(repo, c, JSONObject(row), null, {}, {}, {}, {}) } } }
         waitText("字数：十万字")
-        scrollTo("部分目录")
-        compose.onNodeWithText("部分目录", substring = true).assertExists()
+        scrollTo("目录未完整加载")
+        compose.onNodeWithText("目录未完整加载", substring = true).assertExists()
         scrollTo("过滤预览标题")
         compose.onNodeWithText("过滤预览标题").performTextInput("归")
         scrollTo("正序"); compose.onNodeWithText("正序").performClick()
@@ -456,6 +462,23 @@ class NovelClientFlowTest {
         compose.runOnIdle { assertTrue(state.remaining.isEmpty()); assertTrue(state.pendingIds.isEmpty()); assertEquals(5001, state.matchedCount) }
         scrollTo("结果已达服务端保留上限"); screenshot("novel-search-all-truncated-320")
     }
+    @Test fun preciseSearchPromotesExactMatchesAndKeepsStableSourceOrderAfterReplacement() {
+        fun book(url: String, name: String) = JSONObject().put("provider_id", "one").put("bookUrl", url).put("name", name)
+        val state = NovelBrowserState().apply {
+            submitted = "龙门abc"
+            searchOptions = searchOptions.copy(precise = true)
+            baseRows = listOf(book("a", "其他书"), book("b", "旧标题"), book("c", "其余"))
+        }
+        val updates = org.json.JSONArray().put(book("d", "新书").put("author", "龙门ABC")).put(book("b", "龍門ＡＢＣ"))
+        val job = JSONObject().put("state", "succeeded").put("result", JSONObject().put("items", updates))
+        state.updateSearch(job)
+        assertEquals(listOf("b", "d", "a", "c"), state.rows.map { it.getString("bookUrl") })
+        assertEquals("龍門ＡＢＣ", state.rows.first().getString("name"))
+        state.searchOptions = state.searchOptions.copy(precise = false)
+        state.updateSearch(job)
+        assertEquals(listOf("a", "b", "c", "d"), state.rows.map { it.getString("bookUrl") })
+    }
+
     @Test fun largeSourceSnapshotReplacesOnlyReturnedSourcesAndPreservesUnfinishedOrder() {
         val state = NovelBrowserState()
         state.jobIds = (1..5000).map { "source-$it" }
@@ -504,7 +527,15 @@ class NovelClientFlowTest {
         compose.runOnIdle { assertEquals(1, state.rows.size) }
     }
     @Test fun previewChapterClickCollectsCurrentWorkAndOpensExactVersionChapter() {
+        val text = java.util.concurrent.atomic.AtomicReference("归来的旅人")
         handler = { request -> when (request.route()) {
+            "/novel/api/v1/integration" -> json("""{"schema":"shadow.novel.integration/v1","api_version":1,"capabilities":{
+                "epub_windows":true,"progress_sync":true,"chapters":true,"source_chapter_open":true,"source_intake_reuse":true}}""")
+            "/novel/api/v1/chapters/c2?navigation=true" -> {
+                val content = text.get()
+                json(JSONObject().put("id", "c2").put("version_id", "fixed")
+                    .put("content", content).put("text_hash", LibraryRepository.digest(content)).toString())
+            }
             "/novel/api/v1/source-previews" -> json("""{"job_id":null,"toc":{"items":[{"title":"归来","chapter_url":"https://example.com/chapter/2?part=1"}],"complete":true}}""")
             "/novel/api/v1/source-results/collect" -> json("""{"work_id":"existing","binding_id":"binding","job_id":"toc"}""")
             "/novel/api/v1/jobs/toc" -> json("""{"state":"succeeded","result":{"version_id":"fixed"}}""")
@@ -514,12 +545,21 @@ class NovelClientFlowTest {
         val repo = repository(); val c = connection(); var opening: NovelSourceOpening? = null
         compose.setContent { ShadowMediaTheme { Surface { NovelSourcePreviewSheet(repo, c, JSONObject(row), JSONObject("""{"id":"existing","title":"已有作品"}"""), {}, {}, {}, {}, onRead = { opening = it }) } } }
         waitText("完整目录预览"); scrollTo("归来"); compose.onNodeWithText("归来", substring = false).performClick()
+        waitText("归来的旅人")
+        assertNull(opening)
+        text.set("修订后的正文")
+        compose.onNodeWithText("确认阅读").performClick()
+        waitText("正文已变化")
+        assertNull(opening)
+        compose.onNodeWithText("修订后的正文").assertIsDisplayed()
+        compose.onNodeWithText("确认阅读").performClick()
         compose.waitUntil(15_000) { opening != null }
         assertEquals(NovelSourceOpening("existing", "fixed", "c2"), opening)
         assertEquals("existing", JSONObject(requests.single { it.first.endsWith("/collect") }.second).getString("work_id"))
         val resolved = JSONObject(requests.single { it.first.endsWith("/open-chapter") }.second)
         assertEquals("https://example.com/chapter/2?part=1", resolved.getString("chapter_url")); assertEquals("fixed", resolved.getString("version_id"))
-        assertFalse(requests.any { it.first.contains("/chapters/") || it.first.contains("/progress/") })
+        assertEquals(3, requests.count { it.first == "/novel/api/v1/chapters/c2?navigation=true" })
+        assertFalse(requests.any { it.first.contains("/progress") })
     }
     @Test fun ambiguousReadWaitsForInlineWorkChoiceThenResumesTheSameAction() {
         handler = { request -> when (request.route()) {

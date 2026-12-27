@@ -1,6 +1,5 @@
 package com.shadow.media.reading
 
-import com.shadow.media.library.novelRowOffset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -102,20 +101,43 @@ internal class NativeTextSource(private val library: LibraryRepository, private 
         return chapter.copy(text = body, originalText = chapter.text, rulesWarning = result.warning,
             rulesRevision = settings.optInt("revision"))
     }
-    suspend fun searchEntries(asset: LibraryAssetEntity, publication: NovelPublicationEntity?): List<NativeSearchEntry> = withContext(Dispatchers.IO) {
-        if (publication == null) return@withContext local(asset).map { content -> NativeSearchEntry(asset.id, content.ref) { purify(content, null) } }
-        // Snapshot package metadata once. Overlapping windows must not duplicate search hits.
-        novel.dao.windows(publication.scope, publication.workId, publication.versionId)
-            .flatMap { pub ->
-                ensureActive()
-                val item = library.dao.asset(pub.assetId)
-                if (item == null || !runCatching { library.localFile(item).isFile }.getOrDefault(false)) emptyList()
-                else NovelPublicationMap(JSONObject(pub.mappingJson)).chapters.map { json ->
-                    val ref = NativeChapterRef(json.getString("id"), json.optString("title"), json.getInt("ordinal"), json.getString("href"), rowOffset = json.novelRowOffset())
-                    NativeSearchEntry(item.id, ref) { chapter(item, pub, ref.href) }
+    private fun JSONObject.chapterRef() = NativeChapterRef(
+        getString("id"), optString("title"), getInt("ordinal"), getString("href"), rowOffset = novelRowOffset(),
+    )
+
+    suspend fun searchEntries(
+        asset: LibraryAssetEntity,
+        publication: NovelPublicationEntity?,
+    ): List<NativeSearchEntry> = withContext(Dispatchers.IO) {
+        if (publication == null) return@withContext local(asset).map { content ->
+            NativeSearchEntry(asset.id, content.ref) { purify(content, null) }
+        }
+        val scope = publication.scope
+        val version = publication.versionId
+        val entries = linkedMapOf<String, NativeSearchEntry>()
+        // Validate each package once. Retain only the coordinates required to load each chapter.
+        for (window in novel.dao.searchPackages(scope, publication.workId, version)) {
+            ensureActive()
+            val item = window.asset
+            if (!runCatching { library.localFile(item).isFile }.getOrDefault(false)) continue
+            val mapping = runCatching { NovelPublicationMap(JSONObject(window.mappingJson)) }.getOrNull() ?: continue
+            // The scoped database row can retain a verified alias for the canonical package work.
+            if (mapping.versionId != version) continue
+            val total = mapping.json.optInt("total", -1)
+            if (total <= 0) continue
+            for (json in mapping.chapters) {
+                if (json.optInt("ordinal", -1) < 0) continue
+                val ref = json.chapterRef()
+                entries.getOrPut(ref.id) {
+                    NativeSearchEntry(item.id, ref) {
+                        withContext(Dispatchers.IO) { readChapter(item, scope, version, ref, total) }
+                    }
                 }
-            }.distinctBy { it.ref.id }.sortedBy { it.ref.ordinal }
+            }
+        }
+        entries.values.sortedBy { it.ref.ordinal }
     }
+
     suspend fun chapter(asset: LibraryAssetEntity, publication: NovelPublicationEntity?, href: String?, legacyRatio: Double? = null): NativeTextChapter = withContext(Dispatchers.IO) {
         if (publication == null) {
             val all = local(asset)
@@ -129,16 +151,26 @@ internal class NativeTextSource(private val library: LibraryRepository, private 
         }
         val mapping = NovelPublicationMap(JSONObject(publication.mappingJson))
         val ref = href?.let(mapping::chapterForHref) ?: mapping.chapters.first()
-        val cacheKey = "${asset.id}:${asset.revision}:${ref.getString("id")}"
-        parsed.get(cacheKey)?.let { return@withContext purify(it, publication.scope) }
-        val xml = SafeArchives.xml(SafeArchives.read(library.localFile(asset), ref.getString("href")))
+        readChapter(asset, publication.scope, publication.versionId, ref.chapterRef(), mapping.json.getInt("total"))
+    }
+
+    private suspend fun readChapter(
+        asset: LibraryAssetEntity,
+        scope: String,
+        version: String,
+        ref: NativeChapterRef,
+        total: Int,
+    ): NativeTextChapter {
+        val cacheKey = "${asset.id}:${asset.revision}:${ref.id}"
+        parsed.get(cacheKey)?.let { return purify(it, scope) }
+        val xml = SafeArchives.xml(SafeArchives.read(library.localFile(asset), ref.href))
         val paragraphs = xml.getElementsByTagNameNS("*", "p")
         val body = (0 until paragraphs.length).joinToString("\n") { paragraphs.item(it).textContent }
         require(body.isNotBlank()) { "此章节没有可读正文" }
         if (body.length > 512_000) throw NativeChapterTooLong()
-        val raw = NativeTextChapter(NativeChapterRef(ref.getString("id"), ref.getString("title"), ref.getInt("ordinal"), ref.getString("href"), rowOffset = ref.novelRowOffset()),
-            body, publication.versionId, mapping.json.getInt("total")).also { parsed.put(cacheKey, it) }
-        purify(raw, publication.scope)
+        val raw = NativeTextChapter(ref, body, version, total)
+        parsed.put(cacheKey, raw)
+        return purify(raw, scope)
     }
 
     companion object {

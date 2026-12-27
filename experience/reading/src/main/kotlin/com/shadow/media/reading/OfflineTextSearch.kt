@@ -77,9 +77,9 @@ private data class BookCursor(val version: Int, val chapter: Int = 0, val resume
             list.scrollToItem(0)
             val source = NativeTextSource(LibraryRepository(context), repository)
             suspend fun snapshotKey() = withContext(Dispatchers.IO) {
-                val packages = repository.dao.publications(scope).sortedBy { it.assetId }
+                val packages = repository.dao.packageInfo(scope)
                 LibraryRepository.digest(repository.textRules(scope).toString() + packages.joinToString("\n") {
-                    listOf(it.workId, it.versionId, it.assetId, it.packageRevision).joinToString("\u0000")
+                    listOf(it.workId, it.versionId, it.assetId, it.packageRevision, it.revision).joinToString("\u0000")
                 })
             }
             val initial = snapshotKey()
@@ -112,7 +112,8 @@ private data class BookCursor(val version: Int, val chapter: Int = 0, val resume
                     catch (_: Exception) { skipped++; continue }
                 val marks = if (restrict) ReaderAnnotations(context, readerBookSettingsKey(item.id, pub)) else null
                 val from = if (v == start.version) start.chapter else 0
-                val batch = entries.drop(from).take(256 - scanned)
+                check(from in 0..entries.size) { "本机缓存已变化，请重新搜索" }
+                val batch = entries.subList(from, minOf(entries.size, from + 256 - scanned))
                 skipped += version.unavailablePackages
                 val result = searchNativeText(batch, term, limit = 100 - found.size, confirmed = marks,
                     pairIndex = index, work = version.workId, resume = start.resume.takeIf { v == start.version }).last()
@@ -170,10 +171,11 @@ private data class BookCursor(val version: Int, val chapter: Int = 0, val resume
             for ((_, group) in hits.groupBy { it.work }) {
                 item { Text(group.first().book, style = MaterialTheme.typography.titleMedium) }
                 items(group) { row ->
-                    ListItem(headlineContent = { Text(row.hit.title) },
+                    ListItem(
                         supportingContent = { Text(row.hit.preview) },
                         overlineContent = { Text("版本 " + row.version.take(8)) },
-                        trailingContent = { TextButton(onClick = { selection = row }) { Text("回看") } })
+                        trailingContent = { TextButton(onClick = { selection = row }) { Text("回看") } },
+                    ) { Text(row.hit.title) }
                 }
             }
         }

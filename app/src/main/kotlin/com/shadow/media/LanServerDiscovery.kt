@@ -19,8 +19,12 @@ internal data class LanServer(val id: String, val name: String, val address: Str
 @Suppress("DEPRECATION")
 internal fun discoverLanServers(context: Context) = callbackFlow {
     val nsd = context.getSystemService(NsdManager::class.java)
+    // Ethernet-only TVs can use DNS-SD without a Wi-Fi multicast lock.
     val multicast = context.applicationContext.getSystemService(WifiManager::class.java)
-        .createMulticastLock("shadow-media-discovery").apply { setReferenceCounted(false); acquire() }
+        ?.createMulticastLock("shadow-media-discovery")?.apply {
+            setReferenceCounted(false)
+            acquire()
+        }
     val listeners = mutableListOf<NsdManager.DiscoveryListener>()
     val queue = Channel<NsdServiceInfo>(64)
     val servers = linkedMapOf<String, LanServer>()
@@ -56,7 +60,9 @@ internal fun discoverLanServers(context: Context) = callbackFlow {
                 override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
                 override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                     val id = "${serviceInfo.serviceType}:${serviceInfo.serviceName}"
-                    synchronized(seen) { if (seen.add(id)) queue.trySend(serviceInfo) }
+                    synchronized(seen) {
+                        if (seen.add(id) && queue.trySend(serviceInfo).isFailure) seen.remove(id)
+                    }
                 }
                 override fun onServiceLost(serviceInfo: NsdServiceInfo) {
                     val id = "${serviceInfo.serviceType}:${serviceInfo.serviceName}"
@@ -71,6 +77,6 @@ internal fun discoverLanServers(context: Context) = callbackFlow {
     } finally {
         listeners.forEach { runCatching { nsd.stopServiceDiscovery(it) } }
         resolver.cancel(); queue.close()
-        if (multicast.isHeld) multicast.release()
+        if (multicast?.isHeld == true) multicast.release()
     }
 }

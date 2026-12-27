@@ -1,10 +1,9 @@
 plugins {
     alias(libs.plugins.android.library)
-    alias(libs.plugins.kotlin.android)
 }
 android {
     namespace = "com.shadow.media.library"
-    compileSdk = 36
+    compileSdk { version = release(37) { minorApiLevel = 1 } }
     defaultConfig { minSdk = 26 }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -19,14 +18,15 @@ dependencies {
     implementation(project(":core:provider"))
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.okhttp)
-    implementation("net.openid:appauth:0.11.1")
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.appauth)
     implementation(libs.androidx.work.runtime.ktx)
-    implementation("androidx.documentfile:documentfile:1.1.0")
-    implementation("org.jsoup:jsoup:1.21.2")
+    implementation(libs.androidx.documentfile)
+    implementation(libs.jsoup)
     testImplementation(libs.junit)
-    testImplementation("org.robolectric:robolectric:4.17")
-    testImplementation("org.json:json:20250517")
-    testImplementation("com.squareup.okhttp3:mockwebserver:5.1.0")
+    testImplementation(libs.robolectric)
+    testImplementation(libs.json)
+    testImplementation(libs.mockwebserver)
 }
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {

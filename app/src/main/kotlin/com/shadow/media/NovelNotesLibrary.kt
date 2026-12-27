@@ -8,8 +8,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import com.shadow.media.library.*
+import androidx.core.content.edit
 import com.shadow.media.database.ContentAnnotationEntity
+import com.shadow.media.library.*
+import com.shadow.media.network.commitChanges
 import com.shadow.media.reading.CachedRevisitDialog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -38,10 +40,8 @@ internal data class RevisitQueue(val orderedIds: List<String>, val current: Stri
     var queue by remember(scope, workId) { mutableStateOf<RevisitQueue?>(null) }
     LaunchedEffect(scope) {
         try {
-            val publications = repository.dao.publications(scope)
-            val names = mutableMapOf<String, String>()
-            for (publication in publications) library.dao.asset(publication.assetId)?.let { names[it.id] = it.title }
-            titles = names
+            val publications = repository.dao.packageInfo(scope)
+            titles = publications.associate { it.assetId to it.title }
             identities = publications.associate { it.assetId to (it.workId to it.versionId) }
             library.dao.novelAnnotations(scope).collect { rows ->
                 notes = rows
@@ -145,17 +145,17 @@ private fun DailyExcerptReview(scope: String, notes: List<ContentAnnotationEntit
         coroutine.launch {
             val saved = try { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 if (LocalDate.now().toEpochDay() != day) return@withContext false
-                val edit = prefs.edit()
-                if (undo) {
-                    val previous = state["previous"] as? Long
-                    if (previous == null) edit.remove("seen.$id") else edit.putLong("seen.$id", previous)
-                    edit.remove("last").remove("previous")
-                } else {
-                    val previous = state["seen.$id"] as? Long
-                    if (previous == null) edit.remove("previous") else edit.putLong("previous", previous)
-                    edit.putString("last", id).putLong("seen.$id", day)
+                prefs.commitChanges {
+                    if (undo) {
+                        val previous = state["previous"] as? Long
+                        if (previous == null) remove("seen.$id") else putLong("seen.$id", previous)
+                        remove("last").remove("previous")
+                    } else {
+                        val previous = state["seen.$id"] as? Long
+                        if (previous == null) remove("previous") else putLong("previous", previous)
+                        putString("last", id).putLong("seen.$id", day)
+                    }
                 }
-                edit.commit()
             } } catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (_: Exception) { false }
             finally { busy = false }
@@ -167,7 +167,7 @@ private fun DailyExcerptReview(scope: String, notes: List<ContentAnnotationEntit
         Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 Text("今日摘录 · $used / 5", Modifier.weight(1f))
-                TextButton(onClick = { paused = !paused; prefs.edit().putBoolean("paused", paused).apply() }) {
+                TextButton(onClick = { paused = !paused; prefs.edit { putBoolean("paused", paused) } }) {
                     Text(if (paused) "开启回顾" else "暂停回顾")
                 }
             }

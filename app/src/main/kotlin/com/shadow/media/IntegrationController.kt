@@ -1,5 +1,9 @@
 package com.shadow.media
 
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.shadow.media.model.IntegrationConnection
 import com.shadow.media.model.IntegrationKind
 import com.shadow.media.model.IntegrationStatus
@@ -18,7 +22,6 @@ internal data class IntegrationUiState(
     val integrationKind: IntegrationKind = IntegrationKind.TUNARR,
     val integrationName: String = "",
     val integrationBaseUrl: String = "",
-    val integrationApiToken: String = "",
     val integrationAllowInsecureHttp: Boolean = false,
     val integrationPlaylistUrl: String = "",
     val integrationEpgUrl: String = "",
@@ -34,6 +37,8 @@ internal class IntegrationController(
     private val externalSourceStore: ExternalSourceStore,
     private val providersChanged: () -> Unit,
 ) {
+    internal var integrationApiToken by mutableStateOf(TextFieldState())
+        private set
     private val mutableState = MutableStateFlow(IntegrationUiState())
     val state = mutableState.asStateFlow()
     private var integrationProbeRequest: Job? = null
@@ -49,7 +54,7 @@ internal class IntegrationController(
     fun updateIntegrationKind(value: IntegrationKind) = update { copy(integrationKind = value) }
     fun updateIntegrationName(value: String) = update { copy(integrationName = value, integrationMessage = null) }
     fun updateIntegrationBaseUrl(value: String) = update { copy(integrationBaseUrl = value, integrationMessage = null) }
-    fun updateIntegrationApiToken(value: String) = update { copy(integrationApiToken = value, integrationMessage = null) }
+    fun onIntegrationApiTokenEdited() = update { copy(integrationMessage = null) }
     fun updateIntegrationAllowInsecure(value: Boolean) = update { copy(integrationAllowInsecureHttp = value) }
     fun updateIntegrationPlaylistUrl(value: String) = update { copy(integrationPlaylistUrl = value) }
     fun updateIntegrationEpgUrl(value: String) = update { copy(integrationEpgUrl = value) }
@@ -62,7 +67,7 @@ internal class IntegrationController(
             name = snapshot.integrationName.trim(),
             kind = snapshot.integrationKind,
             baseUrl = snapshot.integrationBaseUrl.trim(),
-            apiToken = snapshot.integrationApiToken.trim(),
+            apiToken = integrationApiToken.text.toString().trim(),
             allowInsecureHttp = snapshot.integrationAllowInsecureHttp,
             playlistUrl = snapshot.integrationPlaylistUrl.trim().takeIf(String::isNotEmpty),
             epgUrl = snapshot.integrationEpgUrl.trim().takeIf(String::isNotEmpty),
@@ -72,13 +77,13 @@ internal class IntegrationController(
             runCatching { integrationRepository.probe(connection) }
                 .onSuccess { status ->
                     integrationStore.save(connection)
+                    integrationApiToken = TextFieldState()
                     update {
                         copy(
                             integrations = integrationStore.loadAll(),
                             integrationStatuses = integrationStatuses + (connection.id to status),
                             integrationName = "",
                             integrationBaseUrl = "",
-                            integrationApiToken = "",
                             integrationPlaylistUrl = "",
                             integrationEpgUrl = "",
                             isSavingIntegration = false,

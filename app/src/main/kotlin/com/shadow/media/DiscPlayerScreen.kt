@@ -2,17 +2,16 @@ package com.shadow.media
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.net.Uri
 import android.view.SurfaceView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,8 +26,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -43,7 +42,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -58,42 +56,48 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlinx.coroutines.launch
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import com.shadow.media.model.MediaItem
 import com.shadow.media.model.MediaSegment
-import com.shadow.media.model.SegmentType
 import com.shadow.media.model.PlaybackPlan
+import com.shadow.media.model.SegmentType
 import com.shadow.media.playback.MpvIsoPlaybackRuntime
 import com.shadow.media.playback.MpvIsoPlaybackState
+import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrl
 
 @Composable
-private fun ObserveDiscPlayback(runtime: MpvIsoPlaybackRuntime, state: MpvIsoPlaybackState, external: Boolean = false) {
-    val pip = (androidx.compose.ui.platform.LocalContext.current.findActivity() as? MainActivity)?.pipPlayback ?: return
-    val token = remember(runtime) { Any() }
+private fun rememberDiscPip(
+    runtime: MpvIsoPlaybackRuntime,
+    state: MpvIsoPlaybackState,
+    external: Boolean = false,
+): PictureInPicturePlayback? {
+    val pip = (androidx.compose.ui.platform.LocalContext.current.findActivity() as? MainActivity)?.pipPlayback
+        ?: return null
     val playing = state.playbackStarted && state.isPlaying && !state.isBuffering && !external
-    DisposableEffect(pip, token) {
-        pip.attach(token, playing)
-        onDispose { pip.release(token) }
+    DisposableEffect(pip, runtime) {
+        pip.attach(runtime, playing)
+        onDispose { pip.release(runtime) }
     }
-    SideEffect { pip.update(token, playing) }
+    SideEffect { pip.update(runtime, playing) }
+    return pip
 }
 
 @Composable
@@ -111,7 +115,7 @@ internal fun ExternalIsoPlayerScreen(
         })
     }
     val playbackState by runtime.state.collectAsStateWithLifecycle()
-    ObserveDiscPlayback(runtime, playbackState)
+    val pip = rememberDiscPip(runtime, playbackState)
     val history = remember(runtime) { container.videoHistory.begin(entry.historyKey) }
     LaunchedEffect(runtime, playbackState.playbackStarted, playbackState.isPlaying, playbackState.isBuffering) {
         if (playbackState.playbackStarted && playbackState.isPlaying && !playbackState.isBuffering) handoffToken?.let(container.deviceHandoff::started)
@@ -176,7 +180,7 @@ internal fun ExternalIsoPlayerScreen(
         AndroidView(
             factory = { SurfaceView(it).also(runtime::attach) },
             update = runtime::attach,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().pipBounds(pip, runtime),
         )
         Row(
             modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()
@@ -317,7 +321,7 @@ internal fun IsoPlayer(
     var launchedAtPosition by remember(plan) { mutableLongStateOf(0L) }
     var showDiagnostics by remember(runtime) { mutableStateOf(false) }
     var externalPlaybackActive by remember(runtime) { mutableStateOf(false) }
-    ObserveDiscPlayback(runtime, playbackState, externalPlaybackActive)
+    val pip = rememberDiscPip(runtime, playbackState, externalPlaybackActive)
     val controls = LocalVideoControlState.current
     LaunchedEffect(runtime, playbackState.ended) {
         if (playbackState.ended && playbackState.playbackStarted && container.videoHistory.owns(history) &&
@@ -358,7 +362,7 @@ internal fun IsoPlayer(
             .build()
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setPackage(VLC_PACKAGE)
-            setDataAndType(Uri.parse(authorizedUrl.toString()), "video/*")
+            setDataAndType(authorizedUrl.toString().toUri(), "video/*")
             putExtra("title", item.name)
             putExtra("from_start", startPosition == 0L)
             putExtra("position", startPosition)
@@ -434,7 +438,7 @@ internal fun IsoPlayer(
     ) {
         AndroidView(
             factory = { viewContext -> SurfaceView(viewContext).also(runtime::attach) },
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().pipBounds(pip, runtime),
         )
 
         if (playbackState.isBuffering) {
@@ -502,7 +506,7 @@ internal fun IsoPlayer(
                     if (launchError?.contains("没有找到") == true) {
                         OutlinedButton(
                             onClick = {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(VLC_DOWNLOAD_URL)))
+                                context.startActivity(Intent(Intent.ACTION_VIEW, VLC_DOWNLOAD_URL.toUri()))
                             },
                         ) { Text("打开 VLC 下载页") }
                     }
@@ -528,7 +532,7 @@ private val MpvIsoPlaybackState.canScrub: Boolean get() = isSeekable && duration
 @Composable
 private fun DiscSeekSlider(runtime: MpvIsoPlaybackRuntime, state: MpvIsoPlaybackState, preview: MutableState<Long?>) {
     androidx.compose.runtime.key(runtime, state.canScrub) {
-        Slider(
+        MediaSlider(
             value = (preview.value ?: state.positionMs).coerceIn(0L, state.durationMs.coerceAtLeast(0L)).toFloat(),
             onValueChange = { preview.value = it.toLong() },
             onValueChangeFinished = {

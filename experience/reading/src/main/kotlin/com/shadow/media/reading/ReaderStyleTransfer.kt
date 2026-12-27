@@ -99,7 +99,7 @@ private fun ReaderSettings.withStyle(data: JSONObject): ReaderSettings {
     pending?.let { data ->
         val next = style.withStyle(data)
         val before = style.portable()
-        val count = data.keys().asSequence().count { data.opt(it).toString() != before.opt(it).toString() }
+        val count = data.keys().asSequence().count { data.opt(it)?.toString() != before.opt(it)?.toString() }
         AlertDialog(onDismissRequest = { pending = null }, title = { Text("应用到当前阅读排版") }, text = {
             Text("共 $count 项差异\n字号 ${style.fontSize}% → ${next.fontSize}%\n行距 ${style.lineHeight} → ${next.lineHeight}\n纸张 ${style.paper.label} → ${next.paper.label}\n翻页 ${style.pageMode.label} → ${next.pageMode.label}\n保留本机亮度、手势和墨水屏设置。自定义字体不随文件传输，将使用内置字体。")
         }, confirmButton = { TextButton(onClick = { previous = style; update(next); pending = null; message = "样式已应用" }) { Text("应用") } },

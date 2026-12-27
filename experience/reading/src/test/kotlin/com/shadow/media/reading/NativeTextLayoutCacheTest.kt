@@ -13,9 +13,9 @@ import java.util.concurrent.atomic.AtomicInteger
 @Config(sdk = [28], manifest = Config.NONE)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NativeTextLayoutCacheTest {
-    private suspend fun document() = NativeTextLayout.paginate(
+    private suspend fun document() = paginateForTest(
         NativeTextChapter(NativeChapterRef("c1", "第二章", 1, "c1.xhtml"), "旅人提灯前行。", "v1", 3),
-        360, 640, ReaderSettings(), 1f, 1f)
+        360, 640)
 
     @Test fun chapterTurnJoinsWarmupEvenWhenThePrefetchCallerIsCancelled() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())

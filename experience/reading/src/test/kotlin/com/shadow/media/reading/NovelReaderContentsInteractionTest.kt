@@ -4,9 +4,11 @@ import android.content.Intent
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.core.view.descendants
 import androidx.test.core.app.ActivityScenario
+import androidx.work.Configuration
+import androidx.work.WorkManager
 import com.shadow.media.database.NovelPublicationEntity
 import com.shadow.media.library.LibraryRepository
 import com.shadow.media.library.NovelRepository
@@ -34,6 +36,8 @@ class NovelReaderContentsInteractionTest {
 
     @Test fun swipingAtEndAndRecreatingReaderKeepLastChapterInPlace() {
         val context = RuntimeEnvironment.getApplication()
+        // Recreating the reader schedules progress sync from onStop, even in an isolated test JVM.
+        if (!WorkManager.isInitialized()) WorkManager.initialize(context, Configuration.Builder().build())
         val library = LibraryRepository(context)
         val novel = NovelRepository(context, library)
         val rows = (0 until 32).map { index -> JSONObject()

@@ -1,53 +1,65 @@
 package com.shadow.media
-import com.shadow.media.network.ResourceScheduler
-import com.shadow.media.network.ResourcePriority
-import com.shadow.media.model.MediaKey
 
 import android.app.Application
 import android.content.Context
 import android.os.Build
 import androidx.core.content.edit
-import java.util.UUID
-import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
-import com.shadow.media.network.ClientIdentity
-import com.shadow.media.network.DefaultEmbyRepository
-import com.shadow.media.network.EmbyRepository
-import com.shadow.media.network.KeystoreSessionStore
-import com.shadow.media.network.PersistentPlaybackOutbox
-import com.shadow.media.network.PlaybackOutbox
-import com.shadow.media.network.SafeExternalSourceRepository
-import com.shadow.media.network.DefaultLiveGuideRepository
-import com.shadow.media.network.LiveGuideRepository
-import com.shadow.media.network.DefaultIntegrationRepository
-import com.shadow.media.network.KeystoreIntegrationStore
-import com.shadow.media.network.SessionStore
-import com.shadow.media.network.SharedPreferencesExternalSourceStore
-import com.shadow.media.network.DefaultNetworkStorageRepository
-import com.shadow.media.network.KeystoreNetworkStorageStore
 import com.shadow.media.database.LocalMediaStateRepository
+import com.shadow.media.database.MediaHistoryEntity
 import com.shadow.media.database.ShadowMediaDatabase
 import com.shadow.media.database.migrateAccountScopes
-import kotlinx.coroutines.async
-import com.shadow.media.provider.InMemoryProviderRegistry
-import com.shadow.media.provider.AggregateSearchEngine
-import com.shadow.media.database.MediaHistoryEntity
 import com.shadow.media.model.EmbySession
 import com.shadow.media.model.ExternalMediaEntry
 import com.shadow.media.model.MediaItem
+import com.shadow.media.model.MediaKey
+import com.shadow.media.network.ClientIdentity
+import com.shadow.media.network.DefaultEmbyRepository
+import com.shadow.media.network.DefaultIntegrationRepository
+import com.shadow.media.network.DefaultLiveGuideRepository
+import com.shadow.media.network.DefaultNetworkStorageRepository
+import com.shadow.media.network.EmbyRepository
+import com.shadow.media.network.KeystoreIntegrationStore
+import com.shadow.media.network.KeystoreNetworkStorageStore
+import com.shadow.media.network.KeystoreSessionStore
+import com.shadow.media.network.LiveGuideRepository
+import com.shadow.media.network.PersistentPlaybackOutbox
+import com.shadow.media.network.PlaybackOutbox
+import com.shadow.media.network.ResourcePriority
+import com.shadow.media.network.SafeExternalSourceRepository
+import com.shadow.media.network.SessionStore
+import com.shadow.media.network.SharedPreferencesExternalSourceStore
+import com.shadow.media.provider.AggregateSearchEngine
+import com.shadow.media.provider.InMemoryProviderRegistry
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import timber.log.Timber
+import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 open class ShadowMediaApplication : Application(), coil3.SingletonImageLoader.Factory {
     override fun newImageLoader(context: android.content.Context): coil3.ImageLoader = coil3.ImageLoader.Builder(context)
         .components { add(coil3.network.okhttp.OkHttpNetworkFetcherFactory(callFactory = { okhttp3.OkHttpClient.Builder().addInterceptor(com.shadow.media.network.OfflineModeInterceptor()).addInterceptor(com.shadow.media.network.ResourceBudgetInterceptor { com.shadow.media.network.ResourcePriority.VISIBLE }).build() })) }.build()
     val container: AppContainer by lazy { AppContainer(this) }
-    override fun onCreate() { super.onCreate(); container.initializeLibraryResources() }
+    override fun onCreate() {
+        super.onCreate()
+        if (BuildConfig.DEBUG) {
+            Timber.plant(object : Timber.DebugTree() {
+                override fun isLoggable(tag: String?, priority: Int): Boolean =
+                    tag == "ReaderNarration" || tag == "ShadowReader"
+            })
+        }
+        container.initializeLibraryResources()
+    }
 }
 
 class AppContainer(private val application: Application) {
+    internal fun needsLanPermission(url: String): Boolean =
+        !application.hasLocalNetworkAccess() && isLocalServer(url)
+
     val mdcConnections = com.shadow.media.library.CatalogConnectionStore(
         application, "mdc_connections", "shadow_mdc_v1")
     val library = com.shadow.media.library.LibraryRepository(application)

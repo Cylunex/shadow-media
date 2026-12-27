@@ -28,6 +28,7 @@ class MdcMediaProviderTest {
         MockWebServer().use { server ->
             val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
                 url = server.url("/").toString(), token = "REPLACE_TEST", allowHttp = true), OkHttpClient())
+            server.enqueue(MockResponse().setBody("""{"api_version":1,"features":["queue_v1"]}"""))
             repeat(3) { server.enqueue(MockResponse().setResponseCode(404)) }
             val first = runCatching { provider.queuePage(1, null) }.exceptionOrNull()
             assertTrue(first is IllegalStateException && first !is MdcStaleCursorException)
@@ -35,7 +36,8 @@ class MdcMediaProviderTest {
             assertTrue(page is MdcStaleCursorException)
             val card = QueueCard("queue", "work", "expired", "Work", "library")
             assertTrue(runCatching { provider.queueResolve(card) }.exceptionOrNull() is MdcStaleCursorException)
-            assertEquals(3, server.requestCount)
+            assertEquals(4, server.requestCount)
+            assertEquals("/api/media/v1/capabilities", server.takeRequest().path)
         }
     }
 
@@ -43,12 +45,15 @@ class MdcMediaProviderTest {
         MockWebServer().use { server ->
             val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
                 url = server.url("/").toString(), allowHttp = true), OkHttpClient())
+            server.enqueue(MockResponse().setBody("""{"api_version":1,"features":["queue_v1","swipe_feed_retries_v1"]}"""))
             repeat(3) { server.enqueue(MockResponse().setBody("""{"items":[]}""")) }
             provider.queuePage(7, null, libraryOnly = true, query = "  ABC-123  ")
             provider.queuePage(7, "next", query = "ABC-123")
             provider.queuePage(7, null, workId = "work", query = "ABC-123")
+            assertEquals("/api/media/v1/capabilities", server.takeRequest().path)
             val local = org.json.JSONObject(server.takeRequest().body.readUtf8())
             assertEquals("library", local.getString("mode"))
+            assertTrue(local.getBoolean("retryPages"))
             assertEquals("ABC-123", local.getString("query"))
             val more = org.json.JSONObject(server.takeRequest().body.readUtf8())
             assertEquals("mixed", more.getString("mode"))
@@ -64,6 +69,7 @@ class MdcMediaProviderTest {
         MockWebServer().use { server ->
             val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
                 url = server.url("/mdc/").toString(), token = "REPLACE_TEST", allowHttp = true), OkHttpClient())
+            server.enqueue(MockResponse().setBody("""{"api_version":1,"features":["queue_v1","tvbox_playback_policy_v1"]}"""))
             server.enqueue(MockResponse().setBody("""{"items":[
                 {"id":"w","ticket":"one","title":"Work","site":"queue"},
                 {"id":"w","ticket":"two","title":"Work","site":"queue"}
@@ -71,8 +77,10 @@ class MdcMediaProviderTest {
             val page = provider.queuePage(1, null)
             assertEquals("more", page.next)
             assertEquals(1, page.failures)
+            assertEquals("/mdc/api/media/v1/capabilities", server.takeRequest().path)
             val first = server.takeRequest()
             assertEquals("/mdc/api/media/v1/swipe/queue/page", first.path)
+            assertFalse(org.json.JSONObject(first.body.readUtf8()).has("retryPages"))
             assertEquals("Bearer REPLACE_TEST", first.getHeader("Authorization"))
             val item = page.items.single()
             val path = "/api/media/v1/swipe/queue/file/one/cloud"
@@ -82,7 +90,9 @@ class MdcMediaProviderTest {
             val stream = provider.queueResolve(item, QueueChoice("cloud", null, "B")).streams.single().second
             val request = server.takeRequest()
             assertEquals("/mdc/api/media/v1/swipe/queue/resolve", request.path)
-            assertEquals("cloud", org.json.JSONObject(request.body.readUtf8()).getJSONObject("selection").getString("id"))
+            val selection = org.json.JSONObject(request.body.readUtf8())
+            assertEquals("locked", selection.getString("policy"))
+            assertEquals("cloud", selection.getJSONObject("selection").getString("id"))
             assertEquals(server.url("/mdc$path").toString(), stream.url)
             assertEquals("Bearer REPLACE_TEST", stream.requestHeaders["Authorization"])
             assertTrue(stream.credentialOrigin != null)

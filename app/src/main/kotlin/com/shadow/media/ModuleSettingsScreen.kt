@@ -55,14 +55,16 @@ internal fun moduleSettingsActions(module: MediaModule): List<ModuleSettingActio
     LazyColumn(Modifier.fillMaxSize().testTag("settings-${module.name}"), contentPadding = PaddingValues(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (module != MediaModule.LIVE) item {
-            ListItem(headlineContent = { Text("首页显示继续记录") },
+            ListItem(
                 supportingContent = { Text("只显示${module.title}内容，不混入其他模块") },
-                trailingContent = { Switch(showContinue, onShowContinue, Modifier.testTag("show-module-continue")) })
+                trailingContent = { Switch(showContinue, onShowContinue, Modifier.testTag("show-module-continue")) },
+            ) { Text("首页显示继续记录") }
         }
         if (module == MediaModule.LIVE) item {
-            ListItem(headlineContent = { Text("自动切换可用线路") },
+            ListItem(
                 supportingContent = { Text("当前直播线路失效时尝试其他线路") },
-                trailingContent = { Switch(video.autoSwitchLines, { value -> videoPreferences.update { it.copy(autoSwitchLines = value) } }) })
+                trailingContent = { Switch(video.autoSwitchLines, { value -> videoPreferences.update { it.copy(autoSwitchLines = value) } }) },
+            ) { Text("自动切换可用线路") }
         }
         if (module in setOf(MediaModule.VIDEO, MediaModule.LIVE)) item {
             Text("播放失败重试次数", style = MaterialTheme.typography.titleMedium)

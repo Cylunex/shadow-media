@@ -111,6 +111,20 @@ class NovelIntakeContractTest {
             assertFalse(body.has("work_id"))
         }
     }
+    @Test fun synchronousDirectoryRequiresCompletePayloadAndCannotBypassJobValidation() = server { s, api, c ->
+        val candidate = row().put("revision", 7)
+        val direct = JSONObject("""{"toc":{"items":[{"title":"一","chapter_url":"one"}]}}""").put("source", candidate)
+        s.enqueue(MockResponse().setBody(direct.toString()))
+        assertEquals(listOf("一"), novelPreviewTitles(api.preview(c, candidate, includeToc = true), "", false))
+        for (guard in listOf(NovelSourceFeatures(previewTiming = true), NovelSourceFeatures(revisionGuard = true))) {
+            s.enqueue(MockResponse().setBody(direct.toString()))
+            assertTrue(runCatching { api.preview(c, candidate, includeToc = true, features = guard) }.isFailure)
+        }
+        s.enqueue(MockResponse().setBody("""{"job_id":null,"message":"尚未收到目录"}"""))
+        assertTrue(runCatching { api.preview(c, candidate, includeToc = true) }.isFailure)
+        assertEquals(4, s.requestCount)
+    }
+
     @Test fun missingChapterAndMismatchedIdentityCannotFallBackToTitleOrOrdinal() = server { s, api, c ->
         val receipt = JSONObject("""{"work_id":"work","binding_id":"binding"}""")
         s.enqueue(MockResponse().setResponseCode(404).setBody("""{"detail":{"message":"章节不在版本中"}}"""))

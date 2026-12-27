@@ -88,7 +88,7 @@ class DlnaClient(private val client: OkHttpClient = OkHttpClient.Builder().addIn
     }
     private fun request(request: Request): ByteArray = client.newCall(request).execute().use { response ->
         if (!response.isSuccessful) throw IOException("设备请求失败（HTTP ${response.code}）")
-        val source = response.body?.source() ?: throw IOException("设备没有返回内容")
+        val source = response.body.source()
         source.request(512 * 1024L + 1)
         require(source.buffer.size <= 512 * 1024) { "设备响应过大" }
         source.readByteArray()

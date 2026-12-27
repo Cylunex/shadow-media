@@ -177,7 +177,7 @@ internal fun VideoPlayerFeatures(
         }
     }
     if ((activity as? MainActivity)?.inPictureInPicture == true) return
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    BoxWithConstraints(Modifier.fillMaxSize().pipBounds((activity as? MainActivity)?.pipPlayback, owner)) {
         val width = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val height = constraints.maxHeight.toFloat().coerceAtLeast(1f)
         val detector = remember(owner, width, height) {
@@ -262,11 +262,9 @@ internal fun VideoPlayerFeatures(
             if (!state.locked) {
                 if (onCast != null) TextButton(onClick = onCast) { Text("投屏", color = Color.White) }
                 TextButton(onClick = { panel = "设置" }) { Text(if (remaining > 0) "${(remaining + 59_999) / 60_000} 分钟" else "播放设置", color = Color.White) }
-                TextButton(onClick = {
-                    if (activity?.packageManager?.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE) == true) {
-                        activity.enterPictureInPictureMode(android.app.PictureInPictureParams.Builder().setAspectRatio(android.util.Rational(16, 9)).build())
-                    }
-                }) { Text("画中画", color = Color.White) }
+                TextButton(onClick = { (activity as? MainActivity)?.enterVideoPictureInPicture() }) {
+                    Text("画中画", color = Color.White)
+                }
             }
         }
         hint?.let { Text(it, Modifier.align(Alignment.Center).background(Color.Black.copy(alpha = .7f)).padding(16.dp), color = Color.White) }
@@ -306,10 +304,10 @@ internal fun VideoPlayerFeatures(
                 TextButton(onClick = { changeOffset(settings.subtitleOffsetMs + 500) }) { Text("延后 0.5 秒") }
             }
             Text("字幕大小 ${(settings.subtitleScale * 100).toInt()}%")
-            Slider(settings.subtitleScale, { value -> preferences.update { it.copy(subtitleScale = value) } }, valueRange = .5f..2f)
+            MediaSlider(settings.subtitleScale, { value -> preferences.update { it.copy(subtitleScale = value) } }, valueRange = .5f..2f)
             Row { Text("字幕背景", Modifier.weight(1f)); Switch(settings.subtitleBackground, { value -> preferences.update { it.copy(subtitleBackground = value) } }) }
             Text("字幕距底部 ${(settings.subtitleBottomPadding * 100).toInt()}%")
-            Slider(settings.subtitleBottomPadding, { value -> preferences.update { it.copy(subtitleBottomPadding = value) } }, valueRange = 0f..0.4f)
+            MediaSlider(settings.subtitleBottomPadding, { value -> preferences.update { it.copy(subtitleBottomPadding = value) } }, valueRange = 0f..0.4f)
             Text("睡眠定时")
             Row { listOf(0, 15, 30, 60).forEach { minutes -> TextButton(onClick = { state.sleepExpired = false; deadline = if (minutes == 0) 0 else SystemClock.elapsedRealtime() + minutes * 60_000L; panel = null }) { Text(if (minutes == 0) "关闭" else "$minutes 分") } } }
             Text("播放速度")

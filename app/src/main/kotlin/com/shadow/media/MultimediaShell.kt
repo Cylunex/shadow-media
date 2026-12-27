@@ -71,6 +71,10 @@ import com.shadow.media.reading.ReaderActivity
 @Composable fun ShadowMediaRoot(viewModel: MainViewModel, container: AppContainer) {
     ObserveDeviceHandoff(container.deviceHandoff, viewModel)
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val lanGranted = localNetworkGranted()
+    LaunchedEffect(lanGranted, state.waitingForLan) {
+        if (lanGranted && state.waitingForLan) viewModel.resumeLocalSession()
+    }
     LaunchedEffect(state.screen) { if (state.screen != Screen.EXTERNAL_PLAYER) container.videoQueue.deactivate() }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -313,6 +317,9 @@ import com.shadow.media.reading.ReaderActivity
             }
             Column(Modifier.weight(1f)) {
                 CastPlaybackBar(container)
+                if (state.waitingForLan && !lanGranted && state.screen == Screen.HOME && module == MediaModule.VIDEO) {
+                    LocalNetworkRequest(Modifier.padding(horizontal = 20.dp))
+                }
                 if (moduleRoot && module != MediaModule.NOVEL) resumeCard()
                 pageStates.SaveableStateProvider(module.name) {
                 when {
@@ -732,7 +739,7 @@ private fun audioTime(value: Long): String { val seconds = value.coerceAtLeast(0
         }
         item { Column(Modifier.fillMaxWidth()) {
             key(entry, revision, state.duration) {
-                Slider(value = drag ?: if (state.duration > 0) state.position.toFloat() / state.duration else 0f,
+                MediaSlider(value = drag ?: if (state.duration > 0) state.position.toFloat() / state.duration else 0f,
                     onValueChange = { drag = it },
                     onValueChangeFinished = { drag?.let { seekTrack((it.toDouble() * state.duration).toLong()) }; drag = null },
                     enabled = entry != null && state.duration > 0 && controller?.isCurrentMediaItemSeekable == true)

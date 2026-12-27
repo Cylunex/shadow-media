@@ -11,13 +11,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.edit
 import androidx.work.*
 import com.shadow.media.library.LibraryRepository
 import com.shadow.media.model.MediaItem
 import com.shadow.media.model.scopedContentId
+import org.json.JSONObject
 import java.time.OffsetDateTime
 import java.util.concurrent.TimeUnit
-import org.json.JSONObject
 
 private const val AIR_CHANNEL = "episode_air"
 private fun airTime(value: String?) = runCatching { OffsetDateTime.parse(value).toInstant().toEpochMilli() }.getOrNull()
@@ -77,7 +78,7 @@ internal class EpisodeCalendar(context: Context) {
                 row.put("scheduled", wanted)
             }
         }
-        prefs.edit().putString(id(provider, series.id), value.toString()).apply()
+        prefs.edit { putString(id(provider, series.id), value.toString()) }
     }
 
     private fun cancel(key: String) {
@@ -87,7 +88,7 @@ internal class EpisodeCalendar(context: Context) {
     }
     fun remove(provider: String, series: String) = synchronized(prefs) {
         val rows = snapshot(provider, series)?.optJSONObject("episodes")
-        prefs.edit().remove(id(provider, series)).apply()
+        prefs.edit { remove(id(provider, series)) }
         if (rows != null) for (key in rows.keys()) {
             if (rows.optJSONObject(key)?.optLong("scheduled", 0) != 0L) cancel(key)
         }

@@ -1,6 +1,7 @@
 package com.shadow.media
 
 import android.content.Context
+import androidx.core.content.edit
 import com.shadow.media.library.LibraryRepository
 import com.shadow.media.model.scopedContentId
 import com.shadow.media.model.videoCompleted
@@ -21,7 +22,7 @@ internal class QueueResume(context: Context, provider: MdcMediaProvider, card: Q
     fun presented(result: QueuePlayback) {
         val request = result.requested
         if (request == null || request.expandsTo(result.selected)) {
-            prefs.edit().remove(choiceKey).apply()
+            prefs.edit { remove(choiceKey) }
             return
         }
         if (!request.matches(result.selected)) return
@@ -29,8 +30,9 @@ internal class QueueResume(context: Context, provider: MdcMediaProvider, card: Q
         if (selected.playlist == null && !result.confirmed) return
         val stable = Regex("[a-zA-Z0-9_.-]{1,256}")
         if (!stable.matches(selected.id) || selected.playlist?.let { !stable.matches(it) } == true) return
-        prefs.edit().putString(choiceKey, JSONObject().put("id", selected.id).put("playlistId", selected.playlist)
-            .put("season", selected.season).put("episodeNumber", selected.number).toString()).apply()
+        val choice = JSONObject().put("id", selected.id).put("playlistId", selected.playlist)
+            .put("season", selected.season).put("episodeNumber", selected.number)
+        prefs.edit { putString(choiceKey, choice.toString()) }
     }
 
     private fun positionKey(result: QueuePlayback): String? {
@@ -46,7 +48,7 @@ internal class QueueResume(context: Context, provider: MdcMediaProvider, card: Q
     fun save(result: QueuePlayback, point: QueuePosition, ended: Boolean) {
         val id = positionKey(result) ?: return
         if (!ended && (point.durationMs == null || point.positionMs < 0)) return
-        if (videoCompleted(point.positionMs, point.durationMs, ended)) prefs.edit().remove(id).apply()
-        else prefs.edit().putLong(id, point.positionMs).apply()
+        if (videoCompleted(point.positionMs, point.durationMs, ended)) prefs.edit { remove(id) }
+        else prefs.edit { putLong(id, point.positionMs) }
     }
 }

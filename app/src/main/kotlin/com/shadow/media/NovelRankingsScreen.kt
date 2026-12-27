@@ -1,13 +1,11 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 package com.shadow.media
 
-import com.shadow.media.reading.ReaderModalBottomSheet
-
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -15,7 +13,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 import com.shadow.media.library.*
+import com.shadow.media.reading.ReaderModalBottomSheet
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
@@ -62,9 +62,11 @@ internal class NovelRankingPickerState(val sourcesOnly: Boolean = false, val ini
     val sourceEntries = remember(index) { index?.takeIf { it.has("source_entries") }?.let { NovelRankingEntries.from(it, index = true) } }
     val selection = NovelRankingSelection(provider, kind, boardKey, period, category).resolved(boards)
     LaunchedEffect(connection.id, selection, index) {
-        if (index != null && (selection.local || selection.key.isNotBlank())) preferences.edit().putString(connection.id,
-            JSONObject().put("provider", selection.provider).put("kind", selection.kind).put("key", selection.key)
-                .put("period", selection.period).put("category", selection.category).toString()).apply()
+        if (index != null && (selection.local || selection.key.isNotBlank())) {
+            val saved = JSONObject().put("provider", selection.provider).put("kind", selection.kind)
+                .put("key", selection.key).put("period", selection.period).put("category", selection.category)
+            preferences.edit { putString(connection.id, saved.toString()) }
+        }
     }
     val listState = rememberSaveable(connection.id, selection, saver = androidx.compose.foundation.lazy.LazyListState.Saver) {
         androidx.compose.foundation.lazy.LazyListState(positions[selection]?.first ?: 0, positions[selection]?.second ?: 0)

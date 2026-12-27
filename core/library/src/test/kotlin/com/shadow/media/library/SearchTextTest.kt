@@ -5,6 +5,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SearchTextTest {
+    @Test fun unchangedTextIsReusedAndSupplementaryMappingsKeepTheirOffsets() {
+        val plain = "简体文字 abc 😀".repeat(100)
+        assertSame(plain, SearchText.fold(plain))
+        val original = "😀𠁞龍门𠌥Ｑ尾"
+        val folded = SearchText.fold(original)
+        assertEquals("😀𠀾龙门𠆿Q尾", folded)
+        assertEquals(original.length, folded.length)
+        assertEquals(original.indexOf('尾'), folded.indexOf('尾'))
+    }
+
     @Test fun chineseAndWidthFoldingKeepsOriginalOffsetsAndBothSearchDirections() {
         val original = "𠀀😀龍門ＡＢＣ　歸來"
         assertEquals("𠀀😀龙门ABC 归来", SearchText.fold(original))

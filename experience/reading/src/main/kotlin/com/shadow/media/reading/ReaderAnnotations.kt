@@ -8,13 +8,14 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.edit
+import com.shadow.media.database.NovelPublicationEntity
 import com.shadow.media.library.LibraryRepository
 import com.shadow.media.library.LibraryResources
 import com.shadow.media.library.NovelRepository
+import com.shadow.media.library.novelId
 import com.shadow.media.library.novelObjects
 import com.shadow.media.library.novelStrings
-import com.shadow.media.library.novelId
-import com.shadow.media.database.NovelPublicationEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -51,7 +52,7 @@ internal class ReaderAnnotations(context: Context, book: String) {
         val intervals = if (read) ranges(id) + listOf(span) else ranges(id).flatMap {
             listOf(it.first..minOf(it.last, span.first - 1), maxOf(it.first, span.last + 1)..it.last)
         }
-        prefs.edit().putStringSet(id, mergeRanges(intervals).mapTo(mutableSetOf()) { "${it.first}:${it.last + 1}" }).apply()
+        prefs.edit { putStringSet(id, mergeRanges(intervals).mapTo(mutableSetOf()) { "${it.first}:${it.last + 1}" }) }
     }
 
     private fun mergeRanges(intervals: List<IntRange>): List<IntRange> {
@@ -72,7 +73,7 @@ internal class ReaderAnnotations(context: Context, book: String) {
             span.first < end && start <= span.last
         }.toMutableSet()
         if (name != null) values.add("${span.first}:${span.last + 1}:$name")
-        prefs.edit().putStringSet(id, values).apply()
+        prefs.edit { putStringSet(id, values) }
     }
 
     fun voices(chapter: NativeTextChapter): List<Pair<IntRange, String>> =
@@ -89,8 +90,9 @@ internal class ReaderAnnotations(context: Context, book: String) {
     fun words(global: Boolean) = prefs.getStringSet(if (global) "global" else "words.$scope", null).orEmpty()
     fun toggle(word: String, global: Boolean) {
         val existing = words(global)
-        prefs.edit().putStringSet(if (global) "global" else "words.$scope",
-            if (word in existing) existing - word else existing + word).apply()
+        prefs.edit {
+            putStringSet(if (global) "global" else "words.$scope", if (word in existing) existing - word else existing + word)
+        }
     }
 }
 

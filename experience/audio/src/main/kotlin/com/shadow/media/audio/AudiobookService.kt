@@ -427,7 +427,11 @@ class AudiobookService : MediaLibraryService() {
             player.repeatMode, player.shuffleModeEnabled), entries))
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
+    private fun accepts(controller: MediaSession.ControllerInfo): Boolean =
+        acceptsAudioController(controller.uid, android.os.Process.myUid(), controller.packageName, packageName, controller.isTrusted)
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
+        session.takeIf { accepts(controllerInfo) }
     override fun onTaskRemoved(rootIntent: android.content.Intent?) { if (!player.playWhenReady) stopSelf() }
     override fun onDestroy() {
         persistQueue(); saveCurrent(player.playbackState == Player.STATE_ENDED)
@@ -465,7 +469,7 @@ class AudiobookService : MediaLibraryService() {
             LibraryResult.ofItemList(tree.children("songs", page, pageSize.coerceIn(1, 200), query), params)
         }
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
-            if (controller.packageName != packageName && !controller.isTrusted) return MediaSession.ConnectionResult.reject()
+            if (!accepts(controller)) return MediaSession.ConnectionResult.reject()
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
                 .setAvailableSessionCommands(MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon().add(SessionCommand(SLEEP, Bundle.EMPTY)).add(SessionCommand(SWITCH_MODE, Bundle.EMPTY)).add(SessionCommand(CHAPTER, Bundle.EMPTY)).build()).build()
         }
@@ -589,6 +593,14 @@ class AudiobookService : MediaLibraryService() {
 }
 
 fun MediaItem.audioMode(): AudioMode = runCatching { AudioMode.valueOf(mediaMetadata.extras?.getString(AudiobookService.MODE).orEmpty()) }.getOrDefault(AudioMode.AUDIOBOOK)
+internal fun acceptsAudioController(
+    uid: Int,
+    ownUid: Int,
+    callerPackage: String,
+    ownPackage: String,
+    trusted: Boolean,
+): Boolean = trusted || (uid == ownUid && callerPackage == ownPackage)
+
 internal fun MediaItem.entryId(): String? = mediaMetadata.extras?.getString(AudiobookService.ENTRY_ID)
 internal fun MediaItem.resourceRevision(): String = mediaMetadata.extras?.getString(AudiobookService.REVISION).orEmpty()
 object AudioQueueStatus {

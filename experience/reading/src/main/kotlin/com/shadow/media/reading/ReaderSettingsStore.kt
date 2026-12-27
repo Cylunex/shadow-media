@@ -2,6 +2,7 @@
 package com.shadow.media.reading
 
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import org.readium.r2.navigator.epub.EpubPreferences
 import org.readium.r2.navigator.preferences.Color
 import org.readium.r2.navigator.preferences.FontFamily
@@ -41,40 +42,46 @@ internal class ReaderSettingsStore(private val preferences: SharedPreferences, p
         ).normalized()
     }
 
-    fun save(value: ReaderSettings) = with(value.normalized()) {
-        (defaults ?: this@ReaderSettingsStore).preferences.edit().putBoolean("inkDisplay", inkDisplay)
-            .putBoolean("spreads", spreads).putBoolean("ruler", ruler).putBoolean("dialogueColor", dialogueColor).apply()
-        preferences.edit().putFloat("font", fontSize).putFloat("line", lineHeight)
-            .putFloat("paragraph", paragraphSpacing).putFloat("letter", letterSpacing).putFloat("margins", margins)
-            .putString("fontFamily", font.name).putBoolean("bold", bold).putBoolean("indent", indent)
-            .putBoolean("justify", justify).putBoolean("comfortableWidth", comfortableWidth).putBoolean("showProgress", showProgress)
-            .putFloat("paperTexture", paperTexture).putString("lastDayPaper", lastDayPaper.name)
-            .putString("paper", paper.name).putString("pageMode", pageMode.name).putBoolean("fullScreen", fullScreen)
-            .putBoolean("tapToTurn", tapToTurn).putBoolean("volumeToTurn", volumeToTurn)
-            .putBoolean("brightnessGesture", brightnessGesture).putBoolean("pinchToResize", pinchToResize)
-            .putBoolean("keepAwake", keepAwake).putFloat("brightness", brightness)
-            .putFloat("verticalMargins", verticalMargins).putInt("indentSize", indentSize)
-            .putBoolean("showChapterTitle", showChapterTitle).putFloat("titleScale", titleScale).putFloat("titleSpacing", titleSpacing)
-            .putString("titleAlignment", titleAlignment.name).putString("customFontId", customFontId).putString("customFontName", customFontName)
-            .putBoolean("leftHanded", leftHanded).putBoolean("publisherStyles", publisherStyles)
-            .putBoolean("haptics", haptics).apply()
-        defaults?.let { parent ->
-            val baseline = parent.load()
-            val baseValues = settingsValues(baseline)
-            val deviceKeys = setOf("fullScreen", "tapToTurn", "volumeToTurn", "brightnessGesture", "pinchToResize", "keepAwake", "brightness", "leftHanded", "haptics")
-            val device = parent.preferences.edit()
-            for ((key, current) in settingsValues(this)) if (key in deviceKeys) {
-                when (current) { is Boolean -> device.putBoolean(key, current); is Float -> device.putFloat(key, current) }
+    fun save(value: ReaderSettings) {
+        val settings = value.normalized()
+        val values = settingsValues(settings)
+        val parent = defaults
+        val baseline = parent?.load()?.let(::settingsValues)
+        (parent ?: this).preferences.edit {
+            putBoolean("inkDisplay", settings.inkDisplay)
+            putBoolean("spreads", settings.spreads)
+            putBoolean("ruler", settings.ruler)
+            putBoolean("dialogueColor", settings.dialogueColor)
+            for ((key, current) in values) {
+                if (parent == null || key in deviceKeys) writeSetting(key, current)
             }
-            device.apply()
-            val edit = preferences.edit()
-            for (key in deviceKeys) edit.remove(key)
-            for ((key, current) in settingsValues(this)) if (baseValues[key] == current) edit.remove(key)
-            edit.apply()
+        }
+        if (baseline != null) preferences.edit {
+            for ((key, current) in values) {
+                if (key in deviceKeys || baseline[key] == current) remove(key)
+                else writeSetting(key, current)
+            }
         }
     }
-    fun followDefaults() { if (defaults != null) preferences.edit().clear().apply() }
+
+    private fun SharedPreferences.Editor.writeSetting(key: String, value: Any) {
+        when (value) {
+            is Boolean -> putBoolean(key, value)
+            is Float -> putFloat(key, value)
+            is Int -> putInt(key, value)
+            is String -> putString(key, value)
+            else -> error("Unsupported reader setting $key")
+        }
+    }
+
+    fun followDefaults() { if (defaults != null) preferences.edit { clear() } }
     fun makeDefault(value: ReaderSettings) { (defaults ?: this).save(value); followDefaults() }
+
+    private val deviceKeys = setOf(
+        "fullScreen", "tapToTurn", "volumeToTurn", "brightnessGesture", "pinchToResize",
+        "keepAwake", "brightness", "leftHanded", "haptics",
+    )
+
     private fun settingsValues(value: ReaderSettings): Map<String, Any> = with(value) {
         mapOf(
             "font" to fontSize,

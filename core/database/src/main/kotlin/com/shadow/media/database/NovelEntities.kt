@@ -50,7 +50,34 @@ data class NovelReadingStateEntity(
 
 data class NovelSearchWindow(val assetId: String, val packageRevision: String, val revision: String)
 
+data class NovelSearchPackage(@Embedded val asset: LibraryAssetEntity, val mappingJson: String)
+
+data class NovelPackageInfo(
+    val assetId: String,
+    val title: String,
+    val workId: String,
+    val versionId: String,
+    val packageRevision: String,
+    val revision: String,
+)
+
 @Dao interface NovelDao {
+    @Query("""SELECT p.assetId, a.title, p.workId, p.versionId, p.packageRevision, a.revision
+        FROM novel_publications p JOIN library_assets a ON a.id = p.assetId AND a.providerId = p.scope
+        WHERE p.scope = :scope ORDER BY p.assetId""")
+    suspend fun packageInfo(scope: String): List<NovelPackageInfo>
+
+    @Query("""SELECT DISTINCT p.versionId FROM novel_publications p
+        JOIN library_assets a ON a.id = p.assetId AND a.providerId = p.scope
+        WHERE p.scope = :scope AND p.workId = :work ORDER BY p.versionId""")
+    suspend fun cachedVersionIds(scope: String, work: String): List<String>
+
+    @Query("""SELECT a.*, p.mappingJson FROM novel_publications p
+        JOIN library_assets a ON a.id = p.assetId AND a.providerId = p.scope
+        WHERE p.scope = :scope AND p.workId = :work AND p.versionId = :version
+        ORDER BY p.assetId""")
+    suspend fun searchPackages(scope: String, work: String, version: String): List<NovelSearchPackage>
+
     @Query("""SELECT p.assetId, p.packageRevision, a.revision FROM novel_publications p
         JOIN library_assets a ON a.id = p.assetId AND a.providerId = p.scope
         WHERE p.scope = :scope AND p.workId = :work AND p.versionId = :version ORDER BY p.assetId""")

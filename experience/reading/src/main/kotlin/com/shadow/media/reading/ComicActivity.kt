@@ -142,10 +142,17 @@ class ComicActivity : ComponentActivity() {
                 IconButton(onClick = { settings = true }) { Icon(Icons.Rounded.Tune, "阅读方向与模式") }
             }) }, bottomBar = {
                 Column(Modifier.navigationBarsPadding().padding(horizontal = 20.dp)) {
-                    if (pages.size > 1) Slider(value = currentPage.toFloat(), onValueChange = { target ->
-                        if (mode == "长图") { initialPage = target.toInt(); initialOffset = 0f; restoreEpoch++ }
-                        else scope.launch { pager.scrollToPage(spreadFor(target.toInt())) }
-                    }, valueRange = 0f..pages.lastIndex.toFloat())
+                    if (pages.size > 1) {
+                        val slider = remember(pages.lastIndex) { SliderState(trackRange = 0f..pages.lastIndex.toFloat()) }
+                        slider.value = currentPage.toFloat()
+                        Slider(state = slider, onValueChange = { target ->
+                            if (mode == "长图") {
+                                initialPage = target.toInt()
+                                initialOffset = 0f
+                                restoreEpoch++
+                            } else scope.launch { pager.scrollToPage(spreadFor(target.toInt())) }
+                        })
+                    }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("${if (pages.isEmpty()) 0 else currentPage + 1} / ${pages.size}")
                         TextButton(onClick = { scope.launch { asset?.let { library.bookmark(it.id, JSONObject().put("pageIndex", currentPage).put("offset", currentOffset).put("reflowBlock", reflowBlock).toString(), "第 ${currentPage + 1} 页") } } }) { Text("添加书签") }

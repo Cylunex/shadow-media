@@ -4,6 +4,7 @@ import android.content.Intent
 import android.media.session.MediaSession
 import android.os.Looper
 import android.speech.tts.TextToSpeech
+import androidx.core.os.BundleCompat
 import com.shadow.media.library.LibraryRepository
 import com.shadow.media.library.ProgressWriter
 import org.json.JSONObject
@@ -128,8 +129,11 @@ class ReaderNarrationServiceTest {
         shadowOf(RuntimeEnvironment.getApplication()).setComponentNameAndServiceForBindService(name, binder)
         val browser = Robolectric.buildService(NarrationBrowserService::class.java).create()
         try {
-            assertNotNull(browser.get().onGetRoot("android", android.os.Process.SYSTEM_UID, null))
             assertNull(browser.get().onGetRoot("untrusted", 123456, null))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNull(browser.get().sessionToken)
+            assertNotNull(browser.get().onGetRoot("android", android.os.Process.SYSTEM_UID, null))
+            shadowOf(Looper.getMainLooper()).idle()
             assertEquals(binder.token, browser.get().sessionToken)
         } finally { browser.destroy(); narrator.destroy() }
     }
@@ -143,7 +147,8 @@ class ReaderNarrationServiceTest {
                 .putExtra("speed", 1.5f).putExtra("chapter", true), 0, 1)
             val notification = shadowOf(service).lastForegroundNotification
             assertEquals(4, notification.actions.size)
-            val token = notification.extras.getParcelable<MediaSession.Token>("android.mediaSession")
+            assertTrue(notification.actions.all { it.getIcon() != null })
+            val token = BundleCompat.getParcelable(notification.extras, "android.mediaSession", MediaSession.Token::class.java)
             assertNotNull(token)
             service.onStartCommand(Intent(context, ReaderNarrationService::class.java).setAction(ReaderNarrationService.PAUSE), 0, 2)
             shadowOf(Looper.getMainLooper()).idle()
@@ -164,6 +169,11 @@ class ReaderNarrationServiceTest {
         }
         val id = com.shadow.media.library.LibraryRepository.digest("background-speech")
         val item = library.importPrepared(id, "local", id, "远航", "txt", file)
+        // Start with no paused book. A timer for another book must not transfer on a switch.
+        context.getSharedPreferences("reader_narration", 0).edit().clear().commit()
+        org.robolectric.util.ReflectionHelpers.getStaticField<kotlinx.coroutines.flow.MutableStateFlow<NarrationState>>(
+            ReaderNarrationService::class.java, "snapshot"
+        ).value = NarrationState()
         val controller = Robolectric.buildService(ReaderNarrationService::class.java).create()
         val service = controller.get()
         try {

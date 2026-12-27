@@ -30,7 +30,7 @@ class VideoLoadErrorPolicyTest {
     private val external = VideoLoadErrorPolicy()
     private fun http(code: Int) = InvalidResponseCodeException(code, null, null, emptyMap(), spec, byteArrayOf())
     private fun info(error: IOException, data: MediaLoadData = MediaLoadData(C.DATA_TYPE_MEDIA)) =
-        LoadErrorInfo(LoadEventInfo(1L, spec, 0L), data, error, 2)
+        LoadErrorInfo(LoadEventInfo.Builder(1L, spec, 0L).build(), data, error, 2)
 
     @Test fun permanentErrorsReturnToThePlayerWithoutLoaderBackoff() {
         val errors = listOf(http(401), http(403), http(404), http(410), IOException(SSLHandshakeException("certificate")),

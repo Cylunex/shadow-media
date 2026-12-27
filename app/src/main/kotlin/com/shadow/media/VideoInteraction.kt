@@ -1,29 +1,56 @@
 package com.shadow.media
 
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.roundToIntRect
 import com.shadow.media.model.gestureSeekPosition
 
 /** Activity-scoped. Only the player that most recently attached can change auto-PiP eligibility. */
-internal class PictureInPicturePlayback {
+internal class PictureInPicturePlayback(private val onChanged: () -> Unit = {}) {
     private var owner: Any? = null
     var playing = false
         private set
+    var bounds: IntRect? = null
+        private set
 
     fun attach(token: Any, isPlaying: Boolean) {
+        val resetBounds = owner !== token && bounds != null
         owner = token
+        if (resetBounds) bounds = null
+        if (playing == isPlaying && !resetBounds) return
         playing = isPlaying
+        onChanged()
     }
 
     fun update(token: Any, isPlaying: Boolean) {
-        if (owner === token) playing = isPlaying
+        if (owner === token && playing != isPlaying) {
+            playing = isPlaying
+            onChanged()
+        }
+    }
+
+    fun updateBounds(token: Any, rect: IntRect) {
+        if (owner !== token || rect.isEmpty || bounds == rect) return
+        bounds = rect
+        onChanged()
     }
 
     fun release(token: Any): Boolean {
         if (owner !== token) return false
         owner = null
+        bounds = null
         playing = false
+        onChanged()
         return true
     }
 }
+
+internal fun Modifier.pipBounds(playback: PictureInPicturePlayback?, token: Any): Modifier =
+    if (playback == null) this else onGloballyPositioned {
+        playback.updateBounds(token, it.boundsInWindow().roundToIntRect())
+    }
 
 /** A drag can preview many positions, but only the original player may commit one on ACTION_UP. */
 internal class VideoSeekDrag {

@@ -27,18 +27,22 @@ class NarrationBrowserService : MediaBrowserService() {
     }
     private var bound = false
 
-    override fun onCreate() {
-        super.onCreate()
-        bound = bindService(Intent(this, ReaderNarrationService::class.java), binding, BIND_AUTO_CREATE)
-    }
     override fun onGetRoot(clientPackageName: String, clientUid: Int, rootHints: Bundle?): BrowserRoot? {
-        if (clientUid == Process.myUid() || clientUid == Process.SYSTEM_UID) return BrowserRoot("reading", null)
-        if (clientPackageName !in packageManager.getPackagesForUid(clientUid).orEmpty()) return null
-        val trusted = packageManager.checkPermission("android.permission.MEDIA_CONTENT_CONTROL", clientPackageName) ==
-            PackageManager.PERMISSION_GRANTED || (clientPackageName == "com.google.android.projection.gearhead" &&
-            packageManager.checkSignatures(clientPackageName, "com.google.android.gms") == PackageManager.SIGNATURE_MATCH)
-        return if (trusted) BrowserRoot("reading", null) else null
+        if (!trustedBrowser(clientPackageName, clientUid)) return null
+        if (!bound) {
+            bound = bindService(Intent(this, ReaderNarrationService::class.java), binding, BIND_AUTO_CREATE)
+        }
+        return if (bound) BrowserRoot("reading", null) else null
     }
+
+    private fun trustedBrowser(name: String, uid: Int): Boolean {
+        if (uid == Process.myUid() || uid == Process.SYSTEM_UID) return true
+        if (name !in packageManager.getPackagesForUid(uid).orEmpty()) return false
+        return packageManager.checkPermission("android.permission.MEDIA_CONTENT_CONTROL", name) ==
+            PackageManager.PERMISSION_GRANTED || (name == "com.google.android.projection.gearhead" &&
+            packageManager.checkSignatures(name, "com.google.android.gms") == PackageManager.SIGNATURE_MATCH)
+    }
+
     override fun onLoadChildren(parentId: String, result: Result<MutableList<MediaItem>>) {
         if (parentId != "reading") { result.sendResult(mutableListOf()); return }
         result.detach()

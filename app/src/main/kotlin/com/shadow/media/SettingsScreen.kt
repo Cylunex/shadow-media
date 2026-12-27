@@ -70,6 +70,9 @@ internal fun SettingsScreen(viewModel: MainViewModel) {
                 onAction = viewModel::back,
             )
         }
+        item {
+            if (!localNetworkGranted()) LocalNetworkRequest(Modifier.padding(horizontal = 20.dp))
+        }
         item { FilledTonalButton(onClick = { devices = true }, modifier = Modifier.padding(horizontal = 20.dp)) { Text("设备接力与跨设备续播") } }
         item { FilledTonalButton(onClick = { showNotices = true }, modifier = Modifier.padding(horizontal = 20.dp).heightIn(min = 48.dp)) { Text("开源许可") } }
         item {

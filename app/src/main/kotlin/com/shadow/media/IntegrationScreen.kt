@@ -1,9 +1,6 @@
 package com.shadow.media
 
 import android.content.Intent
-import android.net.Uri
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.compose.runtime.getValue
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -42,11 +39,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.shadow.media.model.IntegrationConnection
 import com.shadow.media.model.IntegrationHealth
 import com.shadow.media.model.IntegrationKind
@@ -107,14 +106,13 @@ internal fun IntegrationScreen(viewModel: MainViewModel) {
                         placeholder = { Text("https://service.example.com") },
                         singleLine = true,
                     )
-                    OutlinedTextField(
-                        value = state.integrationApiToken,
-                        onValueChange = controller::updateIntegrationApiToken,
+                    CredentialField(
+                        state = controller.integrationApiToken,
+                        onEdit = controller::onIntegrationApiTokenEdited,
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("API Key / Token（可选）") },
+                        label = "API Key / Token（可选）",
                         leadingIcon = { Icon(Icons.Rounded.Key, null) },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
+                        enabled = !state.isSavingIntegration,
                     )
                     if (state.integrationKind == IntegrationKind.DISPATCHARR || state.integrationKind == IntegrationKind.TUNARR) {
                         OutlinedTextField(
@@ -238,7 +236,7 @@ private fun IntegrationCard(
                 }
             }
             OutlinedButton(
-                onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(connection.baseUrl))) },
+                onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, connection.baseUrl.toUri())) },
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Icon(Icons.Rounded.AddLink, null)

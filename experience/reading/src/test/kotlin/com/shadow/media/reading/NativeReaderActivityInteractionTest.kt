@@ -1,12 +1,15 @@
 package com.shadow.media.reading
 
 import android.content.Intent
+import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
-import android.view.View
 import android.view.ViewGroup
-import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.descendants
 import com.shadow.media.library.LibraryRepository
 import java.io.File
@@ -23,7 +26,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [28], qualifiers = "w360dp-h640dp-mdpi")
+@Config(sdk = [28, 34], qualifiers = "w360dp-h640dp-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NativeReaderActivityInteractionTest {
     @get:Rule val compose = createEmptyComposeRule()
@@ -50,9 +53,18 @@ class NativeReaderActivityInteractionTest {
             assertNotNull(view.document)
             val document = view.document
             val anchor = view.readingOffset
-            val fullScreen = activity.window.decorView.systemUiVisibility and View.SYSTEM_UI_FLAG_FULLSCREEN
-            assertEquals("Clock and battery remain visible during fullscreen reading", 0, fullScreen)
-            assertEquals(android.graphics.Color.TRANSPARENT, activity.window.statusBarColor)
+            fun assertReadingBars() {
+                val decor = activity.window.decorView
+                assertTrue(WindowCompat.getInsetsController(activity.window, decor).isAppearanceLightStatusBars)
+                // Before API 30 visibility is inferred from bar height, which is zero on Robolectric.
+                if (Build.VERSION.SDK_INT >= 30) {
+                    val insets = requireNotNull(ViewCompat.getRootWindowInsets(decor))
+                    assertTrue("Clock and battery remain visible", insets.isVisible(WindowInsetsCompat.Type.statusBars()))
+                }
+            }
+            assertReadingBars()
+            val statusBackground = activity.window.decorView.findViewById<android.view.View>(android.R.id.statusBarBackground)
+            assertFalse("The paper extends behind the status bar", statusBackground?.isShown == true)
             assertEquals(ReaderPaper.PARCHMENT.background,
                 (activity.window.decorView.background as android.graphics.drawable.ColorDrawable).color)
             val now = SystemClock.uptimeMillis()
@@ -62,7 +74,7 @@ class NativeReaderActivityInteractionTest {
             shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(300))
             compose.waitForIdle()
             assertFalse(view.gesturesEnabled)
-            assertEquals(fullScreen, activity.window.decorView.systemUiVisibility and View.SYSTEM_UI_FLAG_FULLSCREEN)
+            assertReadingBars()
             assertSame(document, view.document); assertEquals(anchor, view.readingOffset)
             System.getenv("NATIVE_READER_SCREENSHOTS")?.let { folder ->
                 val decor = activity.window.decorView

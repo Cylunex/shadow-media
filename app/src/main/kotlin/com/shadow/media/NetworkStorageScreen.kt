@@ -43,7 +43,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.shadow.media.model.NetworkStorageConnection
 import com.shadow.media.model.NetworkStorageHealth
@@ -60,11 +59,17 @@ internal fun NetworkStorageScreen(viewModel: MainViewModel) {
     val state by controller.state.collectAsStateWithLifecycle()
     BackHandler(onBack = viewModel::back)
     val context = LocalContext.current
+    val lanGranted = localNetworkGranted()
     var discoveryRun by remember { mutableIntStateOf(0) }
     var discovering by remember { mutableStateOf(true) }
     var discovered by remember { mutableStateOf(emptyList<LanServer>()) }
     var discoveryError by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(discoveryRun) {
+    LaunchedEffect(discoveryRun, lanGranted) {
+        if (!lanGranted) {
+            discovered = emptyList()
+            discovering = false
+            return@LaunchedEffect
+        }
         discovering = true; discovered = emptyList(); discoveryError = null
         try { withTimeoutOrNull(15_000) { discoverLanServers(context.applicationContext).collect { discovered = it } } }
         catch (e: kotlinx.coroutines.CancellationException) { throw e }
@@ -107,6 +112,10 @@ internal fun NetworkStorageScreen(viewModel: MainViewModel) {
         }
         item {
             Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+                if (!lanGranted) {
+                    LocalNetworkRequest()
+                    return@Column
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("局域网服务", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                     androidx.compose.material3.TextButton(enabled = !discovering, onClick = { discoveryRun++ }) { Text(if (discovering) "正在发现" else "重新发现") }
@@ -191,12 +200,11 @@ internal fun NetworkStorageScreen(viewModel: MainViewModel) {
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                         )
-                        OutlinedTextField(
-                            value = state.networkStoragePassword,
-                            onValueChange = controller::updateNetworkStoragePassword,
-                            label = { Text("密码") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
+                        CredentialField(
+                            state = controller.networkStoragePassword,
+                            onEdit = controller::onNetworkStoragePasswordEdited,
+                            label = "密码",
+                            enabled = !state.isSavingNetworkStorage,
                             modifier = Modifier.weight(1f),
                         )
                     }

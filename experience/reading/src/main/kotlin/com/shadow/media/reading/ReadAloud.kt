@@ -7,17 +7,17 @@ import android.media.AudioManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
-import android.util.Log
-import java.util.Locale
-import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import org.readium.r2.shared.publication.Locator
 import org.readium.r2.shared.publication.Publication
 import org.readium.r2.shared.publication.services.content.Content
 import org.readium.r2.shared.publication.services.content.content
+import timber.log.Timber
+import java.util.Locale
+import java.util.UUID
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /** Basic in-reader narration. Only a locally installed, offline voice is allowed. */
 internal class ReadAloud(private val context: Context, private val onInterrupted: () -> Unit = {}) : AutoCloseable {
@@ -135,7 +135,7 @@ internal class ReadAloud(private val context: Context, private val onInterrupted
         }
         val advertised = engine.voices.orEmpty()
         val matching = advertised.filter { sameSpeechLanguage(it.locale, language) }
-        Log.w("ReaderNarration", "No offline voice for ${language.toLanguageTag()} on ${engine.defaultEngine}; " +
+        Timber.tag("ReaderNarration").w("No offline voice for ${language.toLanguageTag()} on ${engine.defaultEngine}; " +
             "advertised=${advertised.size}, matching=${matching.size}, selected=${engine.voice?.locale?.toLanguageTag()}")
         return false
     }

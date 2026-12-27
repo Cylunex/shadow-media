@@ -91,7 +91,7 @@ internal fun searchNativeText(
         require(index >= 0) { "章节已变化，请重新搜索" }
         ordered.drop(index)
     }
-    val byOrdinal = selected.associateBy { it.ref.ordinal }
+    val byOrdinal by lazy(LazyThreadSafetyMode.NONE) { selected.associateBy { it.ref.ordinal } }
     val overlap = (terms.firstOrNull()?.length ?: 1) - 1
     if (terms.isNotEmpty()) for (entry in selected) {
         currentCoroutineContext().ensureActive()
@@ -129,58 +129,61 @@ internal fun searchNativeText(
             val verified = confirmed?.covered(content) ?: listOf(0 until upper)
             if (verified.isEmpty()) uncovered++
             for (range in if (before == null) verified else verified.asReversed()) {
-            val lower = range.first
-            val ceiling = minOf(upper, range.last + 1)
-            if (lower >= ceiling || lower < 0 || ceiling > canonical.length ||
-                safeTextOffset(canonical, lower) != lower || safeTextOffset(canonical, ceiling) != ceiling) continue
-            val searchable = canonical.substring(lower, ceiling) + if (ceiling == canonical.length) tail else ""
-            if (pairIndex?.mayMatch(work, content, lower, searchable, terms) == false) continue
-            val folded = SearchText.fold(searchable)
-            var cursor = when {
-                before != null -> folded.lastIndex
-                resume != null && resume.chapter == content.ref.id -> {
-                    require(resume.offset in canonical.indices && safeTextOffset(canonical, resume.offset) == resume.offset)
-                    (resume.offset + Character.charCount(canonical.codePointAt(resume.offset)) - lower).coerceAtLeast(0)
-                }
-                else -> 0
-            }
-            while (cursor in folded.indices) {
-                currentCoroutineContext().ensureActive()
-                // The longest term wins at a shared start, independent of traversal direction.
-                val (index, term) = (if (before == null) folded.findAnyOf(terms, cursor, ignoreCase = true)
-                    else folded.findLastAnyOf(terms, cursor, ignoreCase = true)) ?: break
-                cursor = if (before == null) index + Character.charCount(folded.codePointAt(index))
-                    else if (index == 0) -1 else safeTextOffset(folded, index - 1)
-                if (safeTextOffset(searchable, index) != index || safeTextOffset(searchable, index + term.length) != index + term.length) continue
-                val match = lower + index
-                if (match >= ceiling) continue
-                if (!seen.add(Triple(content.ref.id, match, match + term.length))) continue
-                val start = safeTextOffset(searchable, (index - 20).coerceAtLeast(0))
-                val end = safeTextOffset(searchable, (start + 120).coerceAtMost(searchable.length))
-                val preview = searchable.substring(start, end)
-                if (contexts != null && !contexts.add(preview)) continue
-                // The quote inside the locator is part of the result too. Clip it before serialization.
-                val stop = match + term.length
-                val locator = content.canonicalLocator(match, ceiling).put("selection_end", minOf(stop, ceiling))
-                if (stop > ceiling && next != null) {
-                    val right = stop - ceiling
-                    val continuation = next.canonicalLocator(0, right).put("selection_end", right)
-                    if (confirmed != null || before != null) {
-                        continuation.put("search_before", right).put("title", "第 ${next.ref.ordinal + 1} 项")
+                val lower = range.first
+                val ceiling = minOf(upper, range.last + 1)
+                if (lower >= ceiling || lower < 0 || ceiling > canonical.length ||
+                    safeTextOffset(canonical, lower) != lower || safeTextOffset(canonical, ceiling) != ceiling) continue
+                val body = canonical.substring(lower, ceiling)
+                val searchable = if (ceiling == canonical.length && tail.isNotEmpty()) body + tail else body
+                if (pairIndex?.mayMatch(work, content, lower, searchable, terms) == false) continue
+                val folded = SearchText.fold(searchable)
+                var cursor = when {
+                    before != null -> folded.lastIndex
+                    resume != null && resume.chapter == content.ref.id -> {
+                        require(resume.offset in canonical.indices && safeTextOffset(canonical, resume.offset) == resume.offset)
+                        (resume.offset + Character.charCount(canonical.codePointAt(resume.offset)) - lower).coerceAtLeast(0)
                     }
-                    locator.put("continued_match", continuation)
+                    else -> 0
                 }
-                if (cut != null || confirmed != null) locator.put("search_before", ceiling)
-                if (confirmed != null) locator.put("search_after", lower)
-                val label = if (confirmed != null || before != null) "第 ${entry.ref.ordinal + 1} 项" else entry.ref.title
-                if (confirmed != null || before != null) locator.put("title", label)
-                hits += NativeSearchHit(entry.assetId, label, locator.toString(), preview)
-                if (hits.size == limit) {
-                    emit(NativeSearchResult(hits.toList(), scanned + 1, selected.size, skipped, complete = true, limited = true,
-                        uncovered = uncovered, overLimit = overLimit))
-                    return@flow
+                while (cursor in folded.indices) {
+                    currentCoroutineContext().ensureActive()
+                    // The longest term wins at a shared start, independent of traversal direction.
+                    val (index, term) = when {
+                        before == null -> folded.findAnyOf(terms, cursor, ignoreCase = true)
+                        else -> folded.findLastAnyOf(terms, cursor, ignoreCase = true)
+                    } ?: break
+                    cursor = if (before == null) index + Character.charCount(folded.codePointAt(index))
+                        else if (index == 0) -1 else safeTextOffset(folded, index - 1)
+                    if (safeTextOffset(searchable, index) != index || safeTextOffset(searchable, index + term.length) != index + term.length) continue
+                    val match = lower + index
+                    if (match >= ceiling) continue
+                    if (!seen.add(Triple(content.ref.id, match, match + term.length))) continue
+                    val start = safeTextOffset(searchable, (index - 20).coerceAtLeast(0))
+                    val end = safeTextOffset(searchable, (start + 120).coerceAtMost(searchable.length))
+                    val preview = searchable.substring(start, end)
+                    if (contexts != null && !contexts.add(preview)) continue
+                    // The quote inside the locator is part of the result too. Clip it before serialization.
+                    val stop = match + term.length
+                    val locator = content.canonicalLocator(match, ceiling).put("selection_end", minOf(stop, ceiling))
+                    if (stop > ceiling && next != null) {
+                        val right = stop - ceiling
+                        val continuation = next.canonicalLocator(0, right).put("selection_end", right)
+                        if (confirmed != null || before != null) {
+                            continuation.put("search_before", right).put("title", "第 ${next.ref.ordinal + 1} 项")
+                        }
+                        locator.put("continued_match", continuation)
+                    }
+                    if (cut != null || confirmed != null) locator.put("search_before", ceiling)
+                    if (confirmed != null) locator.put("search_after", lower)
+                    val label = if (confirmed != null || before != null) "第 ${entry.ref.ordinal + 1} 项" else entry.ref.title
+                    if (confirmed != null || before != null) locator.put("title", label)
+                    hits += NativeSearchHit(entry.assetId, label, locator.toString(), preview)
+                    if (hits.size == limit) {
+                        emit(NativeSearchResult(hits.toList(), scanned + 1, selected.size, skipped, complete = true, limited = true,
+                            uncovered = uncovered, overLimit = overLimit))
+                        return@flow
+                    }
                 }
-            }
             }
         }
         scanned++

@@ -27,7 +27,7 @@ import java.io.IOException
 import java.util.concurrent.Executor
 
 /** A separate, non-evicting cache contains only explicit offline downloads. */
-class MediaOfflineStore private constructor(private val context: Context) {
+class MediaOfflineStore private constructor(private val context: android.app.Application) {
     private val db = ShadowMediaDatabase.create(context)
     private val library = LibraryRepository(context)
     private val databaseProvider = StandaloneDatabaseProvider(context)
@@ -155,7 +155,9 @@ class MediaOfflineStore private constructor(private val context: Context) {
     }
     companion object {
         @Volatile private var instance: MediaOfflineStore? = null
-        fun get(context: Context): MediaOfflineStore = instance ?: synchronized(this) { instance ?: MediaOfflineStore(context.applicationContext).also { instance = it } }
+        fun get(context: Context): MediaOfflineStore = instance ?: synchronized(this) {
+            instance ?: MediaOfflineStore(context.applicationContext as android.app.Application).also { instance = it }
+        }
     }
 }
 private fun ResourceTaskEntity.cacheKey() = "offline:$assetId:$operationId"

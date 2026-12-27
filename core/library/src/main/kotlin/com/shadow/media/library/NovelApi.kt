@@ -120,8 +120,8 @@ class NovelApi(private val client: OkHttpClient = OkHttpClient.Builder()
             }
             response.use {
                 if (!response.isSuccessful && !(allowNotModified && response.code == 304)) {
-                    val value = response.body?.byteStream()?.use { SafeArchives.readBounded(it, 128 * 1024) }?.toString(Charsets.UTF_8)
-                    val parsed = runCatching { JSONObject(value.orEmpty()) }.getOrNull()
+                    val value = response.body.byteStream().use { SafeArchives.readBounded(it, 128 * 1024) }
+                    val parsed = runCatching { JSONObject(value.toString(Charsets.UTF_8)) }.getOrNull()
                     val detail = parsed?.optJSONObject("detail") ?: if (parsed?.opt("detail") is String) JSONObject().put("message", parsed.getString("detail")) else parsed ?: JSONObject()
                     throw NovelApiException(response.code, detail.optString("code"), detail)
                 }
@@ -132,7 +132,7 @@ class NovelApi(private val client: OkHttpClient = OkHttpClient.Builder()
     }
     suspend fun json(c: CatalogConnection, path: List<String>, query: List<Pair<String, String>> = emptyList(), method: String = "GET", body: JSONObject? = null): JSONObject =
         execute(c, url(c, path, query), method, body?.toString()?.toRequestBody("application/json".toMediaType())) { response ->
-            val text = response.body?.byteStream()?.use { SafeArchives.readBounded(it, 16L * 1024 * 1024) }?.toString(Charsets.UTF_8).orEmpty()
+            val text = response.body.byteStream().use { SafeArchives.readBounded(it, 16L * 1024 * 1024) }.toString(Charsets.UTF_8)
             if (text.isBlank() || text == "null") JSONObject() else JSONObject(text)
         }
     internal suspend fun conditionalJson(c: CatalogConnection, path: List<String>, query: List<Pair<String, String>>,
@@ -146,8 +146,8 @@ class NovelApi(private val client: OkHttpClient = OkHttpClient.Builder()
         return execute(c, target, "GET", null, headers, retained != null) { response ->
             if (response.code == 304) requireNotNull(retained).copy(unchanged = true)
             else {
-                val text = response.body?.byteStream()?.use { SafeArchives.readBounded(it, 16L * 1024 * 1024) }
-                    ?.toString(Charsets.UTF_8).orEmpty()
+                val text = response.body.byteStream().use { SafeArchives.readBounded(it, 16L * 1024 * 1024) }
+                    .toString(Charsets.UTF_8)
                 NovelConditionalJson(JSONObject(text), response.header("ETag"), c, target.toString())
             }
         }
@@ -180,7 +180,7 @@ class NovelApi(private val client: OkHttpClient = OkHttpClient.Builder()
         method: String = "GET", body: JSONObject? = null, maximum: Long = 2L * 1024 * 1024 * 1024,
         query: List<Pair<String, String>> = emptyList()) =
         execute(c, url(c, path, query), method, body?.toString()?.toRequestBody("application/json".toMediaType())) { response ->
-            requireNotNull(response.body).byteStream().use { source -> output().use { sink ->
+            response.body.byteStream().use { source -> output().use { sink ->
                 val buffer = ByteArray(64 * 1024); var total = 0L
                 while (true) {
                     val count = source.read(buffer); if (count < 0) break
@@ -192,11 +192,11 @@ class NovelApi(private val client: OkHttpClient = OkHttpClient.Builder()
 
     suspend fun cover(c: CatalogConnection, workId: String): ByteArray =
         execute(c, url(c, listOf("works", workId, "cover")), "GET", null) { response ->
-            require(response.body?.contentType()?.type == "image") { "Novel 封面格式无效" }
-            SafeArchives.readBounded(requireNotNull(response.body).byteStream(), 4L * 1024 * 1024)
+            require(response.body.contentType()?.type == "image") { "Novel 封面格式无效" }
+            SafeArchives.readBounded(response.body.byteStream(), 4L * 1024 * 1024)
         }
     suspend fun download(c: CatalogConnection, path: List<String>, target: File, query: List<Pair<String, String>> = emptyList()) = execute(c, url(c, path, query), "GET", null) { response ->
-        val input = requireNotNull(response.body).byteStream()
+        val input = response.body.byteStream()
         val space = DownloadSpaceGuard(requireNotNull(target.absoluteFile.parentFile))
         input.use { source -> target.outputStream().use { sink ->
             val buffer = ByteArray(64 * 1024); var total = 0L

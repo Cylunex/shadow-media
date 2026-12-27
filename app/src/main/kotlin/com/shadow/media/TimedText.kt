@@ -113,28 +113,55 @@ internal fun timedCues(body: String): List<TimedCue> {
         }
     }
 
+/** Cues arrive in time order. Keep the original lines for preview and seeking. */
+internal class TimedCueSearch(private val cues: List<TimedCue>) {
+    private val folded = cues.map { SearchText.fold(it.text) }
+
+    suspend fun matches(query: String): List<TimedCue> {
+        val term = SearchText.fold(query.trim())
+        if (term.isEmpty()) return emptyList()
+        val context = currentCoroutineContext()
+        return buildList {
+            for (i in cues.indices) {
+                if (i % 256 == 0) context.ensureActive()
+                if (lastOrNull()?.start != cues[i].start && folded[i].contains(term, ignoreCase = true)) {
+                    add(cues[i])
+                }
+            }
+        }
+    }
+}
+
 @Composable internal fun MdcCueDialog(provider: MdcMediaProvider, key: com.shadow.media.model.MediaKey,
     dismiss: () -> Unit, play: (MdcTextTrack, TimedCue) -> Unit) = androidx.compose.runtime.key(provider, key) {
     var term by remember { mutableStateOf("") }
     var tracks by remember { mutableStateOf<List<MdcTextTrack>?>(null) }
     var selected by remember { mutableStateOf<MdcTextTrack?>(null) }
-    var cues by remember { mutableStateOf(emptyList<TimedCue>()) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var loading by remember { mutableStateOf(true) }
+    var search by remember(selected) { mutableStateOf<TimedCueSearch?>(null) }
+    var error by remember(selected) { mutableStateOf<String?>(null) }
+    var loading by remember(selected) { mutableStateOf(true) }
     LaunchedEffect(provider, key, selected) {
-        loading = true; error = null; cues = emptyList()
         try {
             val track = selected
             if (track == null) tracks = provider.cueTracks(key, provider.plan(key, online = true))
-            else cues = provider.cues(track)
+            else {
+                val cues = provider.cues(track)
+                search = withContext(Dispatchers.Default) { TimedCueSearch(cues) }
+            }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { error = "字幕暂不可用" }
         finally { loading = false }
     }
-    val matches = remember(cues, term) {
-        if (term.isBlank()) emptyList() else cues.filter { SearchText.contains(it.text, term) }.distinctBy { it.start }
+    val source = search
+    val query = term.trim()
+    var results by remember(source, query) { mutableStateOf<List<TimedCue>?>(null) }
+    var index by remember(source, query) { mutableIntStateOf(0) }
+    LaunchedEffect(source, query) {
+        if (source != null && query.isNotEmpty()) {
+            results = withContext(Dispatchers.Default) { source.matches(query) }
+        }
     }
-    var index by remember(matches) { mutableIntStateOf(0) }
+    val matches = results.orEmpty()
     AlertDialog(onDismissRequest = dismiss, title = { Text("查找本片字幕") }, text = {
         Column {
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -151,7 +178,7 @@ internal fun timedCues(body: String): List<TimedCue> {
                 TextButton(onClick = { selected = null }) { Text("更换字幕 · " + track.label) }
                 OutlinedTextField(term, { term = it.take(128) }, singleLine = true, label = { Text("台词") })
                 val hit = matches.getOrNull(index)
-                if (!loading && term.isNotBlank() && hit == null) Text("没有匹配的字幕")
+                if (results?.isEmpty() == true) Text("没有匹配的字幕")
                 if (hit != null) {
                     Text("字幕 · ${index + 1}/${matches.size} · " + formatDuration(hit.start))
                     Text(hit.text, maxLines = 6)

@@ -5,6 +5,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.core.content.edit
@@ -12,7 +13,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import coil3.ImageLoader
 import coil3.compose.AsyncImage
@@ -63,7 +63,6 @@ private fun MdcCatalogState.Browse(
     var name by remember { mutableStateOf("") }
     var url by remember { mutableStateOf("") }
     var preferenceSpace by remember { mutableStateOf("") }
-    var token by remember { mutableStateOf("") }
     var includeInSearch by remember { mutableStateOf(false) }
     var allowHttp by remember { mutableStateOf(false) }
     val connection = connections.singleOrNull { it.id == selected }
@@ -269,7 +268,7 @@ private fun MdcCatalogState.Browse(
         },
             navigationIcon = { TextButton(onClick = ::back) { Text("返回") } },
             actions = { if (connection == null) TextButton(onClick = {
-                editingConnection = null; name = ""; url = ""; token = ""; preferenceSpace = ""; includeInSearch = false; allowHttp = false; editor = true
+                editingConnection = null; name = ""; url = ""; preferenceSpace = ""; includeInSearch = false; allowHttp = false; editor = true
             }) { Text("添加来源") }
             else if (layoutToggle && workId == null) TextButton(onClick = {
                 listLayout = !listLayout
@@ -322,7 +321,7 @@ private fun MdcCatalogState.Browse(
                     if (c.isSharedMdc()) Text("已共用统一账号", Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                     else {
                     TextButton(onClick = {
-                        editingConnection = c; name = c.name; url = c.url; token = c.token
+                        editingConnection = c; name = c.name; url = c.url
                         preferenceSpace = c.username; allowHttp = c.allowHttp; includeInSearch = c.includeInSearch; editor = true
                     }) { Text("编辑连接") }
                     TextButton(onClick = {
@@ -445,36 +444,39 @@ private fun MdcCatalogState.Browse(
             }
         }
     }
-    if (editor) AlertDialog(onDismissRequest = { if (!busy) editor = false }, title = { Text(if (editingConnection == null) "添加 MDC" else "编辑 MDC") },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            OutlinedTextField(name, { name = it }, label = { Text("名称") })
-            OutlinedTextField(url, { url = it }, label = { Text("服务地址") }, singleLine = true)
-            OutlinedTextField(preferenceSpace, { preferenceSpace = it }, label = { Text("片单标识（可从 Web 片单页复制）") }, singleLine = true)
-            OutlinedTextField(token, { token = it }, label = { Text("移动端访问令牌") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
-            Row { Checkbox(includeInSearch, { includeInSearch = it }); Text("加入聚合搜索") }
-            Row { Checkbox(allowHttp, { allowHttp = it }); Text("允许 HTTP 明文连接") }
-        } }, confirmButton = { TextButton(enabled = !busy, onClick = {
-            job = scope.launch {
-                busy = true; error = null
-                try {
-                    require(name.isNotBlank() && token.isNotBlank()) { "请填写名称和访问令牌" }
-                    require(preferenceSpace.isBlank() || preferenceSpace.matches(Regex("[A-Za-z0-9_-]{1,100}"))) {
-                        "片单标识请使用 Web 页面提供的标识"
-                    }
-                    val c = CatalogConnection(id = editingConnection?.id ?: java.util.UUID.randomUUID().toString(),
-                        name = name.trim(), kind = CatalogKind.OPDS, url = url.trim(), username = preferenceSpace.trim(), token = token.trim(), allowHttp = allowHttp, includeInSearch = includeInSearch)
-                    viewModel.mdcProvider(c).checkConnection()
-                    ensureActive()
-                    val saved = store.replace(editingConnection, c)
-                    connections = connections.filter { it.isSharedMdc() } + store.load(); editor = false; selected = saved.id
-                    viewModel.refreshProviderConnections()
-                    name = ""; url = ""; token = ""; preferenceSpace = ""
-                } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { error = e.message }
-                finally { busy = false }
-            }
-        }) { Text("连接") } }, dismissButton = { TextButton(enabled = !busy, onClick = { editor = false }) { Text("取消") } })
+    if (editor) {
+        val token = remember(editingConnection) { TextFieldState(editingConnection?.token.orEmpty()) }
+        AlertDialog(onDismissRequest = { if (!busy) editor = false }, title = { Text(if (editingConnection == null) "添加 MDC" else "编辑 MDC") },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                OutlinedTextField(name, { name = it }, label = { Text("名称") })
+                OutlinedTextField(url, { url = it }, label = { Text("服务地址") }, singleLine = true)
+                OutlinedTextField(preferenceSpace, { preferenceSpace = it }, label = { Text("片单标识（可从 Web 片单页复制）") }, singleLine = true)
+                CredentialField(token, "移动端访问令牌", enabled = !busy)
+                Row { Checkbox(includeInSearch, { includeInSearch = it }); Text("加入聚合搜索") }
+                Row { Checkbox(allowHttp, { allowHttp = it }); Text("允许 HTTP 明文连接") }
+            } }, confirmButton = { TextButton(enabled = !busy, onClick = {
+                job = scope.launch {
+                    busy = true; error = null
+                    try {
+                        require(name.isNotBlank() && token.text.isNotBlank()) { "请填写名称和访问令牌" }
+                        require(preferenceSpace.isBlank() || preferenceSpace.matches(Regex("[A-Za-z0-9_-]{1,100}"))) {
+                            "片单标识请使用 Web 页面提供的标识"
+                        }
+                        val c = CatalogConnection(id = editingConnection?.id ?: java.util.UUID.randomUUID().toString(),
+                            name = name.trim(), kind = CatalogKind.OPDS, url = url.trim(), username = preferenceSpace.trim(), token = token.text.toString().trim(), allowHttp = allowHttp, includeInSearch = includeInSearch)
+                        viewModel.mdcProvider(c).checkConnection()
+                        ensureActive()
+                        val saved = store.replace(editingConnection, c)
+                        connections = connections.filter { it.isSharedMdc() } + store.load(); editor = false; selected = saved.id
+                        viewModel.refreshProviderConnections()
+                        name = ""; url = ""; preferenceSpace = ""
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { error = e.message }
+                    finally { busy = false }
+                }
+            }) { Text("连接") } }, dismissButton = { TextButton(enabled = !busy, onClick = { editor = false }) { Text("取消") } })
+    }
 }
 
 @Composable

@@ -2,6 +2,9 @@ package com.shadow.media.library
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import com.shadow.media.network.commitChanges
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -10,8 +13,10 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.json.JSONArray
+import org.json.JSONObject
 import java.security.KeyStore
 import java.util.Base64
 import java.util.UUID
@@ -19,10 +24,6 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
-import org.json.JSONArray
-import org.json.JSONObject
-import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrl
 
 enum class CatalogKind { OPDS, KOMGA, AUDIOBOOKSHELF, JELLYFIN, OPENSUBSONIC }
 fun CatalogKind.isNativeMusic() = this == CatalogKind.JELLYFIN || this == CatalogKind.OPENSUBSONIC
@@ -88,9 +89,9 @@ class CatalogConnectionStore(context: Context, namespace: String = "publication_
         if (expected != updated) write(accounts.map { if (it.id == id) it.copy(oidcAuthState = updated) else it })
         true
     }
-    fun beginLogin(value: JSONObject) = synchronized(lock) { check(preferences.edit().putString("login_attempt", seal(value.toString())).commit()) }
+    fun beginLogin(value: JSONObject) = synchronized(lock) { check(preferences.commitChanges { putString("login_attempt", seal(value.toString())) }) }
     fun pendingLogin(): JSONObject? = synchronized(lock) { preferences.getString("login_attempt", null)?.let { JSONObject(unseal(it)) } }
-    fun cancelLogin(id: String) = synchronized(lock) { if (pendingLogin()?.optString("attempt") == id) check(preferences.edit().remove("login_attempt").commit()) }
+    fun cancelLogin(id: String) = synchronized(lock) { if (pendingLogin()?.optString("attempt") == id) check(preferences.commitChanges { remove("login_attempt") }) }
     fun consumeLogin(id: String): JSONObject? = synchronized(lock) {
         val pending = pendingLogin() ?: return@synchronized null
         if (pending.optString("attempt") != id || pending.optBoolean("consumed") ||
@@ -101,7 +102,7 @@ class CatalogConnectionStore(context: Context, namespace: String = "publication_
         val pending = pendingLogin()
         check(pending?.optString("attempt") == id && pending.optBoolean("consumed") &&
             System.currentTimeMillis() - pending.getLong("created") in 0..600_000) { "登录已取消或超时，请重试" }
-        val previousId = pending!!.optString("previousId")
+        val previousId = pending.optString("previousId")
         val previous = load().singleOrNull { it.id == previousId }
         check(previousId.isBlank() || previous != null) { "连接已移除，请重试" }
         val safe = if (previous != null && edited.retainsAccountOf(previous)) edited.copy(id = previous.id) else edited.copy(id = UUID.randomUUID().toString())
@@ -118,7 +119,7 @@ class CatalogConnectionStore(context: Context, namespace: String = "publication_
         connections.forEach { c -> array.put(JSONObject().put("id", c.id).put("name", c.name).put("kind", c.kind.name).put("url", c.url)
             .put("username", c.username).put("password", c.password).put("token", c.token).put("allowHttp", c.allowHttp)
             .put("oidcIssuer", c.oidcIssuer).put("oidcSubject", c.oidcSubject).put("oidcClientId", c.oidcClientId).put("oidcAuthState", c.oidcAuthState).put("includeInSearch", c.includeInSearch)) }
-        check(preferences.edit().putString("encrypted", seal(array.toString())).commit())
+        check(preferences.commitChanges { putString("encrypted", seal(array.toString())) })
     }
     private fun seal(value: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.ENCRYPT_MODE, key())

@@ -15,6 +15,8 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.drawable.GradientDrawable
+import androidx.core.graphics.withClip
+import androidx.core.graphics.withSave
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -190,35 +192,34 @@ internal class LegadoPageCurl {
             right = (mBezierStart1.x + 1).toInt()
             mFolderShadowDrawable = mFolderShadowDrawableRL
         }
-        canvas.save()
-        canvas.clipPath(mPath0)
-        canvas.clipPath(mPath1)
+        canvas.withClip(mPath0) {
+            clipPath(mPath1)
 
-        mPaint.colorFilter = mColorMatrixFilter
-        val dis = hypot(
-            mCornerX - mBezierControl1.x.toDouble(),
-            mBezierControl2.y - mCornerY.toDouble()
-        ).toFloat()
-        val f8 = (mCornerX - mBezierControl1.x) / dis
-        val f9 = (mBezierControl2.y - mCornerY) / dis
-        mMatrixArray[0] = 1 - 2 * f9 * f9
-        mMatrixArray[1] = 2 * f8 * f9
-        mMatrixArray[3] = mMatrixArray[1]
-        mMatrixArray[4] = 1 - 2 * f8 * f8
-        mMatrix.reset()
-        mMatrix.setValues(mMatrixArray)
-        mMatrix.preTranslate(-mBezierControl1.x, -mBezierControl1.y)
-        mMatrix.postTranslate(mBezierControl1.x, mBezierControl1.y)
-        canvas.drawColor(paperColor)
-        canvas.drawBitmap(bitmap, mMatrix, mPaint)
-        mPaint.colorFilter = null
-        canvas.rotate(mDegrees, mBezierStart1.x, mBezierStart1.y)
-        mFolderShadowDrawable.setBounds(
-            left, mBezierStart1.y.toInt(),
-            right, (mBezierStart1.y + mMaxLength).toInt()
-        )
-        mFolderShadowDrawable.draw(canvas)
-        canvas.restore()
+            mPaint.colorFilter = mColorMatrixFilter
+            val dis = hypot(
+                mCornerX - mBezierControl1.x.toDouble(),
+                mBezierControl2.y - mCornerY.toDouble()
+            ).toFloat()
+            val f8 = (mCornerX - mBezierControl1.x) / dis
+            val f9 = (mBezierControl2.y - mCornerY) / dis
+            mMatrixArray[0] = 1 - 2 * f9 * f9
+            mMatrixArray[1] = 2 * f8 * f9
+            mMatrixArray[3] = mMatrixArray[1]
+            mMatrixArray[4] = 1 - 2 * f8 * f8
+            mMatrix.reset()
+            mMatrix.setValues(mMatrixArray)
+            mMatrix.preTranslate(-mBezierControl1.x, -mBezierControl1.y)
+            mMatrix.postTranslate(mBezierControl1.x, mBezierControl1.y)
+            drawColor(paperColor)
+            drawBitmap(bitmap, mMatrix, mPaint)
+            mPaint.colorFilter = null
+            rotate(mDegrees, mBezierStart1.x, mBezierStart1.y)
+            mFolderShadowDrawable.setBounds(
+                left, mBezierStart1.y.toInt(),
+                right, (mBezierStart1.y + mMaxLength).toInt()
+            )
+            mFolderShadowDrawable.draw(canvas)
+        }
     }
 
     /**
@@ -245,32 +246,32 @@ internal class LegadoPageCurl {
         mPath1.lineTo(mBezierControl1.x, mBezierControl1.y)
         mPath1.lineTo(mBezierStart1.x, mBezierStart1.y)
         mPath1.close()
-        canvas.save()
-        canvas.clipOutPath(mPath0)
-        canvas.clipPath(mPath1)
+        canvas.withSave {
+            clipOutPath(mPath0)
+            clipPath(mPath1)
 
-        var leftX: Int
-        var rightX: Int
-        var mCurrentPageShadow: GradientDrawable
-        if (mIsRtOrLb) {
-            leftX = mBezierControl1.x.toInt()
-            rightX = (mBezierControl1.x + 25).toInt()
-            mCurrentPageShadow = mFrontShadowDrawableVLR
-        } else {
-            leftX = (mBezierControl1.x - 25).toInt()
-            rightX = (mBezierControl1.x + 1).toInt()
-            mCurrentPageShadow = mFrontShadowDrawableVRL
+            var leftX: Int
+            var rightX: Int
+            var mCurrentPageShadow: GradientDrawable
+            if (mIsRtOrLb) {
+                leftX = mBezierControl1.x.toInt()
+                rightX = (mBezierControl1.x + 25).toInt()
+                mCurrentPageShadow = mFrontShadowDrawableVLR
+            } else {
+                leftX = (mBezierControl1.x - 25).toInt()
+                rightX = (mBezierControl1.x + 1).toInt()
+                mCurrentPageShadow = mFrontShadowDrawableVRL
+            }
+            val rotateDegrees = Math.toDegrees(
+                atan2(mTouchX - mBezierControl1.x, mBezierControl1.y - mTouchY).toDouble()
+            ).toFloat()
+            rotate(rotateDegrees, mBezierControl1.x, mBezierControl1.y)
+            mCurrentPageShadow.setBounds(
+                leftX, (mBezierControl1.y - mMaxLength).toInt(),
+                rightX, mBezierControl1.y.toInt()
+            )
+            mCurrentPageShadow.draw(canvas)
         }
-        var rotateDegrees = Math.toDegrees(
-            atan2(mTouchX - mBezierControl1.x, mBezierControl1.y - mTouchY).toDouble()
-        ).toFloat()
-        canvas.rotate(rotateDegrees, mBezierControl1.x, mBezierControl1.y)
-        mCurrentPageShadow.setBounds(
-            leftX, (mBezierControl1.y - mMaxLength).toInt(),
-            rightX, mBezierControl1.y.toInt()
-        )
-        mCurrentPageShadow.draw(canvas)
-        canvas.restore()
 
         mPath1.reset()
         mPath1.moveTo(x, y)
@@ -278,39 +279,42 @@ internal class LegadoPageCurl {
         mPath1.lineTo(mBezierControl2.x, mBezierControl2.y)
         mPath1.lineTo(mBezierStart2.x, mBezierStart2.y)
         mPath1.close()
-        canvas.save()
-        canvas.clipOutPath(mPath0)
-        canvas.clipPath(mPath1)
+        canvas.withSave {
+            clipOutPath(mPath0)
+            clipPath(mPath1)
 
-        if (mIsRtOrLb) {
-            leftX = mBezierControl2.y.toInt()
-            rightX = (mBezierControl2.y + 25).toInt()
-            mCurrentPageShadow = mFrontShadowDrawableHTB
-        } else {
-            leftX = (mBezierControl2.y - 25).toInt()
-            rightX = (mBezierControl2.y + 1).toInt()
-            mCurrentPageShadow = mFrontShadowDrawableHBT
+            val leftX: Int
+            val rightX: Int
+            val mCurrentPageShadow: GradientDrawable
+            if (mIsRtOrLb) {
+                leftX = mBezierControl2.y.toInt()
+                rightX = (mBezierControl2.y + 25).toInt()
+                mCurrentPageShadow = mFrontShadowDrawableHTB
+            } else {
+                leftX = (mBezierControl2.y - 25).toInt()
+                rightX = (mBezierControl2.y + 1).toInt()
+                mCurrentPageShadow = mFrontShadowDrawableHBT
+            }
+            val rotateDegrees = Math.toDegrees(
+                atan2(mBezierControl2.y - mTouchY, mBezierControl2.x - mTouchX).toDouble()
+            ).toFloat()
+            rotate(rotateDegrees, mBezierControl2.x, mBezierControl2.y)
+            val temp =
+                if (mBezierControl2.y < 0) (mBezierControl2.y - viewHeight).toDouble()
+                else mBezierControl2.y.toDouble()
+            val hmg = hypot(mBezierControl2.x.toDouble(), temp)
+            if (hmg > mMaxLength)
+                mCurrentPageShadow.setBounds(
+                    (mBezierControl2.x - 25 - hmg).toInt(), leftX,
+                    (mBezierControl2.x + mMaxLength - hmg).toInt(), rightX
+                )
+            else
+                mCurrentPageShadow.setBounds(
+                    (mBezierControl2.x - mMaxLength).toInt(), leftX,
+                    mBezierControl2.x.toInt(), rightX
+                )
+            mCurrentPageShadow.draw(canvas)
         }
-        rotateDegrees = Math.toDegrees(
-            atan2(mBezierControl2.y - mTouchY, mBezierControl2.x - mTouchX).toDouble()
-        ).toFloat()
-        canvas.rotate(rotateDegrees, mBezierControl2.x, mBezierControl2.y)
-        val temp =
-            if (mBezierControl2.y < 0) (mBezierControl2.y - viewHeight).toDouble()
-            else mBezierControl2.y.toDouble()
-        val hmg = hypot(mBezierControl2.x.toDouble(), temp)
-        if (hmg > mMaxLength)
-            mCurrentPageShadow.setBounds(
-                (mBezierControl2.x - 25 - hmg).toInt(), leftX,
-                (mBezierControl2.x + mMaxLength - hmg).toInt(), rightX
-            )
-        else
-            mCurrentPageShadow.setBounds(
-                (mBezierControl2.x - mMaxLength).toInt(), leftX,
-                mBezierControl2.x.toInt(), rightX
-            )
-        mCurrentPageShadow.draw(canvas)
-        canvas.restore()
     }
 
     //
@@ -344,17 +348,16 @@ internal class LegadoPageCurl {
             rightX = mBezierStart1.x.toInt()
             mBackShadowDrawable = mBackShadowDrawableRL
         }
-        canvas.save()
-        canvas.clipPath(mPath0)
-        canvas.clipPath(mPath1)
-        canvas.drawBitmap(bitmap, 0f, 0f, null)
-        canvas.rotate(mDegrees, mBezierStart1.x, mBezierStart1.y)
-        mBackShadowDrawable.setBounds(
-            leftX, mBezierStart1.y.toInt(),
-            rightX, (mMaxLength + mBezierStart1.y).toInt()
-        ) //左上及右下角的xy坐标值,构成一个矩形
-        mBackShadowDrawable.draw(canvas)
-        canvas.restore()
+        canvas.withClip(mPath0) {
+            clipPath(mPath1)
+            drawBitmap(bitmap, 0f, 0f, null)
+            rotate(mDegrees, mBezierStart1.x, mBezierStart1.y)
+            mBackShadowDrawable.setBounds(
+                leftX, mBezierStart1.y.toInt(),
+                rightX, (mMaxLength + mBezierStart1.y).toInt()
+            ) //左上及右下角的xy坐标值,构成一个矩形
+            mBackShadowDrawable.draw(canvas)
+        }
     }
 
     //
@@ -372,10 +375,10 @@ internal class LegadoPageCurl {
         mPath0.lineTo(mCornerX.toFloat(), mCornerY.toFloat())
         mPath0.close()
 
-        canvas.save()
-        canvas.clipOutPath(mPath0)
-        canvas.drawBitmap(bitmap, 0f, 0f, null)
-        canvas.restore()
+        canvas.withSave {
+            clipOutPath(mPath0)
+            drawBitmap(bitmap, 0f, 0f, null)
+        }
     }
 
     /**

@@ -181,7 +181,7 @@ class VideoPreferencesTest {
     private inner class TrackPlayer(groups: List<Tracks.Group>) {
         var tracks = Tracks(groups)
         var item: MediaItem? = null
-        var parameters = TrackSelectionParameters.Builder(context).build()
+        var parameters = TrackSelectionParameters.Builder().build()
         val player = Proxy.newProxyInstance(Player::class.java.classLoader, arrayOf(Player::class.java)) { _, method, args ->
             when (method.name) {
                 "getCurrentTracks" -> tracks

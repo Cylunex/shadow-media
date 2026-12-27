@@ -1,22 +1,23 @@
 package com.shadow.media.network
 
 import android.content.Context
+import androidx.core.content.edit
+import com.shadow.media.database.ShadowMediaDatabase
+import com.shadow.media.database.SyncOperationEntity
+import com.shadow.media.model.EmbySession
+import com.shadow.media.model.PlayMethod
+import com.shadow.media.model.PlaybackEvent
+import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.*
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
-import com.shadow.media.database.ShadowMediaDatabase
-import com.shadow.media.database.SyncOperationEntity
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
-import com.shadow.media.model.EmbySession
-import com.shadow.media.model.PlayMethod
-import com.shadow.media.model.PlaybackEvent
 
 class PersistentPlaybackOutbox(
     context: Context,
@@ -79,7 +80,10 @@ class PersistentPlaybackOutbox(
         val records = try { raw?.let { json.decodeFromString<List<PlaybackOutboxRecordDto>>(it) }.orEmpty() }
             catch (e: Exception) { throw IllegalStateException("旧播放同步队列无法读取，原数据已保留", e) }
         dao.importOnce("emby_preferences_v1", records.mapIndexed { index, record -> record.operation("legacy-emby-$index") })
-        if (raw != null) preferences.edit().putString("records_legacy_backup", raw).remove(KEY_RECORDS).commit()
+        if (raw != null) preferences.edit {
+            putString("records_legacy_backup", raw)
+            remove(KEY_RECORDS)
+        }
     }
 
     private fun accountScope(url: String, server: String, user: String) = "emby:" + listOf(url, server, user).joinToString("") { "${it.length}:$it" }

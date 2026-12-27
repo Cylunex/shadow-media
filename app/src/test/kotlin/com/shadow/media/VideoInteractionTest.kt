@@ -25,6 +25,22 @@ class VideoInteractionTest {
         assertFalse(pip.playing)
     }
 
+    @Test fun pipPublishesOnlyCurrentPlayerBoundsAndStateChanges() {
+        var updates = 0
+        val pip = PictureInPicturePlayback { updates++ }
+        val rect = androidx.compose.ui.unit.IntRect(3, 5, 203, 105)
+        pip.attach(first, true)
+        pip.updateBounds(first, rect)
+        pip.updateBounds(first, rect)
+        pip.update(first, true)
+        assertEquals(2, updates)
+        pip.attach(second, true)
+        pip.updateBounds(first, rect)
+        assertNull(pip.bounds)
+        pip.update(second, false)
+        assertEquals(4, updates)
+    }
+
     @Test fun dragPreviewsOnlyCommitOnceAndNeverTransferToAnotherItem() {
         val drag = VideoSeekDrag()
         drag.begin(first, 5000L, 60000L)

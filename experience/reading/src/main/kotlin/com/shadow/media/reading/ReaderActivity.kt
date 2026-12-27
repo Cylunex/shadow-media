@@ -24,7 +24,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -33,6 +33,15 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
+import com.shadow.media.database.LibraryAssetEntity
+import com.shadow.media.database.NovelPublicationEntity
+import com.shadow.media.database.NovelReadingStateEntity
+import com.shadow.media.library.LibraryRepository
+import com.shadow.media.library.NovelLocatorTracker
+import com.shadow.media.library.NovelPublicationMap
+import com.shadow.media.library.NovelRepository
+import com.shadow.media.library.ProgressWriter
+import com.shadow.media.library.novelObjects
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
@@ -47,15 +56,7 @@ import org.readium.r2.shared.publication.services.positions
 import org.readium.r2.shared.publication.services.search.SearchIterator
 import org.readium.r2.shared.publication.services.search.search
 import org.readium.r2.shared.util.getOrElse
-import com.shadow.media.database.LibraryAssetEntity
-import com.shadow.media.database.NovelPublicationEntity
-import com.shadow.media.database.NovelReadingStateEntity
-import com.shadow.media.library.LibraryRepository
-import com.shadow.media.library.NovelLocatorTracker
-import com.shadow.media.library.NovelPublicationMap
-import com.shadow.media.library.NovelRepository
-import com.shadow.media.library.ProgressWriter
-import com.shadow.media.library.novelObjects
+import timber.log.Timber
 
 class ReaderActivity : FragmentActivity() {
     private lateinit var library: LibraryRepository
@@ -91,8 +92,8 @@ class ReaderActivity : FragmentActivity() {
     private var novelBusy by mutableStateOf(false)
     private var novelMessage by mutableStateOf<String?>(null)
     private var novelContents by mutableStateOf<List<JSONObject>>(emptyList())
-    private var novelContentsOffset by mutableStateOf(0)
-    private var novelContentsTotal by mutableStateOf(0)
+    private var novelContentsOffset by mutableIntStateOf(0)
+    private var novelContentsTotal by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // The factory requires an asynchronously opened publication. Restore our versioned Locator,
@@ -149,7 +150,7 @@ class ReaderActivity : FragmentActivity() {
                 publication = pub
                 val preferences = readerOpeningStep(ReaderOpenStage.PREFERENCES) { prefs }
                 if (savedRevision == item.revision) {
-                    jumpHistory = NativeJumpHistory.restore(savedInstanceState?.getString("jump_history"))
+                    jumpHistory = NativeJumpHistory.restore(savedInstanceState.getString("jump_history"))
                     previewOrigin = savedPreview
                 }
                 supportFragmentManager.fragmentFactory = readerOpeningStep(ReaderOpenStage.NAVIGATOR) { engine.navigator(pub, initial, preferences, selectionActions(), object : EpubNavigatorFragment.Listener {
@@ -169,7 +170,8 @@ class ReaderActivity : FragmentActivity() {
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                android.util.Log.e("ShadowReader", "Reader opening failed${(e as? ReaderOpeningException)?.let { " at ${it.stage}" }.orEmpty()}", e)
+                Timber.tag("ShadowReader").e("Reader opening failed at %s (%s)",
+                    (e as? ReaderOpeningException)?.stage ?: "unknown", e.javaClass.simpleName)
                 error = e.message?.takeUnless { it in setOf("Failed requirement.", "Check failed.") } ?: "图书打开失败，请返回书架后重试"
             }
         }
@@ -480,7 +482,7 @@ class ReaderActivity : FragmentActivity() {
                 onDispose { accessibility.removeTouchExplorationStateChangeListener(listener) }
             }
             LaunchedEffect(touchExploration) { if (touchExploration) chromeVisible = true }
-            val menuMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.55f).dp
+            val menuMaxHeight = with(androidx.compose.ui.platform.LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() * 0.55f }
             val partialNovel = remember(novelPublication) { novelPublication?.let { !NovelPublicationMap(JSONObject(it.mappingJson)).complete } == true }
             val progressLabel = if (partialNovel) "当前下载内容" else "全书进度"
             DisposableEffect(searchIterator) { val iterator = searchIterator; onDispose { iterator?.close() } }
@@ -546,14 +548,14 @@ class ReaderActivity : FragmentActivity() {
                                 Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
                                     Text(when {
                                         !state?.conflictJson.isNullOrBlank() -> "进度冲突 · 本机位置已保留"
-                                        !state?.message.isNullOrBlank() -> state!!.message
+                                        !state?.message.isNullOrBlank() -> state.message
                                         state?.pending == true -> "本机已保存 · 等待同步"
                                         else -> "Novel · 已下载 ${map.chapters.size} 章${if (map.complete) "（完整目录包）" else "（章节窗口）"}"
                                     }, style = MaterialTheme.typography.bodySmall)
                                     novelMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
                                     if (novelBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
                                     if (!state?.conflictJson.isNullOrBlank()) {
-                                        val remote = runCatching { JSONObject(state!!.conflictJson).optJSONObject("current") }.getOrNull()
+                                        val remote = runCatching { JSONObject(state.conflictJson).optJSONObject("current") }.getOrNull()
                                         Text("另一设备：${map.chapter(remote?.optString("chapter_id").orEmpty())?.optString("title") ?: "其他章节"} · ${((remote?.optDouble("ratio", 0.0) ?: 0.0) * 100).toInt()}%", style = MaterialTheme.typography.bodySmall)
                                         Row {
                                             TextButton(enabled = !novelBusy, onClick = { lifecycleScope.launch {

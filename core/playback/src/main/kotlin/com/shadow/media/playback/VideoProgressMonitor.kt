@@ -15,39 +15,33 @@ internal class VideoProgressMonitor(
     private val enabled: () -> Boolean,
     private val onTimeout: () -> Unit,
 ) : Player.Listener {
-    private var budget = VideoProgressBudget()
+    private val budget = VideoProgressBudget()
     private var frame = false
-    private var seeking = false
 
     init {
         player.addListener(this)
         scope.launch {
             while (isActive) {
                 delay(1000)
-                val active = enabled() && player.playWhenReady && !seeking &&
+                val active = enabled() && player.playWhenReady &&
                     player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE &&
                     (player.playbackState == Player.STATE_BUFFERING || player.playbackState == Player.STATE_READY) &&
                     (player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) ||
-                        !frame && player.currentTracks.groups.isEmpty() && player.playbackState == Player.STATE_BUFFERING)
+                        player.currentTracks.groups.isEmpty() && player.playbackState == Player.STATE_BUFFERING)
                 if (budget.sample(SystemClock.elapsedRealtime(), player.currentPosition, active, frame)) onTimeout()
             }
         }
     }
 
     fun reset() {
-        budget = VideoProgressBudget()
+        budget.reset()
         frame = false
-        seeking = false
     }
 
     override fun onRenderedFirstFrame() { frame = true }
-    override fun onPlaybackStateChanged(playbackState: Int) {
-        if (playbackState == Player.STATE_READY) seeking = false
-    }
+
     override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-        if (reason == Player.DISCONTINUITY_REASON_SEEK && frame) {
-            seeking = player.playbackState != Player.STATE_READY
-            budget = VideoProgressBudget()
-        }
+        // A stalled seek may never reach READY. Give it a fresh timeout while it buffers.
+        if (reason == Player.DISCONTINUITY_REASON_SEEK) budget.reset()
     }
 }

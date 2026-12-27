@@ -190,37 +190,37 @@ class KeystoreIntegrationStore(
     private val preferences = context.getSharedPreferences("integration_connections", Context.MODE_PRIVATE)
 
     @Synchronized
-    override fun loadAll(): List<IntegrationConnection> = read().orEmpty().map(StoredIntegration::toModel)
+    override fun loadAll(): List<IntegrationConnection> = runCatching {
+        read().map(StoredIntegration::toModel)
+    }.getOrElse { emptyList() }
 
     @Synchronized
     override fun save(connection: IntegrationConnection) {
-        val rows = (read().orEmpty().filterNot { it.id == connection.id } + StoredIntegration.from(connection))
+        val rows = (read().filterNot { it.id == connection.id } + StoredIntegration.from(connection))
             .sortedBy(StoredIntegration::name)
         write(rows)
     }
 
     @Synchronized
-    override fun remove(connectionId: String) = write(read().orEmpty().filterNot { it.id == connectionId })
+    override fun remove(connectionId: String) = write(read().filterNot { it.id == connectionId })
 
-    private fun read(): List<StoredIntegration>? = runCatching {
-        val encoded = preferences.getString(KEY, null) ?: return null
+    // A locked or temporarily unavailable keystore must never erase the saved connections.
+    private fun read(): List<StoredIntegration> {
+        val encoded = preferences.getString(KEY, null) ?: return emptyList()
         val payload = Base64.decode(encoded, Base64.NO_WRAP)
         require(payload.size > IV_SIZE)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(TAG_BITS, payload.copyOfRange(0, IV_SIZE)))
-        json.decodeFromString<List<StoredIntegration>>(
+        return json.decodeFromString<List<StoredIntegration>>(
             cipher.doFinal(payload.copyOfRange(IV_SIZE, payload.size)).decodeToString()
         )
-    }.getOrElse {
-        preferences.edit().remove(KEY).commit()
-        null
     }
 
     private fun write(rows: List<StoredIntegration>) {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
         val payload = cipher.iv + cipher.doFinal(json.encodeToString(rows).encodeToByteArray())
-        check(preferences.edit().putString(KEY, Base64.encodeToString(payload, Base64.NO_WRAP)).commit())
+        check(preferences.commitChanges { putString(KEY, Base64.encodeToString(payload, Base64.NO_WRAP)) })
     }
 
     private fun secretKey(): SecretKey {

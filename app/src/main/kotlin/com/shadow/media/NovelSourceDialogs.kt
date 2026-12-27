@@ -13,6 +13,12 @@ import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 
+@Composable
+internal fun rememberNovelSheetState() = rememberBottomSheetState(
+    initialValue = SheetValue.Hidden,
+    enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+)
+
 internal class NovelTask(private val scope: CoroutineScope) {
     var busy by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
@@ -51,16 +57,42 @@ internal fun novelTags(value: String) = value.split(',', '，', '\n').map(String
 
 internal data class NovelIntakeAction(val read: Boolean = false, val chapterUrl: String? = null)
 
-@Composable internal fun NovelSourcePreviewSheet(repository: NovelRepository, connection: CatalogConnection, row: JSONObject,
-    bindingWork: JSONObject?, onDismiss: () -> Unit, onAuthor: (String) -> Unit, onWork: (String) -> Unit, onBound: () -> Unit,
-    features: NovelSourceFeatures? = null, automaticReceipt: JSONObject? = null, onRead: (NovelSourceOpening) -> Unit = {}) =
+@Composable
+internal fun NovelSourcePreviewSheet(
+    repository: NovelRepository,
+    connection: CatalogConnection,
+    row: JSONObject,
+    bindingWork: JSONObject?,
+    onDismiss: () -> Unit,
+    onAuthor: (String) -> Unit,
+    onWork: (String) -> Unit,
+    onBound: () -> Unit,
+    features: NovelSourceFeatures? = null,
+    onRead: (NovelSourceOpening) -> Unit = {},
+) {
     key(connection, novelResultKey(row), bindingWork?.novelId("id")) {
+        NovelSourcePreviewContent(repository, connection, row, bindingWork, onDismiss, onAuthor, onWork, onBound, features, onRead)
+    }
+}
+
+@Composable
+private fun NovelSourcePreviewContent(
+    repository: NovelRepository,
+    connection: CatalogConnection,
+    row: JSONObject,
+    bindingWork: JSONObject?,
+    onDismiss: () -> Unit,
+    onAuthor: (String) -> Unit,
+    onWork: (String) -> Unit,
+    onBound: () -> Unit,
+    features: NovelSourceFeatures?,
+    onRead: (NovelSourceOpening) -> Unit,
+) {
     val context = LocalContext.current
     val task = rememberNovelTask()
     var supported by remember(row) { mutableStateOf(features) }
     var preview by remember(row) { mutableStateOf<JSONObject?>(null) }
-    var receipt by remember(row) { mutableStateOf(automaticReceipt) }
-    LaunchedEffect(automaticReceipt) { if (receipt == null && automaticReceipt != null) receipt = automaticReceipt }
+    var receipt by remember(row) { mutableStateOf<JSONObject?>(null) }
     var version by remember(row) { mutableStateOf<String?>(null) }
     var chosenWork by remember(row, bindingWork) { mutableStateOf(bindingWork?.novelId("id")) }
     var candidates by remember(row) { mutableStateOf<List<JSONObject>>(emptyList()) }
@@ -167,7 +199,7 @@ internal data class NovelIntakeAction(val read: Boolean = false, val chapterUrl:
             dismissButton = { TextButton(onClick = { task.cancel(); checked = null }) { Text("暂不切换") } })
         return
     }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberNovelSheetState()) {
         LazyColumn(Modifier.fillMaxWidth().imePadding(), state = list, contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 Text(detail.optString("name"), style = MaterialTheme.typography.headlineSmall)
@@ -185,7 +217,7 @@ internal data class NovelIntakeAction(val read: Boolean = false, val chapterUrl:
                 if (trialRequired && trialUrl == null) Text("请先在目录中试读一章，再确认关联。")
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(enabled = !task.busy && receipt == null && canCollect && candidates.isEmpty(), onClick = { intake(NovelIntakeAction()) }) {
-                        Text(if (receipt != null) { if (automaticReceipt != null) "已自动关联" else "已收录" } else if (bindingWork != null) "关联当前作品" else "收录作品")
+                        Text(if (receipt != null) "已收录" else if (bindingWork != null) "关联当前作品" else "收录作品")
                     }
                     if (readable && (!trialRequired || supported?.chapterOpen == true)) TextButton(enabled = !task.busy && canCollect && candidates.isEmpty(), onClick = {
                         intake(NovelIntakeAction(read = true, chapterUrl = trialUrl.takeIf { bindingWork != null && supported?.chapterOpen == true }))
@@ -286,7 +318,7 @@ internal data class NovelIntakeAction(val read: Boolean = false, val chapterUrl:
         task.run { val result = repository.tools.catalog(connection, requested, start); data = result; offset = start }
     }
     LaunchedEffect(Unit) { load() }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberNovelSheetState()) {
         LazyColumn(Modifier.imePadding(), contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item {
                 Text("书源范围", style = MaterialTheme.typography.titleLarge)

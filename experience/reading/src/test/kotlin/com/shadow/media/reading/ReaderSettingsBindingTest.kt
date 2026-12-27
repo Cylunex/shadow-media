@@ -11,6 +11,22 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], manifest = Config.NONE)
 class ReaderSettingsBindingTest {
+    @Test fun bookOverridesFollowDefaultsAndDeviceOptionsStayGlobal() {
+        val context = RuntimeEnvironment.getApplication()
+        val defaults = ReaderSettingsStore(context.getSharedPreferences("shared-defaults", 0))
+        val preferences = context.getSharedPreferences("book-only", 0)
+        val book = ReaderSettingsStore(preferences, defaults)
+        val original = defaults.load()
+        book.save(original.copy(fontSize = 150f, inkDisplay = true, volumeToTurn = !original.volumeToTurn))
+        assertEquals(setOf("font"), preferences.all.keys)
+        assertTrue(defaults.load().inkDisplay)
+        assertEquals(!original.volumeToTurn, defaults.load().volumeToTurn)
+        book.save(defaults.load())
+        assertTrue(preferences.all.isEmpty())
+        defaults.save(original.copy(fontSize = 140f))
+        assertEquals(140f, book.load().fontSize, 0f)
+    }
+
     @Test fun sourceAndChapterChangesRetainEveryCurrentTypographySetting() {
         val context = RuntimeEnvironment.getApplication()
         val defaults = ReaderSettingsStore(context.getSharedPreferences("binding-defaults", 0))

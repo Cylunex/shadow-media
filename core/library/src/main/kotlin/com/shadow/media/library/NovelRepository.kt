@@ -1,18 +1,19 @@
 package com.shadow.media.library
 
 import android.content.Context
+import androidx.core.content.edit
 import androidx.room.withTransaction
 import androidx.work.*
-import java.security.MessageDigest
-import java.util.UUID
-import java.util.concurrent.TimeUnit
+import com.shadow.media.database.*
+import com.shadow.media.model.scopedContentId
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
-import com.shadow.media.database.*
-import com.shadow.media.model.scopedContentId
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 class NovelRepository(private val context: Context, private val library: LibraryRepository = LibraryRepository(context), api: NovelApi? = null,
     private val database: ShadowMediaDatabase = ShadowMediaDatabase.create(context), connectionLoader: (() -> List<CatalogConnection>)? = null) {
@@ -30,14 +31,14 @@ class NovelRepository(private val context: Context, private val library: Library
         // Reading cached text must never wait for a network round trip. The UI refreshes separately.
         if (scope == null || LibraryResources.offlineOnly || !refresh) return cached
         return live(connection(scope), listOf("reading-rules")).also {
-            rulesStore.edit().putString(key, it.toString()).apply()
+            rulesStore.edit { putString(key, it.toString()) }
         }
     }
     suspend fun saveTextRules(scope: String?, items: org.json.JSONArray, revision: Int): JSONObject {
         val body = JSONObject().put("items", items).put("expected_revision", revision)
         val result = if (scope == null) JSONObject().put("items", items).put("revision", revision + 1)
             else mutate(connection(scope), listOf("reading-rules"), "PUT", body)
-        rulesStore.edit().putString(scope ?: "local", result.toString()).apply()
+        rulesStore.edit { putString(scope ?: "local", result.toString()) }
         return result
     }
     suspend fun live(c: CatalogConnection, path: List<String>, query: List<Pair<String, String>> = emptyList()) = this.api.json(c, path, query)
@@ -165,9 +166,14 @@ class NovelRepository(private val context: Context, private val library: Library
         val current = NovelPublicationMap(JSONObject(publication.mappingJson))
         if (current.json.isNull("next_offset")) return null
         val offset = current.json.getInt("next_offset")
-        val cached = dao.publications(publication.scope).firstOrNull { it.workId == publication.workId && it.versionId == publication.versionId &&
-            JSONObject(it.mappingJson).optInt("offset") == offset && library.dao.asset(it.assetId)?.let { asset -> runCatching { library.localFile(asset).isFile }.getOrDefault(false) } == true }
-        if (cached != null) return NovelPublicationMap(JSONObject(cached.mappingJson)).chapters.first().getString("id")
+        for (window in dao.searchPackages(publication.scope, publication.workId, publication.versionId)) {
+            val json = runCatching { JSONObject(window.mappingJson) }.getOrNull() ?: continue
+            if (json.optInt("offset") != offset || !runCatching { library.localFile(window.asset).isFile }.getOrDefault(false)) continue
+            val mapping = runCatching { NovelPublicationMap(json) }.getOrNull() ?: continue
+            if (mapping.versionId == publication.versionId) {
+                return mapping.chapters.first().getString("id")
+            }
+        }
         var start = offset
         while (true) {
             val page = get(connection(publication.scope), listOf("works", publication.workId, "contents"), listOf("version_id" to publication.versionId, "offset" to start.toString(), "limit" to "100"))

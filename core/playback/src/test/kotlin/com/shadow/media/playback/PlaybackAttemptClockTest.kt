@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackAttemptClockTest {
+    @Test fun seekGrantsAFreshTimeoutEvenWhenBufferingNeverFinishes() {
+        val budget = VideoProgressBudget(startupMs = 15_000, stallMs = 20_000)
+        assertFalse(budget.sample(0, 0, true, true))
+        assertFalse(budget.sample(19_000, 0, true, true))
+        budget.reset()
+        assertFalse(budget.sample(20_000, 42_000, true, true))
+        assertFalse(budget.sample(39_999, 42_000, true, true))
+        assertTrue(budget.sample(40_000, 42_000, true, true))
+        assertFalse(budget.sample(41_000, 42_000, true, true))
+        budget.reset()
+        assertFalse(budget.sample(42_000, 0, true, false))
+        assertTrue(budget.sample(57_000, 0, true, false))
+    }
+
     @Test fun startupFreezesAcrossTwoMinutesOfPauseAndFiresOnlyOnce() {
         val budget = VideoProgressBudget(15_000, 20_000)
         assertFalse(budget.sample(0, 0, true, false))

@@ -1,17 +1,30 @@
 package com.shadow.media.reading
 
+import android.content.res.Configuration
+import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.util.TypedValue
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import com.shadow.media.reading.legado.LegadoPageCurl
 import java.io.File
+
+internal suspend fun paginateForTest(
+    content: NativeTextChapter,
+    width: Int,
+    height: Int,
+    settings: ReaderSettings = ReaderSettings(),
+) = NativeTextLayout.paginate(
+    content, width, height, settings, NativeTextMetrics.resolve(settings, Resources.getSystem().displayMetrics),
+)
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], manifest = Config.NONE)
@@ -70,7 +83,40 @@ class NativeTextLayoutTest {
         }
     }
     private fun chapter(body: String) = NativeTextChapter(NativeChapterRef("c0", "第一章 风起青萍", 0, "c0.xhtml"), body, "version1", 3)
-    private suspend fun layout(content: NativeTextChapter, settings: ReaderSettings = ReaderSettings(), w: Int = 432, h: Int = 900) = NativeTextLayout.paginate(content, w, h, settings, 1f, 1f)
+    private suspend fun layout(content: NativeTextChapter, settings: ReaderSettings = ReaderSettings(), w: Int = 432, h: Int = 900) =
+        paginateForTest(content, w, h, settings)
+
+    @Test fun paragraphIndentPreservesGlyphOffsetsAndBounds() = runBlocking {
+        val content = chapter("开头😀和段尾。\n第二段文字。")
+        for (justify in listOf(true, false)) {
+            val document = layout(content, ReaderSettings(indent = true, indentSize = 3, justify = justify))
+            val lines = document.pages.flatMap { it.lines }
+            assertTrue(lines.first().glyphs.first().x > 0f)
+            for (line in lines) {
+                assertEquals(content.text.substring(line.start, line.end), line.glyphs.joinToString("") { it.text })
+                assertTrue(line.glyphs.all { it.right > it.x })
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun largeSystemFontResolvesEachTextSizeBeforePagination() = runBlocking {
+        val config = Configuration().apply { fontScale = 2f }
+        val display = RuntimeEnvironment.getApplication().createConfigurationContext(config).resources.displayMetrics
+        val style = ReaderSettings(fontSize = 150f, titleScale = 1.5f)
+        val metrics = NativeTextMetrics.resolve(style, display)
+        fun pixels(sp: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, display)
+        assertEquals(pixels(30f), metrics.bodyPx, .01f)
+        assertEquals(pixels(45f), metrics.headingPx, .01f)
+        assertEquals(pixels(11f), metrics.furniturePx, .01f)
+        assertTrue(metrics.bodyPx > 30f * display.density)
+        val content = chapter("山林深处一盏灯。\n".repeat(40))
+        val document = NativeTextLayout.paginate(content, 432, 900, style, metrics)
+        assertTrue(document.pages.size > 1)
+        assertEquals(content.text.length, document.pages.last().end)
+    }
+
     @Test fun chinesePunctuationAndSupplementaryCharactersHaveCompleteNonOverlappingLines() = runBlocking {
         val text = ("“风起了。”他说：“去看看《山海经》吧！”𠀀😀春风又绿江南岸。\n".repeat(65))
         val content = chapter(text)

@@ -6,13 +6,15 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import re
 from pathlib import Path
 import xml.etree.ElementTree as ET
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-CACHE = Path.home() / '.gradle/caches/modules-2/files-2.1'
+GRADLE_HOME = Path(os.environ.get('GRADLE_USER_HOME') or Path.home() / '.gradle')
+CACHE = GRADLE_HOME / 'caches/modules-2/files-2.1'
 LOCK = ROOT / 'third_party/runtime-dependencies.json'
 NOTICE = ROOT / 'app/src/main/assets/open-source-notices.txt'
 

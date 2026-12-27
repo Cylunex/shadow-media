@@ -1,20 +1,22 @@
 package com.shadow.media
 
-import androidx.lifecycle.repeatOnLifecycle
 import android.app.Activity
-import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.ContextWrapper
 import android.net.Uri
-import android.util.Rational
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,28 +29,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.BookmarkAdd
-import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
@@ -57,10 +53,9 @@ import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Subtitles
-import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -72,7 +67,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -89,42 +83,37 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.ui.compose.material3.Player
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.isActive
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import com.shadow.media.model.MediaItem
+import com.shadow.media.model.EmbySession
 import com.shadow.media.model.MediaFilter
+import com.shadow.media.model.MediaItem
 import com.shadow.media.model.MediaLibrary
 import com.shadow.media.model.MediaSegment
 import com.shadow.media.model.MediaSort
-import com.shadow.media.model.SegmentType
-import com.shadow.media.model.EmbySession
 import com.shadow.media.model.PlaybackPlan
-import com.shadow.media.playback.PlaybackRuntime
+import com.shadow.media.model.SegmentType
 import com.shadow.media.playback.ExternalPlaybackRuntime
+import com.shadow.media.playback.PlaybackRuntime
 import com.shadow.media.ui.ContinueFeedCard
 import com.shadow.media.ui.EmbyArtwork
 import com.shadow.media.ui.EmptyStatePanel
@@ -133,9 +122,15 @@ import com.shadow.media.ui.LocalEmbyImageLoader
 import com.shadow.media.ui.MediaPosterCard
 import com.shadow.media.ui.PlayerTopBar
 import com.shadow.media.ui.ScreenHeader
-import com.shadow.media.ui.ShadowBackdrop
 import com.shadow.media.ui.ServerCard
+import com.shadow.media.ui.ShadowBackdrop
 import com.shadow.media.ui.rememberEmbyImageLoader
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import androidx.compose.foundation.lazy.grid.items as gridItems
 
 @Composable
 internal fun LegacyMediaRoot(
@@ -516,13 +511,12 @@ private fun LoginScreen(state: MainUiState, viewModel: MainViewModel) {
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        OutlinedTextField(
-                            value = state.password,
-                            onValueChange = viewModel::updatePassword,
-                            label = { Text("密码") },
+                        CredentialField(
+                            state = viewModel.password,
+                            onEdit = viewModel::onPasswordEdited,
+                            label = "密码",
                             leadingIcon = { Icon(Icons.Rounded.Lock, null) },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
+                            enabled = !state.isLoading,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -534,9 +528,11 @@ private fun LoginScreen(state: MainUiState, viewModel: MainViewModel) {
                             )
                         }
                         ErrorText(state.errorMessage)
+                        val needsPermission = !localNetworkGranted() && isLocalServer(state.serverUrl)
+                        if (needsPermission) LocalNetworkRequest()
                         Button(
                             onClick = viewModel::login,
-                            enabled = !state.isLoading,
+                            enabled = !state.isLoading && !needsPermission,
                             modifier = Modifier.fillMaxWidth().height(52.dp),
                         ) { Text("连接服务器") }
                     }
@@ -1305,7 +1301,7 @@ private fun PlaybackControls(
         )
         Text(item.episodeLabel(), color = Color.White.copy(alpha = 0.68f), maxLines = 1)
         androidx.compose.runtime.key(player, item.id) {
-            Slider(
+            MediaSlider(
                 value = positionMs.coerceIn(0L, durationMs.coerceAtLeast(0L)).toFloat(),
                 onValueChange = {
                     isScrubbing = true
@@ -1373,7 +1369,7 @@ private fun PlaybackControls(
                     enabled = durationMs > positionMs,
                 ) { Text("标记片尾起点") }
             }
-            TextButton(onClick = { context.enterShadowPictureInPicture() }) {
+            TextButton(onClick = { (context.findActivity() as? MainActivity)?.enterVideoPictureInPicture() }) {
                 Icon(Icons.Rounded.PictureInPictureAlt, null)
                 Spacer(Modifier.size(6.dp))
                 Text("画中画")
@@ -1523,15 +1519,6 @@ internal tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
-}
-
-private fun Context.enterShadowPictureInPicture() {
-    val activity = findActivity() ?: return
-    activity.enterPictureInPictureMode(
-        PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
-            .build()
-    )
 }
 
 private fun MediaFilter.label(): String = when (this) {

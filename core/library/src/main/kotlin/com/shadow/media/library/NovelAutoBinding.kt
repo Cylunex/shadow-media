@@ -6,25 +6,41 @@ import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import org.json.JSONArray
 
-/** Match identities, never fuzzy titles, aliases, missing authors or the user's search keyword. */
-fun sameNovelIdentity(work: JSONObject, source: JSONObject): Boolean {
-    fun normalized(value: String) = Normalizer.normalize(value, Normalizer.Form.NFKC)
-        .trim().replace(Regex("[\\s\\p{Z}]+"), " ").lowercase(Locale.ROOT)
-    val title = normalized(work.optString("title"))
-    fun authorKey(value: String) = normalized(value).replace(Regex("^作者\\s*[:：]\\s*"), "")
-    val author = authorKey(work.optString("author"))
-    val unknown = setOf("", "null", "未知", "未知作者", "作者未知", "作者待补全", "暂无", "佚名", "unknown", "anonymous", "无", "无作者", "待定", "待补全", "unknown author", "anon", "n/a", "none")
-    return !work.optBoolean("author_unknown") && title.any(Char::isLetterOrDigit) && title !in unknown && author.any(Char::isLetterOrDigit) && author !in unknown &&
-        title == normalized(source.optString("name")) && author == authorKey(novelSourceAuthor(source).orEmpty())
+private val sourceWhitespace = Regex("[\\s\\p{Z}]+")
+private val authorPrefix = Regex("^作者\\s*[:：]\\s*")
+private val unknownNames = setOf(
+    "", "null", "未知", "未知作者", "作者未知", "作者待补全", "暂无", "佚名", "unknown", "anonymous",
+    "无", "无作者", "待定", "待补全", "unknown author", "anon", "n/a", "none",
+)
+
+private fun normalized(value: String) = Normalizer.normalize(value, Normalizer.Form.NFKC)
+    .trim().replace(sourceWhitespace, " ").lowercase(Locale.ROOT)
+
+private fun authorKey(value: String) = normalized(value).replace(authorPrefix, "")
+
+/** Match only a known title and author. Normalize the work once per result list. */
+private class WorkIdentity(work: JSONObject) {
+    private val title = normalized(work.optString("title"))
+    private val author = authorKey(work.optString("author"))
+    private val known = !work.optBoolean("author_unknown") &&
+        title.any(Char::isLetterOrDigit) && title !in unknownNames &&
+        author.any(Char::isLetterOrDigit) && author !in unknownNames
+
+    fun matches(source: JSONObject) = known && title == normalized(source.optString("name")) &&
+        author == authorKey(novelSourceAuthor(source).orEmpty())
 }
+
+fun sameNovelIdentity(work: JSONObject, source: JSONObject): Boolean = WorkIdentity(work).matches(source)
 
 fun novelSourceIdentity(row: JSONObject): String = com.shadow.media.model.scopedContentId(row.optString("provider_id"), row.optString("bookUrl"))
 
 /** Stable ordering keeps streamed results usable; filtering never changes association rules. */
 fun novelWorkSourceResults(work: JSONObject?, rows: List<JSONObject>, matchingOnly: Boolean = false): List<JSONObject> {
     if (work == null) return if (matchingOnly) emptyList() else rows
-    return rows.filter { !matchingOnly || sameNovelIdentity(work, it) }
-        .sortedByDescending { sameNovelIdentity(work, it) }
+    val identity = WorkIdentity(work)
+    if (matchingOnly) return rows.filter(identity::matches)
+    val (exact, other) = rows.partition(identity::matches)
+    return exact + other
 }
 
 fun novelSourceNeedsRetry(source: JSONObject): Boolean = !source.optBoolean("ok") ||
@@ -46,6 +62,7 @@ suspend fun NovelSourceSearch.autoBindMatches(
     attempted: MutableSet<String>, onBound: (String, JSONObject) -> Unit, onFailure: (String, String) -> Unit,
 ) {
     val workId = work.novelId("id") ?: return
+    val identity = WorkIdentity(work)
     for (row in rows) {
         if (row.novelId("provider_id") == null || row.novelId("bookUrl") == null) continue
         val key = novelSourceIdentity(row)
@@ -60,7 +77,7 @@ suspend fun NovelSourceSearch.autoBindMatches(
             catch (e: Exception) { onFailure(key, e.message ?: "无法确认关联结果") }
             continue
         }
-        if (!sameNovelIdentity(work, row)) continue
+        if (!identity.matches(row)) continue
         if (!features.intakeReuse && !readableNovelSource(row)) continue
         if (!attempted.add(key)) continue
         try { onBound(key, collect(connection, row, workId, features = features)) }

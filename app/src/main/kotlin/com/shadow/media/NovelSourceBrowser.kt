@@ -1,10 +1,7 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 package com.shadow.media
 
-import androidx.core.content.edit
-
 import android.content.Intent
-import androidx.core.net.toUri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -13,6 +10,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import com.shadow.media.library.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collect
@@ -23,9 +22,6 @@ private data class DiscoveryPageRequest(val provider: JSONObject, val entry: JSO
 
 /** Kept by the connection screen, so opening a work never discards the current search session. */
 internal class NovelBrowserState(initial: String = "", val ranking: NovelRankingEntry? = null) {
-    var autoReceipts by mutableStateOf<Map<String, JSONObject>>(emptyMap())
-    var autoFailures by mutableStateOf<Map<String, String>>(emptyMap())
-    var autoRetry by mutableIntStateOf(0)
     var matchingOnly by mutableStateOf(false)
     var searchRequest by mutableIntStateOf(0)
     var pendingSearch = false
@@ -58,8 +54,16 @@ internal class NovelBrowserState(initial: String = "", val ranking: NovelRanking
         val updates = result.novelObjects("sources")
         val returnedIds = updates.mapTo(HashSet()) { it.optString("provider_id") }
         val items = result.novelObjects("items")
-        rows = (baseRows + items).associateBy(::novelResultKey).values.toList()
-            .sortedByDescending { row -> searchOptions.precise && listOf("name", "author", "kind").any { SearchText.fold(row.optString(it)).equals(SearchText.fold(submitted), true) } }
+        val merged = baseRows.associateByTo(linkedMapOf(), ::novelResultKey)
+        items.associateByTo(merged, ::novelResultKey)
+        rows = if (searchOptions.precise && submitted.isNotBlank()) {
+            val term = SearchText.fold(submitted.trim())
+            val fields = listOf("name", "author", "kind")
+            val (exact, other) = merged.values.partition { row ->
+                fields.any { SearchText.fold(row.optString(it)).equals(term, ignoreCase = true) }
+            }
+            exact + other
+        } else merged.values.toList()
         sources = baseSources.filterNot { it.optString("provider_id") in returnedIds } + updates
         val unfinished = jobIds.filterNot { it in returnedIds }
         pendingIds = if (searchJobState == "succeeded") emptyList() else unfinished
@@ -181,7 +185,6 @@ internal class NovelBrowserState(initial: String = "", val ranking: NovelRanking
                 state.submitted = state.keyword.trim().take(200)
                 state.rows = emptyList(); state.sources = emptyList(); state.detail = null; state.truncated = false
                 choices(); state.searchChoices = state.choices
-                if (state.features?.autoBind == true) state.autoReceipts = emptyMap()
                 state.searchOptions = NovelSearchOptions(state.precise, state.filter.groups,
                     mode = state.mode.takeIf { state.features?.searchModes == true },
                     previewOnly = bindingWork != null && state.features?.previewSearch == true)
@@ -454,7 +457,7 @@ internal class NovelBrowserState(initial: String = "", val ranking: NovelRanking
             state.keyword = it
             if (state.explore) { searchAfterChoices = true; state.selectMode(false) } else search()
         }
-    }, onWork = onWork, onBound = onBound, features = state.features, automaticReceipt = null, onRead = { state.detail = null; onRead(it) }) }
+    }, onWork = onWork, onBound = onBound, features = state.features, onRead = { state.detail = null; onRead(it) }) }
 }
 
 private fun discoveryEntryMatches(provider: JSONObject, entry: JSONObject, query: NovelDiscoveryQuery, kind: String): Boolean =

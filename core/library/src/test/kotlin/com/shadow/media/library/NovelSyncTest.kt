@@ -28,7 +28,7 @@ class NovelSyncTest {
         val root = System.getenv("NOVEL_VALIDATION_URL").orEmpty()
         assumeTrue("Set NOVEL_VALIDATION_URL to an isolated server", root.isNotBlank())
         val c = CatalogConnection(name = "validation", kind = CatalogKind.OPDS, url = root, allowHttp = true)
-        val repo = NovelRepository(RuntimeEnvironment.getApplication())
+        val repo = NovelRepository(RuntimeEnvironment.getApplication(), connectionLoader = { listOf(c) })
         suspend fun page(query: NovelPersonalQuery) = repo.live(c, query.path, query.parameters(0)).also {
             assertTrue(query.pageTotal(it) >= 0)
         }

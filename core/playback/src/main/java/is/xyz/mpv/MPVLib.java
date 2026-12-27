@@ -2,7 +2,6 @@ package is.xyz.mpv;
 
 import android.content.Context;
 import android.content.pm.FeatureInfo;
-import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import android.graphics.Bitmap;
@@ -12,21 +11,17 @@ import android.util.Log;
 import android.view.Surface;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 public final class MPVLib {
 
     private static final String TAG = "mpv";
     private static final String ASSET_ROOT = "mpv-libs";
-    private static final String BUNDLE_MARKER = ".bundle-last-update";
     private static final String[] LOAD_ORDER = {
             "c++_shared",
             "mvutil",
@@ -64,21 +59,10 @@ public final class MPVLib {
             Context app = context.getApplicationContext();
             String abi = chooseAbi(app.getAssets());
             if (abi == null) throw new UnsatisfiedLinkError("No bundled MPV native libraries for " + String.join(",", Build.SUPPORTED_ABIS));
-            File root = app.getDir("mpv-libs", Context.MODE_PRIVATE);
-            File dir = new File(root, abi);
-            if (!dir.exists() && !dir.mkdirs()) throw new IOException("Unable to create " + dir);
-            File marker = new File(root, BUNDLE_MARKER);
-            String bundleId = getBundleId(app, abi);
-            boolean refreshBundle = !bundleId.equals(readMarker(marker));
-            for (String lib : LOAD_ORDER) copyLibrary(app.getAssets(), abi, lib, dir, refreshBundle);
-            for (String lib : LOAD_ORDER) System.load(new File(dir, System.mapLibraryName(lib)).getAbsolutePath());
+            File root = app.getDir(ASSET_ROOT, Context.MODE_PRIVATE);
+            loadVerifiedLibraries(app.getAssets(), root, abi);
             loadedAbi = abi;
             loaded = true;
-            try {
-                writeMarker(marker, bundleId);
-            } catch (IOException e) {
-                Log.w(TAG, "Unable to update bundled MPV native marker", e);
-            }
             return true;
         } catch (Throwable e) {
             loadError = e;
@@ -143,10 +127,11 @@ public final class MPVLib {
     }
 
     private static String chooseAbi(AssetManager assets) {
-        for (String abi : Build.SUPPORTED_ABIS) {
+        String[] supported = android.os.Process.is64Bit() ? Build.SUPPORTED_64_BIT_ABIS : Build.SUPPORTED_32_BIT_ABIS;
+        for (String abi : supported) {
             if (assetExists(assets, abi, "mpv")) return abi;
         }
-        return assetExists(assets, "armeabi-v7a", "mpv") ? "armeabi-v7a" : null;
+        return null;
     }
 
     private static boolean assetExists(AssetManager assets, String abi, String lib) {
@@ -157,46 +142,23 @@ public final class MPVLib {
         }
     }
 
-    private static String getBundleId(Context app, String abi) throws IOException {
-        try {
-            PackageInfo info = app.getPackageManager().getPackageInfo(app.getPackageName(), 0);
-            return info.lastUpdateTime + ":" + abi;
-        } catch (PackageManager.NameNotFoundException e) {
-            throw new IOException("Unable to read app update time", e);
+    // Android's package loader cannot load optional ARM assets on all supported ABIs.
+    // Verify every private, read-only file against the APK before loading any dependency.
+    @android.annotation.SuppressLint("UnsafeDynamicallyLoadedCode")
+    private static void loadVerifiedLibraries(AssetManager assets, File root, String abi) throws IOException {
+        File dir = new File(root, abi);
+        if (java.nio.file.Files.isSymbolicLink(root.toPath()) || java.nio.file.Files.isSymbolicLink(dir.toPath())) {
+            throw new IOException("Invalid MPV cache directory");
         }
-    }
-
-    private static String readMarker(File marker) {
-        if (!marker.isFile()) return "";
-        try (InputStream in = new FileInputStream(marker); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-            byte[] buffer = new byte[128];
-            int read;
-            while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
-            return out.toString(StandardCharsets.UTF_8.name());
-        } catch (IOException e) {
-            Log.w(TAG, "Unable to read bundled MPV native marker", e);
-            return "";
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Unable to create " + dir);
+        Map<String, String> digests = BundledNativeLibrary.checksums(assets.open(ASSET_ROOT + "/SHA256SUMS"));
+        for (String lib : LOAD_ORDER) {
+            String path = assetPath(abi, lib);
+            File target = new File(dir, System.mapLibraryName(lib));
+            BundledNativeLibrary.prepare(target, digests.get("core/playback/src/main/assets/" + path),
+                    () -> assets.open(path, AssetManager.ACCESS_STREAMING));
         }
-    }
-
-    private static void writeMarker(File marker, String bundleId) throws IOException {
-        try (FileOutputStream out = new FileOutputStream(marker)) {
-            out.write(bundleId.getBytes(StandardCharsets.UTF_8));
-            out.getFD().sync();
-        }
-    }
-
-    private static void copyLibrary(AssetManager assets, String abi, String lib, File dir, boolean force) throws IOException {
-        File outFile = new File(dir, System.mapLibraryName(lib));
-        try (InputStream in = assets.open(assetPath(abi, lib), AssetManager.ACCESS_STREAMING)) {
-            long size = in.available();
-            if (!force && outFile.length() == size && size > 0) return;
-            try (OutputStream out = new FileOutputStream(outFile)) {
-                byte[] buffer = new byte[64 * 1024];
-                int read;
-                while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
-            }
-        }
+        for (String lib : LOAD_ORDER) System.load(new File(dir, System.mapLibraryName(lib)).getAbsolutePath());
     }
 
     private static String assetPath(String abi, String lib) {
@@ -205,18 +167,35 @@ public final class MPVLib {
 
     private static boolean hasBundledFeature(AssetManager assets, String abi, String feature) throws IOException {
         try (InputStream in = assets.open(assetPath(abi, "mpv"), AssetManager.ACCESS_STREAMING)) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buffer = new byte[64 * 1024];
-            int read;
-            while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
-            String text = out.toString(StandardCharsets.ISO_8859_1.name());
-            int start = text.indexOf("List of enabled features:");
-            if (start < 0) return false;
-            int end = text.indexOf('\0', start);
-            String features = text.substring(start, end > start ? end : Math.min(text.length(), start + 2048));
-            for (String token : features.split("\\s+")) if (feature.equals(token)) return true;
-            return false;
+            return hasFeature(in, feature);
         }
+    }
+
+    // Search incrementally instead of duplicating the entire MPV binary as a String.
+    static boolean hasFeature(InputStream in, String feature) throws IOException {
+        String prefix = "List of enabled features:";
+        byte[] buffer = new byte[64 * 1024];
+        String tail = "";
+        int count;
+        while ((count = in.read(buffer)) != -1) {
+            String text = tail + new String(buffer, 0, count, StandardCharsets.ISO_8859_1);
+            int start = text.indexOf(prefix);
+            if (start >= 0) {
+                int end = text.indexOf('\0', start);
+                if (end >= 0 || text.length() - start >= 4096) {
+                    tail = text.substring(start, end >= 0 ? end : start + 4096);
+                    break;
+                }
+                tail = text.substring(start);
+            } else {
+                tail = text.substring(Math.max(0, text.length() - prefix.length() + 1));
+            }
+        }
+        if (!tail.startsWith(prefix)) return false;
+        for (String token : tail.substring(prefix.length()).split("\\s+")) {
+            if (feature.equals(token)) return true;
+        }
+        return false;
     }
 
     public static native void create(Context appctx);

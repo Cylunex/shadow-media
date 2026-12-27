@@ -153,12 +153,17 @@ internal fun ColumnScope.ReaderPreferencesPanel(value: ReaderSettings, update: (
 }
 
 @Composable private fun ReaderSlider(label: String, suffix: String, value: Float, range: ClosedFloatingPointRange<Float>, change: (Float) -> Unit) {
-    var pending by remember(value) { mutableFloatStateOf(value) }
+    val slider = remember(value, range) { SliderState(value, trackRange = range) }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Text(label, style = MaterialTheme.typography.bodyMedium)
-        Text(if (pending != value) "%.2f".format(pending) else suffix, style = MaterialTheme.typography.bodySmall)
+        Text(if (slider.value != value) "%.2f".format(slider.value) else suffix, style = MaterialTheme.typography.bodySmall)
     }
-    Slider(modifier = Modifier.semantics { contentDescription = label }, value = pending, onValueChange = { pending = it }, onValueChangeFinished = { change(pending) }, valueRange = range)
+    Slider(
+        state = slider,
+        onValueChange = { slider.value = it },
+        onValueChangeFinished = { change(slider.value) },
+        modifier = Modifier.semantics { contentDescription = label },
+    )
 }
 
 @Composable private fun ReaderSwitch(label: String, checked: Boolean, change: (Boolean) -> Unit) {
@@ -168,12 +173,22 @@ internal fun ColumnScope.ReaderPreferencesPanel(value: ReaderSettings, update: (
     }
 }
 
-@Composable internal fun ReaderProgressControl(progress: Float, enabled: Boolean, label: String, compact: Boolean = false, modifier: Modifier = Modifier, seek: (Float) -> Unit) {
-    var dragging by remember { mutableStateOf(false) }
-    var pending by remember { mutableFloatStateOf(progress) }
+@Composable internal fun ReaderProgressControl(progress: Float, enabled: Boolean, label: String, modifier: Modifier = Modifier, compact: Boolean = false, seek: (Float) -> Unit) {
+    var pending by remember(enabled, label) { mutableStateOf<Float?>(null) }
+    val slider = remember { SliderState() }
+    slider.value = pending ?: progress
     Column(modifier.fillMaxWidth().padding(horizontal = if (compact) 0.dp else 20.dp)) {
-        if (!compact) Text("$label ${((if (dragging) pending else progress) * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium)
-        Slider(value = if (dragging) pending else progress, onValueChange = { dragging = true; pending = it },
-            onValueChangeFinished = { seek(pending); dragging = false }, enabled = enabled, modifier = Modifier.semantics { contentDescription = "${label}进度" })
+        if (!compact) Text("$label ${(slider.value * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium)
+        Slider(
+            state = slider,
+            onValueChange = { pending = it },
+            onValueChangeFinished = {
+                val target = pending
+                pending = null
+                if (enabled && target != null) seek(target)
+            },
+            enabled = enabled,
+            modifier = Modifier.semantics { contentDescription = "${label}进度" },
+        )
     }
 }

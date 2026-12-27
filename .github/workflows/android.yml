@@ -26,7 +26,7 @@ jobs:
           java-version: "17"
           cache: gradle
       - uses: android-actions/setup-android@v3
-      - run: yes | sdkmanager "platforms;android-36" "build-tools;35.0.0"
+      - run: yes | sdkmanager "platforms;android-37.1" "build-tools;36.0.0"
       - uses: gradle/actions/setup-gradle@v4
       - name: Test, lint and compile acceptance sources
         run: >-

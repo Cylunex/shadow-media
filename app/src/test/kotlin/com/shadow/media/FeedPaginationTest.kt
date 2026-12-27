@@ -7,6 +7,18 @@ import org.junit.Test
 import java.io.IOException
 
 class FeedPaginationTest {
+    @Test fun feedReturnsToItsActualEntryPointWithoutInventingAnEmptyWall() {
+        val library = MediaLibrary("library", "影视", null)
+        for (origin in listOf(Screen.LIBRARIES, Screen.ITEMS)) {
+            val before = MainUiState(screen = origin, wallItems = if (origin == Screen.ITEMS) listOf(video(1)) else emptyList())
+            val loading = before.startingFeed(library, FeedFilter())
+            assertEquals(origin, loading.screen)
+            assertEquals(origin, loading.playerReturnScreen)
+            assertEquals(before.wallItems, loading.wallItems)
+            assertTrue(loading.feedMode && loading.isLoading)
+        }
+    }
+
     private fun video(index: Int) = MediaItem(index.toString(), "第 $index 集", "Episode", "剧集", 1, index,
         null, 0L, played = false, favorite = true)
 

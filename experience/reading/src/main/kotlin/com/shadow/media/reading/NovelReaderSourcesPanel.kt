@@ -24,9 +24,6 @@ internal class NovelReaderSourceState {
     var contentsHolder: SaveableStateHolder? = null
     val contentsPages = mutableMapOf<String, MutableMap<Pair<NovelContentsQuery, String?>, JSONObject>>()
     val catalogs = mutableMapOf<Pair<String, String>, NovelReaderSourceCatalog>()
-    var autoReceipts by mutableStateOf<Map<String, JSONObject>>(emptyMap())
-    var autoFailures by mutableStateOf<Map<String, String>>(emptyMap())
-    var autoRetry by mutableIntStateOf(0)
     var matchingOnly by mutableStateOf(false)
     var filter by mutableStateOf(NovelSourceFilter(enabled = "true", capability = "search"))
     var scopeLoaded = false
@@ -86,18 +83,23 @@ internal fun ColumnScope.NovelReaderSourcesPanel(repository: NovelRepository, pu
     var locateRetry by remember { mutableIntStateOf(0) }
     val online = c != null && !LibraryResources.offlineOnly
     suspend fun load() {
-        val cached = repository.dao.publications(publication.scope).filter { it.workId == publication.workId }.distinctBy { it.versionId }
-            .map { JSONObject().put("id", it.versionId).put("label", "已下载来源 · ${it.versionId.take(8)}").put("cached", true) }
+        val cachedIds = repository.dao.cachedVersionIds(publication.scope, publication.workId).toSet()
+        val cached = cachedIds.map { id ->
+            JSONObject().put("id", id).put("label", "已下载来源 · ${id.take(8)}").put("cached", true)
+        }
         if (catalog.versions.isEmpty()) catalog.versions = cached
-        if (online && c != null) {
+        if (online) {
             val detail = repository.get(c, listOf("works", publication.workId))
+            val remoteIds = mutableSetOf<String>()
             val remote = (detail.novelObjects("versions") + detail.novelObjects("previous_cached_versions"))
-                .filter { it.novelId("id") != null }.map { version ->
-                if (cached.any { it.getString("id") == version.getString("id") }) JSONObject(version.toString()).put("cached", true) else version
-            }
+                .mapNotNull { version ->
+                    val id = version.novelId("id") ?: return@mapNotNull null
+                    if (!remoteIds.add(id)) return@mapNotNull null
+                    if (id in cachedIds) JSONObject(version.toString()).put("cached", true) else version
+                }
             // Keep the previous successful directory visible throughout the request.
             catalog.work = detail
-            catalog.versions = remote + cached.filterNot { local -> remote.any { it.getString("id") == local.getString("id") } }
+            catalog.versions = remote + cached.filterNot { it.getString("id") in remoteIds }
         }
     }
     fun execute(block: suspend () -> Unit) {
@@ -163,7 +165,7 @@ internal fun ColumnScope.NovelReaderSourcesPanel(repository: NovelRepository, pu
             onJob = {
                 state.submitted = keyword
                 state.searchOptions = options; state.searchCandidates = candidates
-                if (fresh) { state.submittedScope = scopeLabel; state.autoReceipts = emptyMap() }
+                if (fresh) state.submittedScope = scopeLabel
                 if (fresh) state.previousResult = state.result
                 state.searchBase = base; state.result = base
                 state.jobId = it; state.jobState = "queued"
@@ -201,7 +203,7 @@ internal fun ColumnScope.NovelReaderSourcesPanel(repository: NovelRepository, pu
         if (version == publication.versionId || currentTitle.isBlank()) return@LaunchedEffect
         locating = online
         try {
-            if (online && c != null) {
+            if (online) {
                 recommendation = repository.get(c, listOf("works", publication.workId, "open"), listOf("version_id" to version, "compact" to "true"))
             }
         } catch (e: CancellationException) { throw e }

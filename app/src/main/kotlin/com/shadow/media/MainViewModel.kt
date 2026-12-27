@@ -1,5 +1,9 @@
 package com.shadow.media
 
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -84,10 +88,10 @@ data class MainUiState(
     val screen: Screen = Screen.LOGIN,
     val serverUrl: String = "",
     val userName: String = "",
-    val password: String = "",
     val allowInsecureHttp: Boolean = false,
     val savedSessions: List<EmbySession> = emptyList(),
     val session: EmbySession? = null,
+    val waitingForLan: Boolean = false,
     val libraries: List<MediaLibrary> = emptyList(),
     val homeSections: List<MediaSection> = emptyList(),
     val lastFeedLibraryId: String? = null,
@@ -231,7 +235,10 @@ class MainViewModel(
     private val discoverSharedMdc: suspend (Boolean) -> List<String> = { emptyList() },
     private val sharedMdcToken: (suspend (com.shadow.media.library.CatalogConnection, String?) -> String)? = null,
     private val forgetCalendar: (String) -> Unit = {},
+    private val needsLanPermission: (String) -> Boolean = { false },
 ) : ViewModel() {
+    internal var password by mutableStateOf(TextFieldState())
+        private set
     private val mutableState = MutableStateFlow(MainUiState())
     internal val networkStorage = NetworkStorageController(viewModelScope, networkStorageRepository, networkStorageStore,
         providersChanged = { syncProviders() }, reportError = { message -> update { copy(errorMessage = message) } })
@@ -258,7 +265,7 @@ class MainViewModel(
     internal val mdcRevision = mdcChanges.asStateFlow()
     private var contentRequest: Job? = null
     private var unifiedPageRequest = 0L
-    private var favoriteObservation: Job? = null
+    private var sessionWork: Job? = null
     private val wallPagination = WallPagination()
     private var feedPagination: FeedPagination? = null
     private var feedAppend: Job? = null
@@ -286,21 +293,21 @@ class MainViewModel(
         viewModelScope.launch { playbackNetwork.collect(resolutionRecovery::setNetworkAvailable) }
         viewModelScope.launch { resolutionRecovery.state.collect { value -> update { copy(playbackResolutionRecovery = value) } } }
         viewModelScope.launch {
-        prepareAccounts()
-        val saved = sessionStore.loadAll()
-        val active = sessionStore.load()
-        if (active != null) restoreSession(active, saved) else {
-            resetSessionState(MainUiState(
-                screen = Screen.HOME,
-                savedSessions = saved,
-            ))
-        }
-        syncProviders()
-        sharedMdcAccounts.collectLatest { accounts ->
-            // Remove signed-out services immediately, even if a different account is offline.
-            syncMdcProviders(knownMdcConnections())
-            if (accounts.isNotEmpty() && !com.shadow.media.model.NetworkPolicy.offlineOnly) discoverMdcConnections()
-        }
+            prepareAccounts()
+            val saved = sessionStore.loadAll()
+            val active = sessionStore.load()
+            if (active != null) restoreSession(active, saved) else {
+                resetSessionState(MainUiState(
+                    screen = Screen.HOME,
+                    savedSessions = saved,
+                ))
+            }
+            syncProviders()
+            sharedMdcAccounts.collectLatest { accounts ->
+                // Remove signed-out services immediately, even if a different account is offline.
+                syncMdcProviders(knownMdcConnections())
+                if (accounts.isNotEmpty() && !com.shadow.media.model.NetworkPolicy.offlineOnly) discoverMdcConnections()
+            }
         }
         viewModelScope.launch {
             handoffInbox.intents.collect { uri ->
@@ -308,25 +315,24 @@ class MainViewModel(
                 syncProviders()
                 cancelContentRequests()
                 contentRequest = viewModelScope.launch {
-                update {
-                    copy(
-                        screen = Screen.PROVIDER_DETAIL,
-                        selectedUnifiedDetail = null,
-                        handoffDetailKey = null,
-                        providerDetailBackStack = emptyList(),
-                        providerDetailReturnScreen = Screen.HOME,
-                        isLoading = true,
-                        errorMessage = null,
-                    )
-                }
-                runCatching {
-                    val key = if (handoff.accountScopedMdc) resolveMdcHandoff(handoff.key) else handoff.key
-                    val provider = requireNotNull(providerRegistry.provider(key.providerId)) {
-                        "接力链接对应的内容服务在这台设备上不可用"
+                    update {
+                        copy(
+                            screen = Screen.PROVIDER_DETAIL,
+                            selectedUnifiedDetail = null,
+                            handoffDetailKey = null,
+                            providerDetailBackStack = emptyList(),
+                            providerDetailReturnScreen = Screen.HOME,
+                            isLoading = true,
+                            errorMessage = null,
+                        )
                     }
-                    provider.detail(key)
-                }
-                    .onSuccess { detail ->
+                    runCatching {
+                        val key = if (handoff.accountScopedMdc) resolveMdcHandoff(handoff.key) else handoff.key
+                        val provider = requireNotNull(providerRegistry.provider(key.providerId)) {
+                            "接力链接对应的内容服务在这台设备上不可用"
+                        }
+                        provider.detail(key)
+                    }.onSuccess { detail ->
                         ensureActive()
                         update {
                             copy(
@@ -337,8 +343,7 @@ class MainViewModel(
                                 isLoading = false,
                             )
                         }
-                    }
-                    .onFailure { ensureActive(); showError(it) }
+                    }.onFailure { ensureActive(); showError(it) }
                 }
             }
         }
@@ -346,7 +351,7 @@ class MainViewModel(
 
     fun updateServerUrl(value: String) = update { copy(serverUrl = value, errorMessage = null) }
     fun updateUserName(value: String) = update { copy(userName = value, errorMessage = null) }
-    fun updatePassword(value: String) = update { copy(password = value, errorMessage = null) }
+    fun onPasswordEdited() = update { copy(errorMessage = null) }
     fun updateAllowInsecure(value: Boolean) = update { copy(allowInsecureHttp = value, errorMessage = null) }
 
     fun showServers() {
@@ -400,46 +405,20 @@ class MainViewModel(
     fun login() {
         val snapshot = state.value
         if (snapshot.isLoading) return
+        val request = LoginRequest(
+            serverUrl = snapshot.serverUrl,
+            userName = snapshot.userName,
+            password = password.text.toString(),
+            allowInsecureHttp = snapshot.allowInsecureHttp,
+        )
         contentRequest?.cancel()
         contentRequest = viewModelScope.launch {
             update { copy(isLoading = true, errorMessage = null) }
-            runCatching {
-                repository.login(
-                    LoginRequest(
-                        serverUrl = snapshot.serverUrl,
-                        userName = snapshot.userName,
-                        password = snapshot.password,
-                        allowInsecureHttp = snapshot.allowInsecureHttp,
-                    )
-                )
-            }.onSuccess { session ->
+            runCatching { repository.login(request) }.onSuccess { session ->
                 ensureActive()
                 sessionStore.save(session)
-                resetSessionState(MainUiState(
-                    session = session,
-                    savedSessions = sessionStore.loadAll(),
-                    serverUrl = session.serverUrl,
-                    userName = session.userName,
-                    screen = Screen.HOME,
-                    isLoading = true,
-                ))
+                openSession(session, sessionStore.loadAll())
                 syncProviders()
-                viewModelScope.launch {
-                    try { playbackOutbox.flush(session) }
-                    catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { if (state.value.session == session) showError(e) }
-                }
-                favoriteObservation?.cancel()
-        favoriteObservation = viewModelScope.launch {
-            repository.favoriteStates(session).collect { favorites ->
-                if (state.value.session != session) return@collect
-                fun MediaItem.localFavorite() = favorites[id]?.let { copy(favorite = it) } ?: this
-                update { copy(items = items.map { it.localFavorite() }, wallItems = wallItems.map { it.localFavorite() },
-                    detailEpisodes = detailEpisodes.map { it.localFavorite() }, selectedSeries = selectedSeries?.localFavorite(),
-                    homeSections = homeSections.map { section -> section.copy(items = section.items.map { it.localFavorite() }.let { values -> if (section.kind == MediaSectionKind.FAVORITES) values.filter { it.favorite } else values }) }) }
-            }
-        }
-        viewModelScope.launch { loadLibraries(session) }
             }.onFailure { ensureActive(); showError(it) }
         }
     }
@@ -608,20 +587,7 @@ class MainViewModel(
         check(sessionStore.select(session)) { "此 Emby 账号已移除，请重新连接" }
         playbackRequest?.cancel()
         deleteRequest?.cancel()
-        update {
-            copy(
-                session = session,
-                serverUrl = session.serverUrl,
-                userName = session.userName,
-                allowInsecureHttp = session.allowInsecureHttp,
-                libraries = if (this.session == session) libraries else emptyList(),
-                homeSections = if (this.session == session) homeSections else emptyList(),
-                selectedLibrary = if (this.session == session) selectedLibrary else null,
-                items = listOf(item),
-                playerReturnScreen = Screen.MDC,
-                feedMode = false,
-            )
-        }
+        selectPlaybackSession(session, item, Screen.MDC)
         if (resumePosition == null) playAt(0) else resolvePlayback(session, item, 0, resumePosition, 0)
     }
 
@@ -756,6 +722,9 @@ class MainViewModel(
     // Opening a detail must not discard providers still answering the current search.
     private fun resetSessionState(next: MainUiState) {
         cancelProviderSearch()
+        sessionWork?.cancel()
+        sessionWork = null
+        password = TextFieldState()
         mutableState.value = next
     }
 
@@ -984,20 +953,9 @@ class MainViewModel(
                 return
             }
             val embyItem = (provider.mediaItem(item.key) ?: item.toEmbyMediaItem()).copy(playbackPositionTicks = item.progressMs.coerceIn(0, Long.MAX_VALUE / 10000) * 10000)
-            update {
-                copy(
-                    session = provider.session,
-                    serverUrl = provider.session.serverUrl,
-                    userName = provider.session.userName,
-                    allowInsecureHttp = provider.session.allowInsecureHttp,
-                    libraries = if (session == provider.session) libraries else emptyList(),
-                    homeSections = if (session == provider.session) homeSections else emptyList(),
-                    selectedLibrary = if (session == provider.session) selectedLibrary else null,
-                    items = listOf(embyItem),
-                    playerReturnScreen = if (screen == Screen.PLAYER) playerReturnScreen else screen,
-                    feedMode = false,
-                )
-            }
+            val current = state.value
+            val returnScreen = if (current.screen == Screen.PLAYER) current.playerReturnScreen else current.screen
+            selectPlaybackSession(provider.session, embyItem, returnScreen)
             if (useSavedPosition) playAt(0)
             else resolvePlayback(provider.session, embyItem, 0, item.progressMs, 0, playWhenReady)
             return
@@ -1105,7 +1063,7 @@ class MainViewModel(
 
     fun resumeLastFeed() {
         val library = state.value.libraries.firstOrNull { it.id == state.value.lastFeedLibraryId } ?: return
-        loadFeed(library, autoPlay = true)
+        loadFeed(library)
     }
 
     fun setFeedFilter(filter: FeedFilter) {
@@ -1116,29 +1074,20 @@ class MainViewModel(
         feedSessionStore.setFilter(session, library.id, filter)
         update { copy(feedFilter = filter, feedMode = false) }
     }
+
     fun startLibraryFeed() {
         val library = state.value.selectedLibrary ?: return
-        loadFeed(library, autoPlay = true)
+        loadFeed(library)
     }
 
-    private fun loadFeed(library: MediaLibrary, autoPlay: Boolean) {
-        val session = state.value.session ?: return
+    private fun loadFeed(library: MediaLibrary) {
+        val snapshot = state.value
+        val session = snapshot.session ?: return
+        if (snapshot.screen != Screen.ITEMS && snapshot.screen != Screen.LIBRARIES) return
         cancelContentRequests()
         val filter = feedSessionStore.filter(session, library.id)
         contentRequest = viewModelScope.launch {
-            update {
-                copy(
-                    feedFilter = filter,
-                    selectedLibrary = library,
-                    items = emptyList(),
-                    screen = Screen.ITEMS,
-                    feedMode = true,
-                    feedAppendFailed = false,
-                    playerReturnScreen = Screen.ITEMS,
-                    isLoading = true,
-                    errorMessage = null,
-                )
-            }
+            update { startingFeed(library, filter) }
             val pager = feedSessionStore.pager(repository, session, library.id, filter)
             feedPagination = pager
             runCatching { pager.next() }
@@ -1153,14 +1102,19 @@ class MainViewModel(
                         copy(
                             items = orderedItems,
                             currentIndex = feed.currentIndex,
+                            feedMode = orderedItems.isNotEmpty(),
                             lastFeedLibraryId = library.id,
                             errorMessage = if (orderedItems.isEmpty()) "当前刷片条件下没有影片" else null,
                             isLoading = false,
                         )
                     }
-                    if (autoPlay && orderedItems.isNotEmpty()) playAt(feed.currentIndex)
+                    if (orderedItems.isNotEmpty()) playAt(feed.currentIndex)
                 }
-                .onFailure { ensureActive(); showError(it) }
+                .onFailure {
+                    ensureActive()
+                    update { copy(feedMode = false) }
+                    showError(it)
+                }
         }
     }
 
@@ -1228,7 +1182,7 @@ class MainViewModel(
                 if (reset) copy(isLoading = true, isLoadingMore = false, wallHasMore = false, wallItems = emptyList(), errorMessage = null)
                 else copy(isLoadingMore = true, errorMessage = null)
             }
-            repository.cachedBrowse(session, request)?.let { page ->
+            withOptionalCatalogCache { repository.cachedBrowse(session, request) }?.let { page ->
                 ensureActive()
                 if (state.value.session == session) update { copy(wallItems = target.merge(wallItems, page), wallTotalCount = page.totalRecordCount, isLoading = false, errorMessage = "正在显示本机目录，联网后可刷新") }
             }
@@ -1300,7 +1254,7 @@ class MainViewModel(
                     errorMessage = null,
                 )
             }
-            repository.cachedChildren(session, item.id)?.let { episodes ->
+            withOptionalCatalogCache { repository.cachedChildren(session, item.id) }?.let { episodes ->
                 if (state.value.session == session) update { copy(detailEpisodes = episodes, isLoading = false) }
             }
             runCatching { repository.children(session, item.id) }
@@ -1520,35 +1474,11 @@ class MainViewModel(
                 repository.setFavorite(session, item.id, target)
             }
                 .onSuccess {
-                    if (state.value.session != session) return@onSuccess
-                    update {
-                        copy(
-                            items = items.map { if (it.id == item.id) it.copy(favorite = target) else it },
-                            wallItems = wallItems.map {
-                                if (it.id == item.id) it.copy(favorite = target) else it
-                            },
-                            detailEpisodes = detailEpisodes.map {
-                                if (it.id == item.id) it.copy(favorite = target) else it
-                            },
-                            selectedSeries = selectedSeries?.let {
-                                if (it.id == item.id) it.copy(favorite = target) else it
-                            },
-                            homeSections = (if (target && homeSections.none { it.kind == MediaSectionKind.FAVORITES }) homeSections + MediaSection("favorites", "我的收藏", MediaSectionKind.FAVORITES, emptyList()) else homeSections).map { section ->
-                                section.copy(
-                                    items = section.items.map {
-                                        if (it.id == item.id) it.copy(favorite = target) else it
-                                    }.let { updated ->
-                                        if (section.kind == MediaSectionKind.FAVORITES && !target) {
-                                            updated.filterNot { it.id == item.id }
-                                        } else if (section.kind == MediaSectionKind.FAVORITES && target) (listOf(item.copy(favorite = true)) + updated).distinctBy { it.id }
-                                        else updated
-                                    }
-                                )
-                            }.filter { it.items.isNotEmpty() },
-                        )
+                    if (state.value.session == session) update {
+                        withFavorites(mapOf(item.id to target), added = item.takeIf { target })
                     }
                 }
-                .onFailure { if (it is CancellationException) throw it; if (state.value.session == session) showError(it) }
+                .onFailure { if (state.value.session == session) showError(it) }
         }
     }
 
@@ -1947,14 +1877,17 @@ class MainViewModel(
                 val snapshot = state.value
                 val removedActiveItem = snapshot.screen == Screen.PLAYER && snapshot.selectedItem?.id == item.id
                 val remaining = snapshot.items.filterNot { it.id == item.id }
+                val exitPlayer = removedActiveItem && remaining.isEmpty()
                 val remainingWallItems = snapshot.wallItems.filterNot { it.id == item.id }
                 val retainedIndex = remaining.indexOfFirst { it.id == snapshot.items.getOrNull(snapshot.currentIndex)?.id }
                 val nextIndex = retainedIndex.takeIf { it >= 0 } ?: snapshot.currentIndex.coerceAtMost((remaining.size - 1).coerceAtLeast(0))
                 snapshot.selectedLibrary?.let { feedSessionStore.removeItem(session, it.id, item.id) }
                 if (removedActiveItem) playbackRequest?.cancel()
+                if (exitPlayer) cancelContentRequests()
                 update {
                     copy(
-                        screen = if (removedActiveItem && remaining.isEmpty()) Screen.ITEMS else screen,
+                        screen = if (exitPlayer) playerReturnScreen else screen,
+                        feedMode = feedMode && !exitPlayer,
                         items = remaining,
                         wallItems = remainingWallItems,
                         detailEpisodes = detailEpisodes.filterNot { it.id == item.id },
@@ -2072,8 +2005,18 @@ class MainViewModel(
         }
     }
 
+    private fun selectPlaybackSession(session: EmbySession, item: MediaItem, returnScreen: Screen) {
+        val changed = state.value.session != session
+        update { forEmbyPlayback(session, item, returnScreen) }
+        if (changed) startSessionWork(session)
+    }
+
     private fun restoreSession(session: EmbySession, saved: List<EmbySession>) {
         cancelContentRequests()
+        openSession(session, saved)
+    }
+
+    private fun openSession(session: EmbySession, saved: List<EmbySession>) {
         resetSessionState(MainUiState(
             screen = Screen.HOME,
             serverUrl = session.serverUrl,
@@ -2083,48 +2026,88 @@ class MainViewModel(
             session = session,
             isLoading = true,
         ))
-        viewModelScope.launch {
-            try { playbackOutbox.flush(session) }
-            catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { if (state.value.session == session) showError(e) }
+        startSessionWork(session)
+    }
+
+    internal fun resumeLocalSession() {
+        val snapshot = state.value
+        val session = snapshot.session ?: return
+        if (snapshot.waitingForLan && !needsLanPermission(session.serverUrl)) startSessionWork(session)
+    }
+
+    private fun startSessionWork(session: EmbySession) {
+        sessionWork?.cancel()
+        val waiting = needsLanPermission(session.serverUrl)
+        update { copy(waitingForLan = waiting) }
+        sessionWork = viewModelScope.launch {
+            if (waiting) {
+                sessionTask(session, loadingLibraries = true) { loadCachedLibraries(session) }
+                update { if (this.session == session && showingLibraryOverview) copy(isLoading = false) else this }
+                return@launch
+            }
+            launch { sessionTask(session) { playbackOutbox.flush(session) } }
+            launch {
+                sessionTask(session) {
+                    repository.favoriteStates(session).collect { favorites ->
+                        if (state.value.session == session) update { withFavorites(favorites) }
+                    }
+                }
+            }
+            sessionTask(session, loadingLibraries = true) { loadLibraries(session) }
         }
-        favoriteObservation?.cancel()
-        favoriteObservation = viewModelScope.launch {
-            repository.favoriteStates(session).collect { favorites ->
-                if (state.value.session != session) return@collect
-                fun MediaItem.localFavorite() = favorites[id]?.let { copy(favorite = it) } ?: this
-                update { copy(items = items.map { it.localFavorite() }, wallItems = wallItems.map { it.localFavorite() },
-                    detailEpisodes = detailEpisodes.map { it.localFavorite() }, selectedSeries = selectedSeries?.localFavorite(),
-                    homeSections = homeSections.map { section -> section.copy(items = section.items.map { it.localFavorite() }.let { values -> if (section.kind == MediaSectionKind.FAVORITES) values.filter { it.favorite } else values }) }) }
+    }
+
+    private val MainUiState.showingLibraryOverview: Boolean
+        get() = !feedMode && (screen == Screen.HOME || screen == Screen.LIBRARIES)
+
+    private suspend fun sessionTask(
+        session: EmbySession,
+        loadingLibraries: Boolean = false,
+        block: suspend () -> Unit,
+    ) {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            update {
+                if (this.session == session && showingLibraryOverview) {
+                    copy(isLoading = isLoading && !loadingLibraries, errorMessage = e.message ?: "媒体库同步失败")
+                } else this
             }
         }
-        viewModelScope.launch { loadLibraries(session) }
+    }
+
+    private suspend fun loadCachedLibraries(session: EmbySession) {
+        withOptionalCatalogCache { repository.cachedLibraries(session) }?.let { libraries ->
+            val sections = withOptionalCatalogCache { repository.cachedHome(session, libraries.map(MediaLibrary::id)) }
+            if (state.value.session == session) update {
+                copy(
+                    libraries = libraries,
+                    homeSections = sections.orEmpty().withRecommendations(),
+                    isLoading = isLoading && !showingLibraryOverview,
+                )
+            }
+        }
     }
 
     private suspend fun loadLibraries(session: EmbySession) {
-        repository.cachedLibraries(session)?.let { libraries ->
-            val sections = repository.cachedHome(session, libraries.map(MediaLibrary::id)).orEmpty()
-            if (state.value.session == session) update {
-                copy(libraries = libraries, homeSections = sections.withRecommendations(),
-                    isLoading = if (screen in setOf(Screen.HOME, Screen.LIBRARIES)) false else isLoading)
-            }
+        loadCachedLibraries(session)
+        val libraries = repository.libraries(session)
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        if (state.value.session != session) return
+        val lastFeed = feedSessionStore.lastFor(session)
+        update {
+            copy(
+                libraries = libraries,
+                lastFeedLibraryId = lastFeed?.libraryId?.takeIf { id -> libraries.any { it.id == id } },
+                isLoading = isLoading && !showingLibraryOverview,
+            )
         }
-        runCatching { repository.libraries(session) }
-            .onSuccess { libraries ->
-                if (state.value.session != session) return@onSuccess
-                val lastFeed = feedSessionStore.lastFor(session)
-                update {
-                    copy(
-                        libraries = libraries,
-                        lastFeedLibraryId = lastFeed?.libraryId?.takeIf { id -> libraries.any { it.id == id } },
-                        isLoading = if (screen in setOf(Screen.HOME, Screen.LIBRARIES)) false else isLoading,
-                    )
-                }
-                runCatching { repository.home(session, libraries.map(MediaLibrary::id)) }
-                    .onSuccess { sections -> if (state.value.session == session) update { copy(homeSections = sections.withRecommendations()) } }
-                    .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; if (state.value.session == session) update { copy(errorMessage = "首页加载不完整：${it.message ?: "未知错误"}") } }
-            }
-            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; if (state.value.session == session) showError(it) }
+        val sections = repository.home(session, libraries.map(MediaLibrary::id))
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        if (state.value.session == session) update { copy(homeSections = sections.withRecommendations()) }
     }
 
     private fun showError(error: Throwable) {
@@ -2194,6 +2177,7 @@ class MainViewModel(
                         sharedMdcAccounts = container.sharedMdc.accountChanges,
                         discoverSharedMdc = container.sharedMdc::discover,
                         sharedMdcToken = container.sharedMdc::token,
+                        needsLanPermission = container::needsLanPermission,
                     ) as T
             }
     }

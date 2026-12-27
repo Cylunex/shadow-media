@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.edit
 import androidx.media3.common.Player
 import com.shadow.media.database.LocalMediaStateRepository
 import com.shadow.media.model.BrowseRequest
@@ -16,12 +17,12 @@ import com.shadow.media.model.MediaItem
 import com.shadow.media.model.mergeContinueAndNextUp
 import com.shadow.media.model.scopedContentId
 import com.shadow.media.network.EmbyRepository
+import org.json.JSONObject
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.util.UUID
-import org.json.JSONObject
 
 /** Module history is account-scoped. Only the shared history page spans saved accounts. */
 internal fun followingAccounts(module: MediaModule?, state: MainUiState): List<EmbySession> = when (module) {
@@ -75,22 +76,22 @@ internal class EpisodeWatchMarks(context: Context) {
     // Keep the latest intent per stable key until a provider can acknowledge its exact operation.
     // The episode metadata lets the user undo an offline change after Next Up drops that card.
     fun markAll(keys: Collection<String>, watched: Boolean, rows: Map<String, MediaItem> = emptyMap()) = synchronized(prefs) {
-        val edit = prefs.edit()
-        for (key in keys.distinct()) {
-            val previous = read(key)
-            val row = rows[key]
-            val unchanged = previous != null && this.watched(key) == watched
-            if (unchanged && (row == null || prefs.contains("operation.$key"))) continue
-            val status = if (watched) "seen" else "unseen"
-            val operation = if (unchanged) requireNotNull(previous).substringAfter(':') else UUID.randomUUID().toString()
-            edit.putString(key, "$status:$operation")
-            val pending = JSONObject().put("operation", operation).put("watched", watched)
-            if (row != null) pending.put("item", JSONObject().put("id", row.id).put("name", row.name)
-                .put("series", row.seriesId).put("seriesName", row.seriesName).put("season", row.seasonNumber)
-                .put("number", row.episodeNumber).put("duration", row.runTimeTicks).put("air", row.premiereDate))
-            edit.putString("operation.$key", pending.toString())
+        prefs.edit {
+            for (key in keys.distinct()) {
+                val previous = read(key)
+                val row = rows[key]
+                val unchanged = previous != null && this@EpisodeWatchMarks.watched(key) == watched
+                if (unchanged && (row == null || prefs.contains("operation.$key"))) continue
+                val status = if (watched) "seen" else "unseen"
+                val operation = if (unchanged) requireNotNull(previous).substringAfter(':') else UUID.randomUUID().toString()
+                putString(key, "$status:$operation")
+                val pending = JSONObject().put("operation", operation).put("watched", watched)
+                if (row != null) pending.put("item", JSONObject().put("id", row.id).put("name", row.name)
+                    .put("series", row.seriesId).put("seriesName", row.seriesName).put("season", row.seasonNumber)
+                    .put("number", row.episodeNumber).put("duration", row.runTimeTicks).put("air", row.premiereDate))
+                putString("operation.$key", pending.toString())
+            }
         }
-        edit.apply()
     }
 
     fun localEpisodes(provider: String): List<MediaItem> {

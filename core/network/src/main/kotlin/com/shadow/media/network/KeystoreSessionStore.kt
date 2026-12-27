@@ -66,7 +66,7 @@ class KeystoreSessionStore internal constructor(
 
     @Synchronized
     override fun clearAll() {
-        check(preferences.edit().remove(KEY_PAYLOAD).commit()) { "无法移除 Emby 登录信息" }
+        check(preferences.commitChanges { remove(KEY_PAYLOAD) }) { "无法移除 Emby 登录信息" }
     }
 
     private fun readStored(): StoredSessionsDto = runCatching {
@@ -98,11 +98,9 @@ class KeystoreSessionStore internal constructor(
         cipher.init(Cipher.ENCRYPT_MODE, keyProvider())
         val encrypted = cipher.doFinal(json.encodeToString(stored).encodeToByteArray())
         val payload = cipher.iv + encrypted
-        check(
-            preferences.edit()
-                .putString(KEY_PAYLOAD, Base64.getEncoder().encodeToString(payload))
-                .commit()
-        ) { "无法保存 Emby 登录信息" }
+        check(preferences.commitChanges {
+            putString(KEY_PAYLOAD, Base64.getEncoder().encodeToString(payload))
+        }) { "无法保存 Emby 登录信息" }
     }
 
     private val EmbySession.sessionKey: String get() = "$serverUrl|$serverId|$userId"

@@ -33,7 +33,7 @@ class NativeNovelWindowTest {
             repository.dao.putPublication(publication)
             for (ref in map.chapters) {
                 val content = source.chapter(asset, publication, ref.getString("href"))
-                val layout = NativeTextLayout.paginate(content, 432, 900, ReaderSettings(), 1f, 1f)
+                val layout = paginateForTest(content, 432, 900)
                 assertTrue(layout.pages.isNotEmpty())
                 val rendered = layout.pages.flatMap { it.lines }.flatMap { it.glyphs }.joinToString("") { it.text }.filterNot { it.isWhitespace() }
                 val original = content.text.filterNot { it.isWhitespace() }

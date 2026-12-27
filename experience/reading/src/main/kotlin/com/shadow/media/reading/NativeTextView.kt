@@ -7,20 +7,22 @@ import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Shader
+import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.VelocityTracker
-import androidx.core.view.ViewCompat
-import androidx.core.graphics.withClip
-import androidx.core.graphics.withTranslation
-import androidx.core.view.WindowInsetsCompat
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.OverScroller
-import kotlinx.coroutines.*
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.withClip
+import androidx.core.graphics.withTranslation
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.shadow.media.reading.legado.LegadoPageCurl
+import kotlinx.coroutines.*
 import kotlin.math.abs
 
 /** Three real Canvas pages, including while dragging. No browser or document screenshot. */
@@ -119,9 +121,8 @@ internal class NativeTextView(context: Context) : View(context) {
         val localY = y + (if (settings.pageMode == ReaderPageMode.SCROLL) scrollOffset - (index - pageIndex) * scrollStride else 0f)
         val line = doc.pages[index].lines.minByOrNull { abs(it.baseline - localY) } ?: return null
         var offset = line.start
-        for ((i, glyph) in line.glyphs.withIndex()) {
-            val nextX = line.glyphs.getOrNull(i + 1)?.x ?: (glyph.x + 24 * resources.displayMetrics.scaledDensity)
-            if (localX - doc.margin < (glyph.x + nextX) / 2) return safeTextOffset(doc.chapter.text, offset)
+        for (glyph in line.glyphs) {
+            if (localX - doc.margin < (glyph.x + glyph.right) / 2) return safeTextOffset(doc.chapter.text, offset)
             offset += glyph.text.length
         }
         return safeTextOffset(doc.chapter.text, line.end)
@@ -180,10 +181,10 @@ internal class NativeTextView(context: Context) : View(context) {
             val shift = if (settings.pageMode == ReaderPageMode.SCROLL) (index - pageIndex) * scrollStride - scrollOffset else 0f
             for (line in doc.pages[index].lines) {
                 var offset = line.start
-                for ((i, glyph) in line.glyphs.withIndex()) {
+                for (glyph in line.glyphs) {
                     val end = offset + glyph.text.length
                     val x = margin + glyph.x
-                    val right = margin + (line.glyphs.getOrNull(i + 1)?.x ?: (glyph.x + 22 * resources.displayMetrics.scaledDensity))
+                    val right = margin + glyph.right
                     if (end > from && offset < to) {
                         if (settings.inkDisplay) {
                             val bottom = line.baseline + shift + 4
@@ -192,7 +193,7 @@ internal class NativeTextView(context: Context) : View(context) {
                             if (selected) canvas.drawRect(x, bottom + 4, right, bottom + 6, feedbackPaint)
                         } else {
                             feedbackPaint.alpha = 45
-                            canvas.drawRect(x, line.baseline + shift - 22 * resources.displayMetrics.scaledDensity, right, line.baseline + shift + 4, feedbackPaint)
+                            canvas.drawRect(x, line.baseline + shift - doc.metrics.bodyPx, right, line.baseline + shift + 4, feedbackPaint)
                         }
                     }
                     feedbackPaint.alpha = 255
@@ -222,8 +223,8 @@ internal class NativeTextView(context: Context) : View(context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var layoutJob: Job? = null
     private val layouts = NativeTextLayoutCache(scope)
-    private fun layoutCacheKey(content: NativeTextChapter, w: Int, h: Int, style: ReaderSettings) =
-        "${content.version}:${content.ref.id}:${content.layoutHash}:${content.ref.title}:${content.total}:$w:$h:${layoutKey(style)}"
+    private fun layoutCacheKey(content: NativeTextChapter, w: Int, h: Int, style: ReaderSettings, metrics: NativeTextMetrics) =
+        "${content.version}:${content.ref.id}:${content.layoutHash}:${content.ref.title}:${content.total}:$w:$h:${layoutKey(style)}:$metrics"
 
     private data class NextPage(
         val layout: NativeTextLayout, val style: ReaderSettings, val title: String,
@@ -237,10 +238,10 @@ internal class NativeTextView(context: Context) : View(context) {
         val origin = chapter ?: return
         val w = pageWidth; val h = height; val style = settings
         if (w <= 0 || h <= 0) return
-        val key = layoutCacheKey(content, w, h, style)
+        val metrics = NativeTextMetrics.resolve(style, resources.displayMetrics)
+        val key = layoutCacheKey(content, w, h, style, metrics)
         val layout = layouts.get(key) {
-            NativeTextLayout.paginate(content, w, h, style, resources.displayMetrics.density,
-                resources.displayMetrics.scaledDensity, fonts.typeface(style))
+            NativeTextLayout.paginate(content, w, h, style, metrics, fonts.typeface(style))
         }
         if (!forward || chapter !== origin || style != settings || w.toLong() * h > 3_145_728L ||
             context.getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == true ||
@@ -253,9 +254,9 @@ internal class NativeTextView(context: Context) : View(context) {
             try {
                 val bitmap = withContext(Dispatchers.Default) {
                     // TextPaint is mutable. Share the immutable page geometry, never the drawing state.
-                    val renderer = NativeTextLayout(content, w, h, style, layout.density, layout.scaledDensity,
+                    val renderer = NativeTextLayout(content, w, h, style, layout.metrics,
                         layout.pages, layout.fontTypeface)
-                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+                    createBitmap(w, h).also {
                         buffer = it
                         renderer.draw(Canvas(it), 0, title, ReaderPaperTexture.bitmap(app), style, top.toFloat(), bottom.toFloat())
                         it.prepareToDraw()
@@ -346,7 +347,7 @@ internal class NativeTextView(context: Context) : View(context) {
             if (index !in doc.pages.indices) return
             val localY = if (spread) e.y else e.y + scrollOffset - (index - pageIndex) * stride
             val line = doc.pages[index].lines.minByOrNull { abs(it.baseline - localY) } ?: return
-            val fontHeight = 20 * resources.displayMetrics.scaledDensity * settings.fontSize / 100
+            val fontHeight = doc.metrics.bodyPx
             if (localY < line.baseline - fontHeight || localY > line.baseline + fontHeight * .35f) return
             if (settings.haptics) performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
             val text = doc.chapter.text
@@ -401,10 +402,11 @@ internal class NativeTextView(context: Context) : View(context) {
         val w = pageWidth; val h = height; val style = settings
         layoutJob = scope.launch {
             try {
-                val key = layoutCacheKey(content, w, h, style)
+                val metrics = NativeTextMetrics.resolve(style, resources.displayMetrics)
+                val key = layoutCacheKey(content, w, h, style, metrics)
                 val result = layouts.get(key) {
                     ReaderPaperTexture.bitmap(context.applicationContext)
-                    NativeTextLayout.paginate(content, w, h, style, resources.displayMetrics.density, resources.displayMetrics.scaledDensity, fonts.typeface(style))
+                    NativeTextLayout.paginate(content, w, h, style, metrics, fonts.typeface(style))
                 }
                 paperTexture = ReaderPaperTexture.bitmap(context.applicationContext)
                 val prepared = nextPage?.takeIf {
@@ -498,7 +500,7 @@ internal class NativeTextView(context: Context) : View(context) {
     }
     private fun drawNotice(canvas: Canvas) {
         val text = notice ?: return
-        feedbackPaint.textSize = 13 * resources.displayMetrics.scaledDensity
+        feedbackPaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13f, resources.displayMetrics)
         val padding = 14 * resources.displayMetrics.density
         val w = feedbackPaint.measureText(text) + padding * 2
         val top = height - 104 * resources.displayMetrics.density
@@ -521,7 +523,7 @@ internal class NativeTextView(context: Context) : View(context) {
     }
     fun cancelTurn() { pause(); scrollOffset = 0f }
     private fun bitmap(page: Int): Bitmap = bitmaps.getOrPut(page) {
-        Bitmap.createBitmap(pageWidth, height, Bitmap.Config.ARGB_8888).also {
+        createBitmap(pageWidth, height).also {
             document!!.draw(Canvas(it), page, bookTitle, paperTexture, settings, paperTopInset.toFloat(), paperBottomInset.toFloat())
         }
     }
@@ -582,8 +584,8 @@ internal class NativeTextView(context: Context) : View(context) {
                     if (tint != 0) {
                         markPaint.color = if (settings.inkDisplay) settings.paper.foreground else tint
                         markPaint.alpha = if (settings.inkDisplay) 255 else 70
-                        canvas.drawRect(dx + glyph.x, if (settings.inkDisplay) y + density else y - 15 * doc.scaledDensity,
-                            dx + glyph.x + 12 * doc.scaledDensity, y + 2 * density, markPaint)
+                        canvas.drawRect(dx + glyph.x, if (settings.inkDisplay) y + density else y - doc.metrics.bodyPx,
+                            dx + glyph.right, y + 2 * density, markPaint)
                     }
                     point += glyph.text.length
                 }

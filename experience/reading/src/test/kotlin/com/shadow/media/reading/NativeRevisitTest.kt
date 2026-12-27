@@ -6,7 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import com.shadow.media.library.LibraryRepository
 import com.shadow.media.library.NovelRepository
 import com.shadow.media.library.ProgressWriter
@@ -25,6 +25,7 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [28], qualifiers = "w360dp-h640dp-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NativeRevisitTest {
+    // Keep recompositions triggered by Room callbacks on the test dispatcher.
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
     @Test fun strictRangeRejectsStaleTextRulesVersionAndBrokenUtf16() {
@@ -74,13 +75,23 @@ class NativeRevisitTest {
                     onDismiss = { visible = false }, onContinued = { resumes += it })
             }
         }
-        fun awaitContent() = compose.waitUntil(10_000) {
-            compose.onAllNodesWithText("旅人提灯前行。").fetchSemanticsNodes().isNotEmpty()
+        fun awaitContent() {
+            // Let the separate Android dialog window finish its first layout before polling its text.
+            compose.waitForIdle()
+            compose.onNodeWithText("关闭").assertIsDisplayed()
+            try {
+                compose.waitUntil(10_000) {
+                    compose.onAllNodesWithText("旅人提灯前行。").fetchSemanticsNodes().isNotEmpty()
+                }
+            } catch (error: ComposeTimeoutException) {
+                throw AssertionError(compose.onAllNodes(isRoot(), useUnmergedTree = true).printToString(12), error)
+            }
         }
         awaitContent()
         compose.onNodeWithText("未读剧情", substring = true).assertDoesNotExist()
         compose.onNodeWithText("旅人提灯前行。").performClick()
         compose.onNodeWithText("关闭").performClick()
+        compose.onNodeWithText("关闭").assertDoesNotExist()
         compose.runOnIdle { assertTrue(resumes.isEmpty()) }
         runBlocking {
             ProgressWriter.flush()

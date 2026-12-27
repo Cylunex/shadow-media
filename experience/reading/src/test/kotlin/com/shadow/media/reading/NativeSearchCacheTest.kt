@@ -29,7 +29,9 @@ class NativeSearchCacheTest {
             }
         }
         val result = searchNativeText(entries, "星光", before = 1 to 4).last()
-        assertEquals(listOf("章1", "章0", "章0"), result.hits.map { it.title })
+        // Restricted previews use ordinal labels so chapter titles cannot reveal unread text.
+        assertEquals(listOf("第 2 项", "第 1 项", "第 1 项"), result.hits.map { it.title })
+        result.hits.forEach { assertEquals(it.title, JSONObject(it.locator).getString("title")) }
         assertEquals("星光一。", result.hits.first().preview)
         assertEquals("星光一。星光二。", result.hits[1].preview)
         assertEquals(4, JSONObject(result.hits[1].locator).getJSONObject("native_text").getInt("offset"))
@@ -67,6 +69,17 @@ class NativeSearchCacheTest {
         window("different-book", listOf(78), work = "other")
         window("different-account", listOf(79), scope = "novel:other")
         window("removed-file", listOf(80), missing = true)
+        val (foreignAsset, _) = window("mismatched-owner", listOf(81))
+        library.dao.putAsset(foreignAsset.copy(providerId = "novel:other"))
+        val (_, corrupt) = window("damaged-window", listOf(82))
+        novel.dao.putPublication(corrupt.copy(mappingJson = "{"))
+        val (_, stale) = window("mismatched-version", listOf(83))
+        novel.dao.putPublication(stale.copy(mappingJson = JSONObject(stale.mappingJson).put("version_id", "stale").toString()))
+        novel.dao.putPublication(publication.copy(mappingJson = JSONObject(publication.mappingJson).put("work_id", "canonical").toString()))
+        assertEquals(setOf("v1", "v2"), novel.dao.cachedVersionIds(publication.scope, "work").toSet())
+        val summaries = novel.dao.packageInfo(publication.scope)
+        assertFalse(summaries.any { it.assetId == foreignAsset.id })
+        assertEquals(asset.title, summaries.single { it.assetId == asset.id }.title)
         val entries = source.searchEntries(asset, publication)
         assertEquals(listOf("c0", "c1", "c2"), entries.map { it.ref.id })
         val result = searchNativeText(entries, "星光").last()
@@ -75,6 +88,7 @@ class NativeSearchCacheTest {
         result.hits.forEachIndexed { ordinal, hit ->
             assertEquals("chapters/c$ordinal.xhtml", JSONObject(hit.locator).getString("href"))
             assertNotNull(library.dao.asset(hit.assetId))
+            assertEquals("第 $ordinal 章", hit.title)
         }
         assertNull(novel.dao.state(NovelRepository.stateId(publication.scope, publication.workId)))
         assertNull(library.dao.progress(asset.id))

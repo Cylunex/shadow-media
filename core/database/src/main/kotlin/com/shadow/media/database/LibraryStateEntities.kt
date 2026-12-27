@@ -19,6 +19,8 @@ data class CatalogPageEntity(@PrimaryKey val id: String, val payload: String, va
 @Entity(tableName = "remote_user_states", primaryKeys = ["providerId", "itemId"], indices = [Index("pending")])
 data class RemoteUserStateEntity(val providerId: String, val itemId: String, val favorite: Boolean, val operationId: String, val pending: Boolean, val updatedAt: Long)
 
+data class ItemFavorite(val itemId: String, val favorite: Boolean)
+
 data class ContinueRow(val rowId: String, val assetId: String?, val providerId: String, val itemId: String, val title: String,
     val kind: String, val positionMs: Long?, val durationMs: Long?, val progression: Double?, val updatedAt: Long)
 
@@ -55,8 +57,16 @@ private const val CONTINUE_ROWS = LOGICAL_LIBRARY_PROGRESS + """
 
 @Dao interface LibraryStateDao {
     @Query("SELECT a.* FROM library_assets a JOIN remote_user_states s ON s.providerId = a.providerId AND s.itemId = a.itemId WHERE a.providerId = :provider AND s.favorite = 1 ORDER BY s.updatedAt DESC LIMIT 200") suspend fun favoriteAssets(provider: String): List<LibraryAssetEntity>
-    @Query("SELECT * FROM remote_user_states WHERE providerId = :provider") fun userStates(provider: String): Flow<List<RemoteUserStateEntity>>
-    @Query("SELECT * FROM remote_user_states WHERE providerId = :provider") suspend fun readUserStates(provider: String): List<RemoteUserStateEntity>
+    @Query("SELECT itemId, favorite FROM remote_user_states WHERE providerId = :provider ORDER BY itemId")
+    fun userStates(provider: String): Flow<List<ItemFavorite>>
+
+    @Query("SELECT itemId, favorite FROM remote_user_states WHERE providerId = :provider AND itemId IN (:ids)")
+    suspend fun favoritesForItems(provider: String, ids: List<String>): List<ItemFavorite>
+
+    @Query("""SELECT * FROM remote_user_states WHERE providerId = :provider AND pending = 1
+        ORDER BY updatedAt, itemId LIMIT 100""")
+    suspend fun pendingUserStates(provider: String): List<RemoteUserStateEntity>
+
     @Query("SELECT * FROM remote_user_states WHERE providerId = :provider AND itemId = :item") suspend fun userState(provider: String, item: String): RemoteUserStateEntity?
     @Query("UPDATE remote_user_states SET pending = 0 WHERE providerId = :provider AND itemId = :item AND operationId = :operation") suspend fun acknowledgeUserState(provider: String, item: String, operation: String)
     @Upsert suspend fun putUserState(value: RemoteUserStateEntity)

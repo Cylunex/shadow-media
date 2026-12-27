@@ -76,13 +76,15 @@ class NativeReaderWarmedJumpTest {
             assertEquals(next.ref.href, org.json.JSONObject(saved.locatorJson).getString("href"))
             assertFalse(saved.completed)
 
+            repeat(300) { if (!reader.isEnabled || !reader.gesturesEnabled) pump() }
+            assertTrue(reader.isEnabled && reader.gesturesEnabled)
             reader.seek(reader.document!!.pages.last().start)
             reader.turn(1)
             repeat(300) { if (!reader.isEnabled) pump() }
             com.shadow.media.library.ProgressWriter.flush()
             val finished = requireNotNull(library.dao.progress(item.id))
             assertTrue(finished.completed)
-            assertEquals(next.text.length, next.restore(org.json.JSONObject(finished.locatorJson)))
+            assertEquals(nextContent.text.length, nextContent.restore(org.json.JSONObject(finished.locatorJson)))
         } finally { releaseWriter.complete(Unit); controller.pause().stop().destroy(); file.delete() }
     }
 

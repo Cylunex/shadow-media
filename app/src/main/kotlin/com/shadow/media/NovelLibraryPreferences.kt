@@ -1,6 +1,7 @@
 package com.shadow.media
 
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import com.shadow.media.library.NovelQuery
 
 /** Restore a list's choice before requesting data, including entry from another module. */
@@ -15,6 +16,6 @@ internal class NovelLibraryPreferences(private val preferences: SharedPreference
     }
     fun save(connection: String, view: String, query: NovelQuery) {
         if (query.sort in novelSortOptions(view).map { it.first })
-            preferences.edit().putString(key(connection, view, query), query.sort).apply()
+            preferences.edit { putString(key(connection, view, query), query.sort) }
     }
 }

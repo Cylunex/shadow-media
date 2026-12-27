@@ -12,7 +12,7 @@ class OfflineModeInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         if (NetworkPolicy.offlineOnly) throw IOException("仅离线模式已开启")
         val response = chain.proceed(chain.request())
-        val body = response.body ?: return response
+        val body = response.body
         val guarded = object : ResponseBody() {
             private val stream = object : ForwardingSource(body.source()) {
                 override fun read(sink: okio.Buffer, byteCount: Long): Long {

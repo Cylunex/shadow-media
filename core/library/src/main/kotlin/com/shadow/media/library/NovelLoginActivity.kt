@@ -2,16 +2,16 @@ package com.shadow.media.library
 
 import android.app.Activity
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
-import java.util.UUID
+import androidx.core.net.toUri
 import kotlinx.coroutines.*
 import net.openid.appauth.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
+import java.util.UUID
 
 /** System-browser OIDC. No password or token is placed in the Activity result. */
 class NovelLoginActivity : Activity() {
@@ -37,15 +37,15 @@ class NovelLoginActivity : Activity() {
                 check(!LibraryResources.offlineOnly) { "请先退出仅离线模式" }
                 val base = requireNotNull(intent.getStringExtra("url")).toHttpUrl()
                 val config = NovelLoginConfig.parse(base, novelAuthJson(base, "auth/native/config"))
-                AuthorizationServiceConfiguration.fetchFromIssuer(Uri.parse(config.issuer)) { discovery, error ->
+                AuthorizationServiceConfiguration.fetchFromIssuer(config.issuer.toUri()) { discovery, error ->
                     if (isFinishing || isDestroyed) return@fetchFromIssuer
                     try {
                     if (discovery == null || error != null) { failed(); return@fetchFromIssuer }
                     if (discovery.discoveryDoc?.docJson?.optString("issuer") != config.issuer ||
-                        discovery.authorizationEndpoint.scheme != "https" || discovery.tokenEndpoint?.scheme != "https") {
+                        discovery.authorizationEndpoint.scheme != "https" || discovery.tokenEndpoint.scheme != "https") {
                         failed(); return@fetchFromIssuer
                     }
-                    val request = AuthorizationRequest.Builder(discovery, config.clientId, ResponseTypeValues.CODE, Uri.parse(NOVEL_OIDC_REDIRECT))
+                    val request = AuthorizationRequest.Builder(discovery, config.clientId, ResponseTypeValues.CODE, NOVEL_OIDC_REDIRECT.toUri())
                         .setScope("openid profile offline_access").setAdditionalParameters(mapOf("resource" to config.resource)).build()
                     attemptId = UUID.randomUUID().toString()
                     store.beginLogin(JSONObject().put("attempt", attemptId).put("created", System.currentTimeMillis())

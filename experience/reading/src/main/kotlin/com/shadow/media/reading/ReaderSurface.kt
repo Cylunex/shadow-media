@@ -5,14 +5,16 @@ import android.content.Context
 import android.graphics.*
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.VelocityTracker
 import android.view.accessibility.AccessibilityManager
 import android.widget.FrameLayout
-import androidx.fragment.app.FragmentContainerView
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.withTranslation
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.fragment.app.FragmentContainerView
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.sin
@@ -193,7 +195,7 @@ internal class PageTurnOverlay(context: Context) : View(context) {
         // A failed screenshot must never prevent navigation (including memory pressure).
         var captured: Bitmap? = null
         snapshot = try {
-            Bitmap.createBitmap((width * factor).toInt().coerceAtLeast(1), (height * factor).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888).also {
+            createBitmap((width * factor).toInt().coerceAtLeast(1), (height * factor).toInt().coerceAtLeast(1)).also {
                 captured = it
                 val canvas = Canvas(it); canvas.drawColor(paper); canvas.scale(factor, factor); content.draw(canvas)
             }
@@ -246,14 +248,13 @@ internal class PageTurnOverlay(context: Context) : View(context) {
         paint.shader = null; paint.colorFilter = null; paint.alpha = 255
         if (mode != ReaderPageMode.CURL) {
             val x = (if (forward) -1 else 1) * w * p
-            canvas.save()
-            canvas.translate(x, 0f)
-            canvas.drawBitmap(bitmap, null, bounds, paint)
-            if (mode == ReaderPageMode.COVER) {
-                shade(shadow, if (forward) w else 0f, if (forward) w + 24f else -24f)
-                canvas.drawRect(if (forward) w else -24f, 0f, if (forward) w + 24f else 0f, h, paint)
+            canvas.withTranslation(x, 0f) {
+                drawBitmap(bitmap, null, bounds, paint)
+                if (mode == ReaderPageMode.COVER) {
+                    shade(shadow, if (forward) w else 0f, if (forward) w + 24f else -24f)
+                    drawRect(if (forward) w else -24f, 0f, if (forward) w + 24f else 0f, h, paint)
+                }
             }
-            canvas.restore()
             return
         }
         // A curved fold, reflected page back, paper tint and two moving shadows.

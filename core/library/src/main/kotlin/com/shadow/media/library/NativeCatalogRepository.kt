@@ -91,7 +91,7 @@ class NativeCatalogRepository(private val context: Context, private val library:
         val cancellation = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { call.cancel() } }
         try { call.execute().use { response ->
             require(response.isSuccessful) { "来源请求失败 HTTP ${response.code}" }
-            response.body?.byteStream()?.use { SafeArchives.readBounded(it, 8L * 1024 * 1024) } ?: byteArrayOf()
+            response.body.byteStream().use { SafeArchives.readBounded(it, 8L * 1024 * 1024) }
         } } catch (e: Exception) { currentCoroutineContext().ensureActive(); throw e } finally { cancellation.cancel() }
     }
     private suspend fun json(c: CatalogConnection, url: HttpUrl) = JSONObject(request(c, url).toString(Charsets.UTF_8))

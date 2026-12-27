@@ -3,14 +3,15 @@ package com.shadow.media.audio
 
 import android.content.Context
 import android.net.Uri
+import androidx.core.net.toUri
 import androidx.media3.datasource.*
 import androidx.media3.datasource.okhttp.OkHttpDataSource
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
-import okhttp3.OkHttpClient
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.shadow.media.library.*
 import com.shadow.media.playback.RoutingDataSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 import java.io.IOException
 
 internal class LibraryAudioDataSource(private val context: Context, private val library: LibraryRepository, private val candidates: AudioCandidateSessions) : DataSource {
@@ -31,7 +32,7 @@ internal class LibraryAudioDataSource(private val context: Context, private val 
             return cached.open(dataSpec)
         }
         val offlineEntry = entryId.startsWith("offline-")
-        if (asset.localUri.isNotBlank() && (!offlineEntry || asset.providerId == "local" && localAudioUri(Uri.parse(asset.localUri)))) return DefaultDataSource.Factory(context).createDataSource().also { delegate = it; listeners.forEach(it::addTransferListener) }.open(dataSpec.buildUpon().setUri(asset.localUri).build())
+        if (asset.localUri.isNotBlank() && (!offlineEntry || asset.providerId == "local" && localAudioUri(asset.localUri.toUri()))) return DefaultDataSource.Factory(context).createDataSource().also { delegate = it; listeners.forEach(it::addTransferListener) }.open(dataSpec.buildUpon().setUri(asset.localUri).build())
         if (offlineEntry || LibraryResources.offlineOnly) throw IOException("仅离线模式：此音频没有完整离线副本")
         var lastError: IOException? = null
         for (attempt in 0 until 18) {

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import com.shadow.media.library.*
 import com.shadow.media.ui.theme.ShadowMediaTheme
@@ -123,13 +124,18 @@ class NovelModuleNavigationTest {
 
     @Test fun shortPageUsesActualOffsetAndResumeKeepsLoadedShelfWithoutRepeatingFacets() {
         partialPages = true
+        shelfDelayMillis = 150L
         launch("浅色")
         val grid = compose.onNode(hasScrollToIndexAction() and hasScrollAction() and
-            SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange))
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
         grid.performScrollToNode(hasText("加载更多", substring = true))
         compose.onNodeWithText("加载更多", substring = true).performClick()
         compose.waitUntil(5000) { requests.any { it.contains("offset=6&") } }
-        grid.performScrollToNode(hasText("又见青山"))
+        // Receiving offset=6 on the server does not mean the new row has been composed yet.
+        compose.waitUntil(15_000) {
+            grid.fetchSemanticsNode().config[SemanticsProperties.IndexForKey]("7") >= 0
+        }
+        grid.performScrollToKey("7")
         compose.onNodeWithText("又见青山").assertIsDisplayed()
         compose.onNodeWithText("加载更多", substring = true).assertDoesNotExist()
         compose.runOnIdle {

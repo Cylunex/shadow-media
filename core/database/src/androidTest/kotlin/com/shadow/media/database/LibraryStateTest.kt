@@ -12,6 +12,21 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class LibraryStateTest {
+    @Test fun favoritePagesAndPendingWritesAreScopedAndOrdered() = runBlocking {
+        Room.inMemoryDatabaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, ShadowMediaDatabase::class.java).build().useDatabase { db ->
+            val dao = db.libraryStateDao()
+            val row = RemoteUserStateEntity("one", "a", true, "op", true, 2)
+            dao.putUserState(row)
+            dao.putUserState(row.copy(providerId = "two", favorite = false))
+            dao.putUserState(row.copy(itemId = "b", favorite = false, pending = false))
+            dao.putUserState(row.copy(itemId = "c", updatedAt = 1))
+            val page = dao.favoritesForItems("one", listOf("a", "b", "missing"))
+            assertEquals(mapOf("a" to true, "b" to false), page.associate { it.itemId to it.favorite })
+            assertEquals(listOf("c", "a"), dao.pendingUserStates("one").map { it.itemId })
+            assertEquals(listOf("a", "b", "c"), dao.userStates("one").first().map { it.itemId })
+        }
+    }
+
     @Test fun firstRemoteCopyPreservesCoordinatesAndBindsChaptersButReplacementResetsProgress() = runBlocking {
         Room.inMemoryDatabaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, ShadowMediaDatabase::class.java).build().useDatabase { db ->
             val remote = LibraryAssetEntity("book", "catalog:AUDIOBOOKSHELF:account", "book::track", "Book", kind = "AUDIOBOOK", format = "m4b", addedAt = 1)

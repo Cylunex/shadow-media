@@ -4,7 +4,6 @@ package com.shadow.media
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -130,20 +129,46 @@ import com.shadow.media.model.AudioMode
                 "专辑", "艺人", "目录" -> {
                     val groups = when (section) { "专辑" -> albums; "艺人" -> artists; else -> folders }
                     items(groups.itemCount, key = groups.itemKey { it.key }, contentType = { "music-group" }) { index -> groups[index]?.let { group ->
-                        ListItem(headlineContent = { Text(group.title.ifBlank { "未标注" }) }, supportingContent = { Text("${group.count} 首") }, modifier = Modifier.clickable {
-                            model.filter.value = when (section) { "专辑" -> MusicFilter(album = group.key); "艺人" -> MusicFilter(artist = group.key); else -> MusicFilter(folder = group.key) }; section = "歌曲"
-                        })
+                        ListItem(
+                            onClick = {
+                                model.filter.value = when (section) {
+                                    "专辑" -> MusicFilter(album = group.key)
+                                    "艺人" -> MusicFilter(artist = group.key)
+                                    else -> MusicFilter(folder = group.key)
+                                }
+                                section = "歌曲"
+                            },
+                            supportingContent = { Text("${group.count} 首") },
+                        ) { Text(group.title.ifBlank { "未标注" }) }
                     } }
                 }
                 "歌单" -> items(playlists, key = { it.id }, contentType = { "playlist" }) { playlist ->
-                    ListItem(headlineContent = { Text(playlist.title) }, trailingContent = { IconButton(onClick = { editingPlaylist = playlist }) { Icon(Icons.Rounded.Edit, "编辑歌单") } }, modifier = Modifier.clickable { model.filter.value = MusicFilter(playlist = playlist.id); section = "歌曲" })
+                    ListItem(
+                        onClick = {
+                            model.filter.value = MusicFilter(playlist = playlist.id)
+                            section = "歌曲"
+                        },
+                        trailingContent = {
+                            IconButton(onClick = { editingPlaylist = playlist }) { Icon(Icons.Rounded.Edit, "编辑歌单") }
+                        },
+                    ) { Text(playlist.title) }
                 }
                 else -> {
                     if (tracks.itemCount == 0) item { Text("这里还没有歌曲。导入文件、选择音乐目录或索引已连接的音乐库。", Modifier.padding(20.dp)) }
                     items(tracks.itemCount, key = tracks.itemKey { it.playlistEntryId ?: it.asset.id }, contentType = { "song" }) { index -> tracks[index]?.let { row ->
-                        ListItem(headlineContent = { Text(row.asset.title, maxLines = 2, overflow = TextOverflow.Ellipsis) }, supportingContent = { Column { Text(listOf(row.artist, row.album).filter { it.isNotBlank() }.joinToString(" · "), maxLines = 2); AssetAvailabilityLabel(row.asset.providerId, row.asset.itemId) } },
-                            leadingContent = { Icon(if (row.asset.favorite) Icons.Rounded.Favorite else Icons.Rounded.MusicNote, null) }, trailingContent = { IconButton(onClick = { selected = row to index }) { Icon(Icons.Rounded.MoreVert, "歌曲操作") } },
-                            modifier = Modifier.clickable { play(row, index) })
+                        ListItem(
+                            onClick = { play(row, index) },
+                            leadingContent = { Icon(if (row.asset.favorite) Icons.Rounded.Favorite else Icons.Rounded.MusicNote, null) },
+                            supportingContent = {
+                                Column {
+                                    Text(listOf(row.artist, row.album).filter { it.isNotBlank() }.joinToString(" · "), maxLines = 2)
+                                    AssetAvailabilityLabel(row.asset.providerId, row.asset.itemId)
+                                }
+                            },
+                            trailingContent = {
+                                IconButton(onClick = { selected = row to index }) { Icon(Icons.Rounded.MoreVert, "歌曲操作") }
+                            },
+                        ) { Text(row.asset.title, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                     } }
                 }
             }

@@ -57,7 +57,7 @@ class NovelReaderOpeningTest {
                 for (ref in packageMap.chapters) {
                     val nativeChapter = nativeSource.chapter(prepared.asset, installed, ref.getString("href"))
                     assertTrue(nativeChapter.text.isNotBlank())
-                    val pages = NativeTextLayout.paginate(nativeChapter, 432, 900, ReaderSettings(), 1f, 1f)
+                    val pages = paginateForTest(nativeChapter, 432, 900)
                     assertTrue(pages.pages.isNotEmpty())
                     assertEquals(nativeChapter.text.length, pages.pages.last().end)
                     val restored = packageMap.locator(packageMap.position(nativeChapter.locator(nativeChapter.text.length / 2))!!)!!

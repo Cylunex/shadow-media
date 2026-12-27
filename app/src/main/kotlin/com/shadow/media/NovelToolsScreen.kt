@@ -264,7 +264,7 @@ internal fun novelJobSummary(job: JSONObject) = when (job.optString("state")) {
     var text by remember { mutableStateOf("") }; var revision by remember { mutableIntStateOf(0) }
     var latest by remember { mutableStateOf<JSONObject?>(null) }
     LaunchedEffect(id) { task.run { val result = repository.live(c, listOf("providers", id, "recipe")); text = result.getJSONObject("recipe").toString(2); revision = result.getInt("revision") } }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberNovelSheetState()) {
         LazyColumn(Modifier.imePadding(), contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item { Text("编辑原生规则 · 修订 $revision", style = MaterialTheme.typography.titleLarge); NovelTaskStatus(task)
                 OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), minLines = 8, maxLines = 16, label = { Text("规则 JSON") })

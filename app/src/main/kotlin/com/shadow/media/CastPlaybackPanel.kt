@@ -37,9 +37,16 @@ import com.shadow.media.playback.castMimeType
             finally { if (lock?.isHeld == true) lock.release(); searching = false }
         }
     }
-    LaunchedEffect(Unit) { discover() }
+    val lanGranted = localNetworkGranted()
+    LaunchedEffect(lanGranted) {
+        if (lanGranted) discover() else search?.cancel()
+    }
     AlertDialog(onDismissRequest = onDismiss, title = { Text("投屏到 DLNA 设备") }, text = {
         Column {
+            if (!lanGranted) {
+                LocalNetworkRequest()
+                return@Column
+            }
             Text("手机作为媒体桥接保持运行，设备只接收临时媒体地址。支持的音视频格式以播放设备为准。", style = MaterialTheme.typography.bodySmall)
             if (searching) LinearProgressIndicator(Modifier.fillMaxWidth())
             message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -81,14 +88,29 @@ import com.shadow.media.playback.castMimeType
             Text(state.deviceName.orEmpty())
             state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Text("${dlnaTime(state.positionMs)} / ${dlnaTime(state.durationMs)}")
-            if (state.durationMs > 0) {
-                var target by remember(state.positionMs) { mutableFloatStateOf(state.positionMs.toFloat()) }
-                Slider(target.coerceIn(0f, state.durationMs.toFloat()), { target = it }, onValueChangeFinished = { cast.seek(target.toLong()) }, valueRange = 0f..state.durationMs.toFloat())
-            }
+            if (state.durationMs > 0) CastSeekSlider(state) { cast.seek(it) }
             Row {
                 TextButton(enabled = state.connected, onClick = { cast.seek((state.positionMs - 10_000).coerceAtLeast(0)) }) { Text("快退 10 秒") }
                 TextButton(enabled = state.connected, onClick = { cast.seek((state.positionMs + 10_000).coerceAtMost(state.durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE)) }) { Text("快进 10 秒") }
             }
         }
     }, confirmButton = { TextButton(onClick = { expanded = false }) { Text("关闭") } }, dismissButton = { TextButton(onClick = { cast.stop(); expanded = false }) { Text("停止投屏") } })
+}
+
+@Composable
+internal fun CastSeekSlider(state: CastPlaybackState, seek: (Long) -> Unit) {
+    key(state.deviceName, state.title, state.connected) {
+        var preview by remember { mutableStateOf<Long?>(null) }
+        MediaSlider(
+            value = (preview ?: state.positionMs).toFloat(),
+            onValueChange = { preview = it.toLong() },
+            onValueChangeFinished = {
+                val target = preview
+                preview = null
+                if (state.connected && target != null) seek(target.coerceIn(0L, state.durationMs))
+            },
+            valueRange = 0f..state.durationMs.toFloat(),
+            enabled = state.connected,
+        )
+    }
 }

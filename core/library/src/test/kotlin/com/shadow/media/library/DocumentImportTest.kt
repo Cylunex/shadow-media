@@ -120,13 +120,13 @@ class DocumentImportTest {
     @Test fun subtitlesRespectDottedTitlesLanguageSuffixesAndPerVideoLimit() = runBlocking {
         val videos = LocalVideoRepository(app)
         app.getSharedPreferences("local_videos", 0).edit().putStringSet("folders", setOf(directory.toString())).commit()
-        pages = listOf("Film.mp4", "Film.Cut.mkv", "film.cut.ZH.srt", "Film.extra.ass", "Film2.zh.srt") +
-            List(20) { "Film.$it.vtt" }
+        val tracks = "zh en fr de ja ko it es pt tr ru ar nl vi th pl fi el id sv".split(' ').map { "Film.$it.vtt" }
+        pages = listOf("Film.mp4", "Film.Cut.mkv", "film.cut.ZH.srt", "Film.extra.ass", "Film2.zh.srt", "Film.1.vtt") + tracks
         videos.refresh()
         suspend fun subtitles(name: String) = videos.resolve(UnifiedPlaybackRequest(videos.videos().single { it.title == name }.key))
             .single().subtitles.map { it.label }
         assertEquals(listOf("film.cut.ZH.srt"), subtitles("Film.Cut.mkv"))
-        assertEquals(listOf("film.cut.ZH.srt", "Film.extra.ass") + List(14) { "Film.$it.vtt" }, subtitles("Film.mp4"))
+        assertEquals(tracks.take(16), subtitles("Film.mp4"))
     }
 
     @Test fun musicWalkKeepsFolderNamesAndMatchesLyricsWithoutPerSongNameQueries() = runBlocking {

@@ -1,5 +1,9 @@
 package com.shadow.media
 
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.shadow.media.model.NetworkStorageConnection
 import com.shadow.media.model.NetworkStorageHealth
 import com.shadow.media.model.NetworkStorageKind
@@ -17,7 +21,6 @@ internal data class NetworkStorageUiState(
     val networkStorageName: String = "",
     val networkStorageAddress: String = "",
     val networkStorageUsername: String = "",
-    val networkStoragePassword: String = "",
     val networkStorageDomain: String = "",
     val networkStorageShare: String = "",
     val networkStorageRootPath: String = "/",
@@ -35,6 +38,8 @@ internal class NetworkStorageController(
     private val providersChanged: () -> Unit,
     private val reportError: (String) -> Unit,
 ) {
+    internal var networkStoragePassword by mutableStateOf(TextFieldState())
+        private set
     private val mutableState = MutableStateFlow(NetworkStorageUiState())
     val state = mutableState.asStateFlow()
     private var storageProbeRequest: Job? = null
@@ -51,7 +56,7 @@ internal class NetworkStorageController(
     fun updateNetworkStorageName(value: String) = update { copy(networkStorageName = value, networkStorageMessage = null) }
     fun updateNetworkStorageAddress(value: String) = update { copy(networkStorageAddress = value, networkStorageMessage = null) }
     fun updateNetworkStorageUsername(value: String) = update { copy(networkStorageUsername = value, networkStorageMessage = null) }
-    fun updateNetworkStoragePassword(value: String) = update { copy(networkStoragePassword = value, networkStorageMessage = null) }
+    fun onNetworkStoragePasswordEdited() = update { copy(networkStorageMessage = null) }
     fun updateNetworkStorageDomain(value: String) = update { copy(networkStorageDomain = value, networkStorageMessage = null) }
     fun updateNetworkStorageShare(value: String) = update { copy(networkStorageShare = value, networkStorageMessage = null) }
     fun updateNetworkStorageRootPath(value: String) = update { copy(networkStorageRootPath = value, networkStorageMessage = null) }
@@ -68,7 +73,7 @@ internal class NetworkStorageController(
             kind = snapshot.networkStorageKind,
             address = snapshot.networkStorageAddress.trim(),
             username = snapshot.networkStorageUsername.trim(),
-            password = snapshot.networkStoragePassword,
+            password = networkStoragePassword.text.toString(),
             domain = snapshot.networkStorageDomain.trim(),
             share = snapshot.networkStorageShare.trim(),
             rootPath = snapshot.networkStorageRootPath.trim().ifBlank { "/" },
@@ -88,6 +93,7 @@ internal class NetworkStorageController(
                 providersChanged()
                 status
             }.onSuccess { status ->
+                networkStoragePassword = TextFieldState()
                 update {
                     copy(
                         networkStorages = networkStorageStore.loadAll(),
@@ -95,7 +101,6 @@ internal class NetworkStorageController(
                         networkStorageName = "",
                         networkStorageAddress = "",
                         networkStorageUsername = "",
-                        networkStoragePassword = "",
                         networkStorageDomain = "",
                         networkStorageShare = "",
                         networkStorageRootPath = "/",

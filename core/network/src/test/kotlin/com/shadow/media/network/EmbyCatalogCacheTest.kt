@@ -9,6 +9,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EmbyCatalogCacheTest {
+    @Test fun overlayBindsOnlyVisibleIdsAndChunksLongEpisodeLists() = runBlocking {
+        val session = EmbySession("https://example.com", "server", "one", "A", "test", false)
+        val queries = mutableListOf<List<*>>()
+        val dao = Proxy.newProxyInstance(LibraryStateDao::class.java.classLoader, arrayOf(LibraryStateDao::class.java)) { _, method, args ->
+            assertEquals("favoritesForItems", method.name)
+            assertEquals(session.providerId, args[0])
+            val ids = args[1] as List<*>
+            queries += ids
+            listOf(ItemFavorite(ids.first() as String, true))
+        } as LibraryStateDao
+        val remote = Proxy.newProxyInstance(EmbyRepository::class.java.classLoader, arrayOf(EmbyRepository::class.java)) { _, _, _ ->
+            error("Reading favorites must stay local")
+        } as EmbyRepository
+        val state = EmbyUserState(dao, remote)
+        val rows = List(2001) { BaseItemDto(it.toString(), "Episode").toModel() }
+        assertTrue(state.overlay(session, emptyList()).isEmpty())
+        assertTrue(queries.isEmpty())
+        val overlay = state.overlay(session, rows)
+        assertEquals(listOf(900, 900, 201), queries.map { it.size })
+        assertEquals(rows.map { it.id }, queries.flatten())
+        assertEquals(listOf("0", "900", "1800"), overlay.filter { it.favorite }.map { it.id })
+        assertSame(rows[1], overlay[1])
+    }
+
     private fun memory(failure: (String) -> Throwable? = { null }): Pair<EmbyCatalogCache, MutableMap<String, CatalogPageEntity>> {
         val pages = mutableMapOf<String, CatalogPageEntity>()
         val dao = Proxy.newProxyInstance(LibraryStateDao::class.java.classLoader, arrayOf(LibraryStateDao::class.java)) { _, method, args ->

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
@@ -20,7 +21,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -702,8 +702,8 @@ private fun splitTags(text: String) = text.split(',', '，').map(String::trim).f
     var name by remember { mutableStateOf(existing?.name ?: "Shadow Novel") }
     var url by remember { mutableStateOf(existing?.url.orEmpty()) }
     var username by remember { mutableStateOf(existing?.username.orEmpty()) }
-    var password by remember { mutableStateOf(existing?.password.orEmpty()) }
-    var token by remember { mutableStateOf(existing?.token.orEmpty()) }
+    val password = remember(existing) { TextFieldState(existing?.password.orEmpty()) }
+    val token = remember(existing) { TextFieldState(existing?.token.orEmpty()) }
     var allowHttp by remember { mutableStateOf(existing?.allowHttp ?: false) }
     var error by remember { mutableStateOf<String?>(null) }
     var unified by remember { mutableStateOf(existing == null || existing.oidcIssuer.isNotBlank()) }
@@ -719,17 +719,17 @@ private fun splitTags(text: String) = text.split(',', '，').map(String::trim).f
             item { Text("在系统浏览器中登录统一账号，登录后自动返回；同一账号续期保留下载和待同步进度。") }
             item { Button(enabled = !busy, onClick = { onLogin(name.trim().ifBlank { "Shadow Novel" }, url.trim()) }, modifier = Modifier.fillMaxWidth()) { Text("登录统一账号") } }
         } else {
-        item { OutlinedTextField(username, { username = it }, Modifier.fillMaxWidth(), label = { Text("Basic 用户名（可选）") }) }
-        item { OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("Basic 密码") }, visualTransformation = PasswordVisualTransformation()) }
-        item { OutlinedTextField(token, { token = it }, Modifier.fillMaxWidth(), label = { Text("Bearer Token（可选，优先于 Basic）") }, visualTransformation = PasswordVisualTransformation()) }
-        item { Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(allowHttp, { allowHttp = it }); Text("允许 HTTP 明文连接（含凭据）") } }
-        item { Text("修改地址或凭据会建立新账号作用域；旧下载和待同步进度保留。仅改名不影响同步。", style = MaterialTheme.typography.bodySmall) }
-        (error ?: operationError)?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
-        item { Button(enabled = !busy, onClick = { try {
-            require(name.isNotBlank()) { "请输入名称" }
-            val value = CatalogConnection(existing?.id ?: java.util.UUID.randomUUID().toString(), name.trim(), CatalogKind.OPDS, url.trim(), username, password, token.trim(), allowHttp)
-            value.base(); onSave(value)
-        } catch (e: Exception) { error = e.message } }, modifier = Modifier.fillMaxWidth()) { Text(if (busy) "正在验证…" else "验证并保存") } }
+            item { OutlinedTextField(username, { username = it }, Modifier.fillMaxWidth(), label = { Text("Basic 用户名（可选）") }) }
+            item { CredentialField(password, "Basic 密码", Modifier.fillMaxWidth()) }
+            item { CredentialField(token, "Bearer Token（可选，优先于 Basic）", Modifier.fillMaxWidth()) }
+            item { Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(allowHttp, { allowHttp = it }); Text("允许 HTTP 明文连接（含凭据）") } }
+            item { Text("修改地址或凭据会建立新账号作用域；旧下载和待同步进度保留。仅改名不影响同步。", style = MaterialTheme.typography.bodySmall) }
+            (error ?: operationError)?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
+            item { Button(enabled = !busy, onClick = { try {
+                require(name.isNotBlank()) { "请输入名称" }
+                val value = CatalogConnection(existing?.id ?: java.util.UUID.randomUUID().toString(), name.trim(), CatalogKind.OPDS, url.trim(), username, password.text.toString(), token.text.toString().trim(), allowHttp)
+                value.base(); onSave(value)
+            } catch (e: Exception) { error = e.message } }, modifier = Modifier.fillMaxWidth()) { Text(if (busy) "正在验证…" else "验证并保存") } }
         }
     } }
 }

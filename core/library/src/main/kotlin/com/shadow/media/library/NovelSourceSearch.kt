@@ -19,6 +19,14 @@ data class NovelSourceFeatures(
 fun novelPreviewUrl(row: JSONObject) = row.novelId("chapter_url")?.takeIf { row.optBoolean("readable", true) }
 
 private fun JSONObject.candidateRevision(): Long? = (opt("revision") as? Number)?.toLong()?.takeIf { it >= 0 }
+
+private fun JSONObject.matchesPreviewSource(row: JSONObject): Boolean {
+    fun matches(source: JSONObject) =
+        (source.novelId("provider_id") ?: row.novelId("provider_id")) == row.novelId("provider_id") &&
+            (source.novelId("bookUrl") ?: row.novelId("bookUrl")) == row.novelId("bookUrl")
+    return matches(this) && optJSONObject("source")?.let(::matches) != false
+}
+
 private fun JSONObject.guardSource(row: JSONObject, features: NovelSourceFeatures) {
     if (features.revisionGuard) put("expected_provider_revision", requireNotNull(row.candidateRevision()) {
         "候选缺少书源修订，请重新搜索"
@@ -127,8 +135,14 @@ class NovelSourceSearch(private val api: NovelApi, private val waitMillis: Long 
                     source.candidateRevision() == trial.revision)) { "书源已变化，请重新搜索" }
             }
             receipt.novelId("job_id") ?: run {
-                require(!trial.toc && !includeBody) { "试读任务未获确认，请重试" }
-                return receipt
+                if (!trial.toc) return receipt
+                // Older services can return the directory and sample directly, without a polling job.
+                require(!features.previewTiming && !features.revisionGuard &&
+                    receipt.optJSONObject("toc")?.optJSONArray("items") != null &&
+                    receipt.novelId("error") == null && receipt.novelId("toc_error") == null
+                ) { "试读任务未获确认，请重试" }
+                require(receipt.matchesPreviewSource(row)) { "试读书源已变化，请重新搜索" }
+                return checkedPreview(receipt, includeBody)
             }
         }
         if (features.previewTiming) synchronized(activeTrials) {
@@ -164,6 +178,10 @@ class NovelSourceSearch(private val api: NovelApi, private val waitMillis: Long 
                 "试读请求或书源已变化，请重新搜索"
             }
         }
+        return checkedPreview(result, includeBody)
+    }
+
+    private fun checkedPreview(result: JSONObject, includeBody: Boolean): JSONObject {
         if (includeBody) require(result.novelId("error") == null && result.novelId("toc_error") == null &&
             result.novelId("sample_error") == null && result.optJSONObject("sample")?.novelId("text") != null) {
             "试读正文为空或未完整解析，请重新试读"
@@ -175,9 +193,7 @@ class NovelSourceSearch(private val api: NovelApi, private val waitMillis: Long 
     suspend fun previewChapter(connection: CatalogConnection, row: JSONObject, directory: JSONObject, chapterUrl: String,
         previousJob: String? = null, features: NovelSourceFeatures = NovelSourceFeatures(), onJob: (String?) -> Unit = {}): JSONObject {
         fun containsChapter(result: JSONObject): Boolean {
-            val source = result.optJSONObject("source") ?: result
-            if (source.novelId("provider_id")?.let { it != row.novelId("provider_id") } == true ||
-                source.novelId("bookUrl")?.let { it != row.novelId("bookUrl") } == true) return false
+            if (!result.matchesPreviewSource(row)) return false
             return novelPreviewChapters(result, "", false).singleOrNull {
                 it.novelId("chapter_url") == chapterUrl
             }?.let(::novelPreviewUrl) == chapterUrl

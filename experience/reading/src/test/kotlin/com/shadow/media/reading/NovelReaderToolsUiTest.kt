@@ -8,7 +8,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import com.shadow.media.database.NovelPublicationEntity
 import com.shadow.media.library.*
@@ -16,7 +16,6 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.StandardTestDispatcher
 import okhttp3.mockwebserver.*
 import org.json.JSONObject
 import org.junit.*
@@ -34,8 +33,7 @@ class NovelReaderToolsUiTest {
         if (requestUrl!!.encodedPath.startsWith("/api/v1/jobs/")) it.substringBefore('?') else it
     }
     // Room callbacks can resume an unconfined recomposition on a thread without an Android Looper.
-    @OptIn(ExperimentalTestApi::class)
-    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>(effectContext = StandardTestDispatcher())
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
     private val server = MockWebServer()
     private val requests = CopyOnWriteArrayList<Pair<String, String>>()
     private lateinit var c: CatalogConnection
@@ -119,7 +117,7 @@ class NovelReaderToolsUiTest {
         val versions = (1..40).joinToString(",") { """{"id":"v$it","state":"ready","label":"来源 $it"}""" }
         handler = { request -> if (request.route() == "/api/v1/works/work") {
             if (failRefresh) MockResponse().setResponseCode(503).setBody("{}").setBodyDelay(1, TimeUnit.SECONDS)
-            else json("""{"id":"work","versions":[$versions]}""")
+            else json("""{"id":"work","versions":[$versions],"previous_cached_versions":[{"id":"v20","label":"旧记录"}]}""")
         } else json("{}") }
         val repo = repository(); val state = NovelReaderSourceState(); val pub = publication()
         compose.setContent { MaterialTheme { Surface { Column(Modifier.fillMaxSize()) {
@@ -215,7 +213,7 @@ class NovelReaderToolsUiTest {
         waitText("章节 0")
         compose.onNodeWithContentDescription("下一页目录").performClick()
         waitText("章节 100")
-        compose.onNode(hasScrollAction()).performScrollToNode(hasText("章节 120"))
+        scrollToItem("c120", "章节 120")
         compose.onNodeWithText("返回书源列表").performClick()
         compose.onNodeWithText("主书源 · 当前").performClick()
         waitText("章节 120")
@@ -249,8 +247,8 @@ class NovelReaderToolsUiTest {
         compose.onNodeWithText("搜索可用书源").performScrollTo().performClick()
         waitText("重试原搜索")
         assertNotNull(state.previousResult)
-        compose.onNode(hasScrollAction()).performScrollToNode(hasText("旧结果"))
-        compose.onNodeWithText("旧结果").assertIsDisplayed()
+        val oldResult = requireNotNull(state.previousResult).novelObjects("items").single()
+        scrollToItem("result:" + novelSourceIdentity(oldResult), "旧结果")
         compose.runOnIdle { state.filter = state.filter.copy(tags = listOf("无匹配标签")) }
         compose.onNodeWithText("搜索可用书源").performScrollTo().performClick()
         waitText("当前范围没有可搜索书源")
@@ -317,6 +315,19 @@ class NovelReaderToolsUiTest {
         assertFalse(requests.any { it.first.contains("progress") })
     }
 
+    private fun scrollToItem(key: String, label: String) {
+        // A running search can resize the controls. Target the key, then wait for the
+        // dispatched scroll and the new item's layout instead of scanning viewports.
+        val list = compose.onNode(hasScrollToKeyAction())
+        val item = compose.onNodeWithText(label)
+        list.performScrollToKey(key)
+        compose.waitUntil(10_000) { item.isDisplayed() }
+        item.assertIsDisplayed()
+    }
+
+    private fun showTrialAction(source: String) =
+        scrollToItem("result:" + novelSourceIdentity(JSONObject(source)), "试读并核对章节")
+
     @Test fun partialSearchResultsCanOpenTheirDirectoryWhileOtherSourcesAreStillSearching() {
         val source = """{"provider_id":"s","provider_name":"备用站点","bookUrl":"https://example.com/book","name":"山海来信","author":"行舟","capabilities":["detail","toc","chapter"],"auto_bind":{"status":"bound","work_id":"work","binding_id":"b"}}"""
         handler = { request -> when (request.route()) {
@@ -324,6 +335,7 @@ class NovelReaderToolsUiTest {
             "/api/v1/integration" -> json("""{"capabilities":{"source_search_modes":true,"source_intake_reuse":true,"source_search_auto_bind":true}}""")
             "/api/v1/search-jobs" -> json("""{"job_id":"search"}""")
             "/api/v1/jobs/search" -> json("""{"state":"running","result":{"items":[$source]}}""")
+            "/api/v1/source-previews" -> json("""{"toc":{"items":[{"title":"核对章","chapter_url":"https://example.com/1"}]}}""")
             "/api/v1/source-results/collect" -> json("""{"work_id":"work","binding_id":"b","job_id":"toc"}""")
             "/api/v1/jobs/toc" -> json("""{"state":"succeeded","result":{"version_id":"v2"}}""")
             else -> json("""{"version_id":"v2","total":0,"offset":0,"limit":100,"next_offset":null,"items":[]}""")
@@ -334,11 +346,17 @@ class NovelReaderToolsUiTest {
         } } } }
         waitText("主书源")
         compose.onNodeWithText("搜索可用书源").performScrollTo().performClick()
-        compose.waitUntil(10_000) { state.autoReceipts.size == 1 }
+        compose.waitUntil(10_000) { state.result?.novelObjects("items")?.size == 1 }
+        assertFalse(JSONObject(requests.single { it.first == "/api/v1/search-jobs" }.second).has("work_id"))
+        showTrialAction(source)
+        compose.onNodeWithText("试读并核对章节").performClick()
+        // The underlying button also contains “核对章”. Wait for the actual chapter in the dialog.
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithText("核对章").fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodes(hasText("关联并选章") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
         assertFalse(requests.any { it.first.endsWith("/collect") || it.first == "/api/v1/jobs/toc" })
-        assertEquals("work", JSONObject(requests.single { it.first == "/api/v1/search-jobs" }.second).getString("work_id"))
-        compose.onNode(hasScrollAction()).performScrollToNode(hasText("已自动关联 · 选择章节"))
-        compose.onNodeWithText("已自动关联 · 选择章节").performClick()
+        compose.onNodeWithText("关联并选章").assertIsEnabled().performClick()
         waitText("续读此来源")
         val body = JSONObject(requests.single { it.first == "/api/v1/source-results/collect" }.second)
         assertEquals("work", body.getString("work_id")); assertFalse(body.has("create_new"))
@@ -364,14 +382,15 @@ class NovelReaderToolsUiTest {
         } } } }
         waitText("搜索可用书源")
         compose.onNodeWithText("搜索可用书源").performScrollTo().performClick()
-        waitText("关联并选择章节")
+        compose.waitUntil(10_000) { state.result?.novelObjects("items")?.size == 1 }
+        showTrialAction(source)
         compose.onNodeWithText("停止搜索").assertIsDisplayed().performClick()
         waitText("搜索已停止，已返回结果保留")
         compose.onNodeWithText("只看同名同作者").performScrollTo().performClick()
         waitText("暂无同名同作者结果")
-        compose.onNodeWithText("关联并选择章节").assertDoesNotExist()
+        compose.onNodeWithText("试读并核对章节").assertDoesNotExist()
         compose.onNodeWithText("只看同名同作者").performScrollTo().performClick()
-        waitText("关联并选择章节")
+        showTrialAction(source)
         assertEquals(1, requests.count { it.first == "/api/v1/search-jobs" })
         assertEquals(1, requests.count { it.first.endsWith("/cancel") })
         assertFalse(requests.any { it.first.endsWith("/collect") })
@@ -497,7 +516,7 @@ class NovelReaderToolsUiTest {
         assertTrue(requests.first().first.contains("anchor_id=saved"))
         compose.onNodeWithText("搜索全书章节标题").performTextInput("云中")
         compose.onNode(hasSetTextAction()).performImeAction()
-        waitText("找到 1 节")
+        waitText("找到 1 项")
         compose.onNodeWithText("缓存与下载").performClick()
         compose.onNodeWithText("从当前缓存 50 节").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("选择范围").performScrollTo().performClick()
@@ -518,7 +537,7 @@ class NovelReaderToolsUiTest {
         val before = requests.size
         compose.onNodeWithContentDescription("更多目录操作").performClick()
         compose.onNodeWithText("只看已下载").performClick()
-        waitText("已下载 · 220 节")
+        waitText("已下载 · 220 项")
         compose.onNodeWithText("搜索已下载章节标题").performTextInput("220章")
         compose.onNode(hasSetTextAction()).performImeAction()
         waitText("本机第220章")

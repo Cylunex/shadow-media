@@ -2,18 +2,17 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
 
 android {
     namespace = "com.shadow.media"
-    compileSdk = 36
+    compileSdk { version = release(37) { minorApiLevel = 1 } }
 
     defaultConfig {
         applicationId = "com.shadow.media"
         minSdk = 26
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 54
         versionName = "1.1.35"
     }
@@ -28,6 +27,7 @@ android {
         debug { isMinifyEnabled = false }
         release {
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -40,7 +40,7 @@ android {
             matchingFallbacks += "release"
         }
     }
-    sourceSets.getByName("benchmark").assets.srcDir(rootProject.file("fixtures/reading"))
+    sourceSets.getByName("benchmark").assets.directories.add(rootProject.file("fixtures/reading").path)
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -62,9 +62,10 @@ dependencies {
     implementation(project(":core:library"))
     implementation(project(":experience:audio"))
     implementation(project(":experience:reading"))
-    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+    coreLibraryDesugaring(libs.desugar.jdk)
 
     implementation(libs.androidx.core.ktx)
+    implementation(libs.timber)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
@@ -80,22 +81,24 @@ dependencies {
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)
     implementation(libs.media3.ui.compose.material3)
-    implementation("androidx.media3:media3-ui:${libs.versions.media3.get()}")
+    implementation(libs.media3.ui)
     implementation(libs.paging.compose)
-    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
+    implementation(libs.androidx.profileinstaller)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation(libs.junit)
-    testImplementation("com.squareup.okhttp3:mockwebserver:5.1.0")
+    testImplementation(libs.mockwebserver)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(platform(libs.androidx.compose.bom))
-    testImplementation("androidx.compose.ui:ui-test-junit4")
-    testImplementation("org.robolectric:robolectric:4.17")
+    testImplementation(libs.androidx.compose.ui.test.junit4)
+    testImplementation(libs.robolectric)
     implementation(libs.androidx.work.runtime.ktx)
-    debugImplementation("androidx.compose.ui:ui-test-manifest")
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
 }
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    maxHeapSize = "1024m"
+    jvmArgs("-XX:+ExitOnOutOfMemoryError")
     inputs.property("mdcValidationReceipt", providers.environmentVariable("MDC_VALIDATION_RECEIPT").orElse(""))
     inputs.property("mdcValidationUrl", providers.environmentVariable("MDC_VALIDATION_URL").orElse(""))
     inputs.property("mdcAssociationConfig", providers.environmentVariable("MDC_ASSOCIATION_CONFIG").orElse(""))
@@ -107,6 +110,7 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
 tasks.register("writeRuntimeInventory") {
     val output = layout.buildDirectory.file("reports/runtime-artifacts.tsv")
     outputs.file(output)
+    outputs.upToDateWhen { false } // Resolve the current graph even if a prior inventory exists.
     doLast {
         val rows = listOf("releaseRuntimeClasspath", "coreLibraryDesugaring").flatMap { configuration -> configurations.getByName(configuration).incoming.artifactView {
             componentFilter { it is org.gradle.api.artifacts.component.ModuleComponentIdentifier }

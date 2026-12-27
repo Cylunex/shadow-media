@@ -2,7 +2,6 @@
 package com.shadow.media
 
 import android.content.Context
-import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -12,6 +11,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.shadow.media.audio.MediaOfflineStore
 import com.shadow.media.audio.localAudioUri
@@ -41,7 +41,7 @@ internal fun CommuteAudioRow.choice(): CommuteChoice? {
 
 private suspend fun CommuteAudioRow.hasOfflineBytes(context: Context): Boolean {
     if (downloaded && MediaOfflineStore.get(context).available(asset)) return true
-    val uri = Uri.parse(asset.localUri)
+    val uri = asset.localUri.toUri()
     if (asset.providerId != "local" || !localAudioUri(uri)) return false
     return try {
         if (uri.scheme == "file") File(uri.path.orEmpty()).let { it.isFile && it.canRead() && it.length() > 0 }
@@ -103,10 +103,13 @@ internal suspend fun commuteChoices(rows: List<CommuteAudioRow>, minutes: Int, a
                         item { Text(listOf("这段时间能听完", "可以先听一段", "时长未知")[group], style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp)) }
                         items(choices, key = { it.row.asset.id }) { choice ->
                             val asset = choice.row.asset
-                            ListItem(headlineContent = { Text(asset.title) }, supportingContent = {
-                                val from = if (choice.position > 0) "从 %d:%02d 继续".format(choice.position / 60_000, choice.position / 1000 % 60) else "从头听"
-                                Text(from + (choice.remaining?.let { " · 剩余约 ${(it - 1) / 60_000 + 1} 分钟" } ?: ""))
-                            }, trailingContent = { TextButton(onClick = { onPlay(asset) }) { Text("播放") } })
+                            ListItem(
+                                supportingContent = {
+                                    val from = if (choice.position > 0) "从 %d:%02d 继续".format(choice.position / 60_000, choice.position / 1000 % 60) else "从头听"
+                                    Text(from + (choice.remaining?.let { " · 剩余约 ${(it - 1) / 60_000 + 1} 分钟" } ?: ""))
+                                },
+                                trailingContent = { TextButton(onClick = { onPlay(asset) }) { Text("播放") } },
+                            ) { Text(asset.title) }
                         }
                     }
                 }

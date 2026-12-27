@@ -3,12 +3,25 @@ package com.shadow.media
 import com.shadow.media.model.BrowseRequest
 import com.shadow.media.model.MediaFilter
 import com.shadow.media.model.MediaItem
+import com.shadow.media.model.MediaLibrary
 import com.shadow.media.model.MediaPage
 import com.shadow.media.model.MediaSort
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 internal data class FeedPageKey(val start: Int, val randomSample: Boolean = false)
+
+/** Resuming from the library picker has no poster wall to return to. */
+internal fun MainUiState.startingFeed(library: MediaLibrary, filter: FeedFilter) = copy(
+    feedFilter = filter,
+    selectedLibrary = library,
+    items = emptyList(),
+    feedMode = true,
+    feedAppendFailed = false,
+    playerReturnScreen = screen,
+    isLoading = true,
+    errorMessage = null,
+)
 
 /** One cursor per library/filter visit. Source offsets advance before client-side filtering. */
 internal class FeedPagination(

@@ -37,8 +37,13 @@ internal fun NovelDownloadPanel(repository: NovelRepository, connection: Catalog
         ModalBottomSheet(onDismissRequest = { choosing = null }) {
             Column(Modifier.padding(20.dp)) {
                 OutlinedTextField(chapterQuery, { chapterQuery = it }, label = { Text("查找章节") }, singleLine = true)
+                val chapters = remember(directory, chapterQuery) {
+                    val term = SearchText.fold(chapterQuery.trim())
+                    directory?.novelObjects("items").orEmpty().filter {
+                        it.optBoolean("readable") && (term.isEmpty() || SearchText.fold(it.optString("title")).contains(term, true))
+                    }
+                }
                 androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 420.dp)) {
-                    val chapters = directory?.novelObjects("items").orEmpty().filter { it.optBoolean("readable") && SearchText.contains(it.optString("title"), chapterQuery) }
                     items(chapters.size) { index -> val chapter = chapters[index]
                         TextButton(onClick = {
                             val number = (chapter.novelRowOffset() + 1).toString()

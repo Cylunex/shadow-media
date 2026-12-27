@@ -636,11 +636,9 @@ class SharedPreferencesExternalSourceStore(
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
         val encrypted = cipher.doFinal(json.encodeToString(stored).encodeToByteArray())
         val payload = cipher.iv + encrypted
-        check(
-            preferences.edit()
-                .putString(KEY_SOURCES, Base64.encodeToString(payload, Base64.NO_WRAP))
-                .commit()
-        ) { "无法保存外部源订阅" }
+        check(preferences.commitChanges {
+            putString(KEY_SOURCES, Base64.encodeToString(payload, Base64.NO_WRAP))
+        }) { "无法保存外部源订阅" }
     }
 
     private fun secretKey(): SecretKey {

@@ -72,6 +72,14 @@ internal class VideoProgressBudget(
     private var rendered = false
     private var fired = false
 
+    fun reset() {
+        previous = null
+        lastPosition = null
+        accumulated = 0L
+        rendered = false
+        fired = false
+    }
+
     fun sample(time: Long, positionMs: Long, active: Boolean, frame: Boolean): Boolean {
         if (fired) return false
         val since = previous

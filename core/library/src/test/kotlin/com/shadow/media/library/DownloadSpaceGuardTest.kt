@@ -4,6 +4,11 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DownloadSpaceGuardTest {
+    @Test fun invalidFreeSpaceCannotOverflowAndNegativeReservationsAreRejected() {
+        assertFalse(DownloadSpaceGuard(100) { Long.MIN_VALUE }.allowsWrite(1))
+        assertThrows(IllegalArgumentException::class.java) { DownloadSpaceGuard(-1) { 0 } }
+    }
+
     @Test fun largeTransfersProbeOncePerMiBAndSlowTransfersRecheckAfterOneSecond() {
         var probes = 0
         val guard = DownloadSpaceGuard(1024) { probes++; 10L * 1024 * 1024 }

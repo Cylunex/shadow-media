@@ -37,7 +37,8 @@ class PlaybackTransitionTest {
             val request = UnifiedPlaybackRequest(MediaKey(tv.descriptor.id, "site:show:a"))
             val url = if (proxy) "/api/media/v1/tvbox/stream/${"a".repeat(32)}/${"b".repeat(16)}" else "https://example.com/new"
             val payload = JSONObject().put("url", url).put("headers", JSONObject()).put("mime_type", "video/mp4")
-            server.enqueue(MockResponse().setBody(if (proxy) """{"features":["tvbox_stream"]}""" else """{"features":["tvbox_v1"]}"""))
+            val capability = if (proxy) "tvbox_stream" else "tvbox_v1"
+            server.enqueue(MockResponse().setBody("""{"features":["$capability","tvbox_playback_policy_v1"]}"""))
             server.enqueue(MockResponse().setBody(payload.toString()))
             val legacy = tv.resolveEpisode(request, emptySet(), true)
             assertEquals(request.key, legacy.key)
@@ -48,6 +49,11 @@ class PlaybackTransitionTest {
                 .put("chosen", JSONObject("""{"id":"b","line":"B","season":2,"number":5}"""))
                 .put("fallback_reason", "unavailable")
             server.enqueue(MockResponse().setBody(payload.toString()))
+            server.enqueue(MockResponse().setBody("""{
+                "site_id":"site","id":"show","title":"剧集","episodes_complete":true,"episodes":[
+                    {"id":"a","title":"第5集","line":"A","season":2,"number":5},
+                    {"id":"b","title":"第5集","line":"B","season":2,"number":5}
+                ]}"""))
             val switched = tv.resolveEpisode(request, emptySet(), true)
             assertTrue(switched.confirmed)
             assertEquals(request.key, switched.requested)
@@ -56,6 +62,7 @@ class PlaybackTransitionTest {
             assertEquals(setOf("site:show:a"), switched.failed)
             assertEquals("try1", switched.attemptId)
             server.takeRequest()
+            assertEquals("/api/media/v1/tvbox/sites/site/items/show", server.takeRequest().path)
             server.enqueue(MockResponse().setBody(payload.toString()))
             assertTrue(runCatching { tv.resolveEpisode(request, emptySet(), false) }.isFailure)
             assertEquals("locked", JSONObject(server.takeRequest().body.readUtf8()).getString("policy"))
@@ -84,9 +91,11 @@ class PlaybackTransitionTest {
             assertTrue(result.confirmed)
             assertTrue(result.label.startsWith("B"))
             assertTrue(result.streams.single().second.id.endsWith(":b"))
+            server.enqueue(MockResponse().setBody("""{"features":["tvbox_playback_policy_v1"]}"""))
             server.enqueue(MockResponse().setBody(payload.toString()))
             assertTrue(runCatching { api.queueResolve(card, QueueChoice("a", null, "A")) }.isFailure)
             repeat(2) { server.takeRequest() }
+            assertEquals("/api/media/v1/capabilities", server.takeRequest().path)
             assertEquals("locked", JSONObject(server.takeRequest().body.readUtf8()).getString("policy"))
         }
     }

@@ -1,17 +1,16 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 package com.shadow.media.reading
 
-import com.shadow.media.library.novelRowOffset
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.os.Bundle
-import android.os.Build
-import android.graphics.drawable.ColorDrawable
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
@@ -19,28 +18,30 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.view.WindowCompat
+import androidx.core.content.edit
+import androidx.core.graphics.drawable.toDrawable
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.first
-import org.json.JSONObject
 import com.shadow.media.database.LibraryAssetEntity
 import com.shadow.media.database.NovelPublicationEntity
 import com.shadow.media.database.NovelReadingStateEntity
 import com.shadow.media.library.*
+import com.shadow.media.library.novelRowOffset
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
+import org.json.JSONObject
 
 /** TXT and Novel share the Legado-derived native layout and the existing atomic progress writer. */
 class NativeTextReaderActivity : ComponentActivity() {
@@ -66,7 +67,7 @@ class NativeTextReaderActivity : ComponentActivity() {
         val item = requireNotNull(asset)
         val position = chapter?.locator(offset)
         val key = readerBookSettingsKey(item.id, publication)
-        getSharedPreferences("reading_script", MODE_PRIVATE).edit().putString(key, mode.name).apply()
+        getSharedPreferences("reading_script", MODE_PRIVATE).edit { putString(key, mode.name) }
         open(item, position)
     }
     private var asset by mutableStateOf<LibraryAssetEntity?>(null)
@@ -160,7 +161,9 @@ class NativeTextReaderActivity : ComponentActivity() {
                 else view?.followSpeech(narrationOffset, playing.playing)
             }
         }
-                WindowCompat.setDecorFitsSystemWindows(window, false); applyWindow()
+        val transparent = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = transparent, navigationBarStyle = transparent)
+        applyWindow()
         setContent { Chrome() }
         lifecycleScope.launch {
             try {
@@ -239,7 +242,7 @@ class NativeTextReaderActivity : ComponentActivity() {
         val hints = getSharedPreferences("reader_hints", MODE_PRIVATE)
         if (!hints.getBoolean("gestures", false)) {
             message = "轻点中间打开菜单，左右两侧翻页；长按文字可选句。更多中可再次查看手势帮助。"
-            hints.edit().putBoolean("gestures", true).apply()
+            hints.edit { putBoolean("gestures", true) }
         }
     }
     private fun prefetchFollowing(pub: NovelPublicationEntity?, ordinal: Int) {
@@ -467,15 +470,7 @@ class NativeTextReaderActivity : ComponentActivity() {
             show(WindowInsetsCompat.Type.statusBars())
             if (style.fullScreen) hide(WindowInsetsCompat.Type.navigationBars()) else show(WindowInsetsCompat.Type.navigationBars())
         }
-        window.setBackgroundDrawable(ColorDrawable(appearance.paper.background))
-        @Suppress("DEPRECATION")
-        window.statusBarColor = android.graphics.Color.TRANSPARENT
-        @Suppress("DEPRECATION")
-        window.navigationBarColor = android.graphics.Color.TRANSPARENT
-        if (Build.VERSION.SDK_INT >= 29) {
-            window.isStatusBarContrastEnforced = false
-            window.isNavigationBarContrastEnforced = false
-        }
+        window.setBackgroundDrawable(appearance.paper.background.toDrawable())
         if (style.keepAwake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.attributes = window.attributes.apply { screenBrightness = style.brightness }
     }
@@ -559,8 +554,8 @@ class NativeTextReaderActivity : ComponentActivity() {
             val resumedPub = resumed?.let { novel.dao.publication(it.id) }
             if (asset?.id != item.id || chapter !== current) return@launch
             val sameBook = resumed != null && narrationBookKey(resumed.id, resumedPub) == narrationBookKey(item.id, pub)
-            val target = if (sameBook) resumed!!.id else item.id
-            val locator = if (sameBook) saved!!.optJSONObject("locator")?.toString() else null
+            val target = if (sameBook) resumed.id else item.id
+            val locator = if (sameBook) saved.optJSONObject("locator")?.toString() else null
             ReaderNarrationService.command(this@NativeTextReaderActivity, ReaderNarrationService.PLAY, target,
                 locator ?: legacy ?: start, ticket) { putExtra("book_key", narrationBookKey(item.id, pub)) }
         }
@@ -627,6 +622,7 @@ class NativeTextReaderActivity : ComponentActivity() {
             val snackbar = remember { SnackbarHostState() }
             val sourceState = remember(publication?.scope, publication?.workId) { NovelReaderSourceState() }
             var wordOptions by remember(asset?.id, chapter) { mutableStateOf<NativeMentionQuery?>(null) }
+            val gesturesAllowed by rememberUpdatedState(!menu && panel == null && excerpt == null && wordOptions == null)
             wordOptions?.let { selected ->
                 val current = chapter
                 val id = asset?.id
@@ -711,7 +707,10 @@ class NativeTextReaderActivity : ComponentActivity() {
                     reader.onError = { fatal = it; busy = false }
                     reader.onReady = ready@{
                         if (acquiring) return@ready
-                        busy = false; reader.isEnabled = true
+                        busy = false
+                        reader.isEnabled = true
+                        // Cached chapters can finish before the next AndroidView update.
+                        reader.gesturesEnabled = gesturesAllowed
                         // A resize or initial zero-size view may have missed the first warm layout.
                         warmedChapters[1]?.let { next ->
                             next.rendered?.let { rendered ->
@@ -728,7 +727,7 @@ class NativeTextReaderActivity : ComponentActivity() {
                 } }, update = {
                     it.onWordOptions = { selected -> if (!busy) wordOptions = selected }
                     it.wordScope = asset?.let { item -> readerBookSettingsKey(item.id, publication) }
-                    it.gesturesEnabled = !busy && !menu && panel == null && excerpt == null && wordOptions == null
+                    it.gesturesEnabled = !busy && gesturesAllowed
                     it.setPaperInsets(paperTopInset, paperBottomInset)
                 }, modifier = Modifier.fillMaxSize().statusBarsPadding()
                     .then(if (style.fullScreen) Modifier else Modifier.navigationBarsPadding()))

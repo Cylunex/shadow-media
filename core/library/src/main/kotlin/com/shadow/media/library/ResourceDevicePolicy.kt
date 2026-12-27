@@ -10,7 +10,7 @@ import android.os.BatteryManager
 object ResourceDevicePolicy {
     @Suppress("DEPRECATION")
     fun backgroundAllowed(context: Context): Boolean {
-        if (LibraryResources.offlineOnly || context.filesDir.usableSpace < 64L * 1024 * 1024) return false
+        if (LibraryResources.offlineOnly || context.filesDir.freeBytesForDownloads() < 64L * 1024 * 1024) return false
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
         if (connectivity.activeNetworkInfo?.isRoaming == true) return false
         if (connectivity.isActiveNetworkMetered && connectivity.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED) return false

@@ -4,25 +4,27 @@ Project license: GPL-3.0. Runtime inventory includes exact published artifact ha
 Original source and native rebuild provenance:
 https://github.com/fish2018/WebHTV/tree/4b50754d3a2902eb4f94361669aa52079f3a2917
 
-androidx.activity:activity-compose:1.12.4
+androidx.activity:activity-compose:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/activity/activity-compose/LICENSE.txt)
-androidx.activity:activity-ktx:1.12.4
+androidx.activity:activity-ktx:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/activity/activity-ktx/LICENSE.txt)
-androidx.activity:activity:1.12.4
+androidx.activity:activity:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/activity/activity/LICENSE.txt)
 androidx.annotation:annotation-experimental:1.5.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/annotation/annotation-experimental/LICENSE.txt)
-androidx.annotation:annotation-jvm:1.10.0
+androidx.annotation:annotation-jvm:1.11.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/annotation/annotation/LICENSE.txt)
-androidx.appcompat:appcompat-resources:1.7.1
+androidx.appcompat:appcompat-resources:1.8.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.appcompat:appcompat:1.7.1
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/appcompat/appcompat-resources/LICENSE.txt)
+androidx.appcompat:appcompat:1.8.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/appcompat/appcompat/LICENSE.txt)
 androidx.arch.core:core-common:2.2.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
 androidx.arch.core:core-runtime:2.2.0
@@ -34,65 +36,68 @@ androidx.autofill:autofill:1.0.0
 androidx.browser:browser:1.10.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/browser/browser/LICENSE.txt)
-androidx.collection:collection-jvm:1.5.0
+androidx.collection:collection-jvm:1.6.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/collection/collection/LICENSE.txt)
-androidx.collection:collection-ktx:1.5.0
+androidx.collection:collection-ktx:1.6.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/collection/collection-ktx/LICENSE.txt)
-androidx.compose.animation:animation-android:1.11.1
+androidx.compose.animation:animation-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/animation/animation/LICENSE.txt)
-androidx.compose.animation:animation-core-android:1.11.1
+androidx.compose.animation:animation-core-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/animation/animation-core/LICENSE.txt)
-androidx.compose.foundation:foundation-android:1.11.1
+androidx.compose.foundation:foundation-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/foundation/foundation/LICENSE.txt)
-androidx.compose.foundation:foundation-layout-android:1.11.1
+androidx.compose.foundation:foundation-layout-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/foundation/foundation-layout/LICENSE.txt)
-androidx.compose.material3:material3-android:1.4.0
+androidx.compose.material3:material3-android:1.5.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/material3/material3/LICENSE.txt)
+androidx.compose.material3:material3-ripple-android:1.5.0
+  The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/material3/material3-ripple/LICENSE.txt)
 androidx.compose.material:material-icons-core-android:1.7.8
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
 androidx.compose.material:material-icons-extended-android:1.7.8
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.compose.material:material-ripple-android:1.11.1
+androidx.compose.material:material-ripple-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/material/material-ripple/LICENSE.txt)
-androidx.compose.runtime:runtime-android:1.11.1
+androidx.compose.runtime:runtime-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/runtime/runtime/LICENSE.txt)
-androidx.compose.runtime:runtime-annotation-android:1.11.1
+androidx.compose.runtime:runtime-annotation-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/runtime/runtime-annotation/LICENSE.txt)
-androidx.compose.runtime:runtime-retain-android:1.11.1
+androidx.compose.runtime:runtime-retain-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/runtime/runtime-retain/LICENSE.txt)
-androidx.compose.runtime:runtime-saveable-android:1.11.1
+androidx.compose.runtime:runtime-saveable-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/runtime/runtime-saveable/LICENSE.txt)
-androidx.compose.ui:ui-android:1.11.1
+androidx.compose.ui:ui-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/ui/ui/LICENSE.txt)
-androidx.compose.ui:ui-geometry-android:1.11.1
+androidx.compose.ui:ui-geometry-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/ui/ui-geometry/LICENSE.txt)
-androidx.compose.ui:ui-graphics-android:1.11.1
+androidx.compose.ui:ui-graphics-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/ui/ui-graphics/LICENSE.txt)
-androidx.compose.ui:ui-text-android:1.11.1
+androidx.compose.ui:ui-text-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/ui/ui-text/LICENSE.txt)
-androidx.compose.ui:ui-tooling-preview-android:1.11.1
+androidx.compose.ui:ui-tooling-preview-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/ui/ui-tooling-preview/LICENSE.txt)
-androidx.compose.ui:ui-unit-android:1.11.1
+androidx.compose.ui:ui-unit-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/ui/ui-unit/LICENSE.txt)
-androidx.compose.ui:ui-util-android:1.11.1
+androidx.compose.ui:ui-util-android:1.13.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/compose/ui/ui-util/LICENSE.txt)
 androidx.concurrent:concurrent-futures-ktx:1.2.0
@@ -100,24 +105,24 @@ androidx.concurrent:concurrent-futures-ktx:1.2.0
   Notice 66b485e9a2b6ad08b4a4a97859e1e0c0751c12cedecc11bfc986778d644deb67 (META-INF/NOTICE.txt)
 androidx.concurrent:concurrent-futures:1.2.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.constraintlayout:constraintlayout-core:1.1.1
+androidx.constraintlayout:constraintlayout-core:1.1.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/constraintlayout/constraintlayout-core/LICENSE.txt)
-androidx.constraintlayout:constraintlayout:2.2.1
+androidx.constraintlayout:constraintlayout:2.2.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/constraintlayout/constraintlayout/LICENSE.txt)
 androidx.coordinatorlayout:coordinatorlayout:1.0.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.core:core-ktx:1.18.0
+androidx.core:core-ktx:1.20.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/core/core-ktx/LICENSE.txt)
 androidx.core:core-viewtree:1.0.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/core/core-viewtree/LICENSE.txt)
-androidx.core:core:1.18.0
+androidx.core:core:1.20.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/core/core/LICENSE.txt)
-androidx.core:core:1.18.0
+androidx.core:core:1.20.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/core/core/LICENSE.txt)
 androidx.cursoradapter:cursoradapter:1.0.0
@@ -126,7 +131,7 @@ androidx.customview:customview-poolingcontainer:1.0.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
 androidx.customview:customview:1.0.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.databinding:viewbinding:9.0.0
+androidx.databinding:viewbinding:9.3.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
 androidx.documentfile:documentfile:1.1.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
@@ -136,128 +141,134 @@ androidx.documentfile:documentfile:1.1.0
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/documentfile/documentfile/LICENSE.txt)
 androidx.drawerlayout:drawerlayout:1.0.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.dynamicanimation:dynamicanimation:1.0.0
+androidx.emoji2:emoji2-views-helper:1.7.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.emoji2:emoji2-views-helper:1.4.0
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/emoji2/emoji2-views-helper/LICENSE.txt)
+androidx.emoji2:emoji2:1.7.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.emoji2:emoji2:1.4.0
-  The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.exifinterface:exifinterface:1.4.1
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/emoji2/emoji2/LICENSE.txt)
+androidx.exifinterface:exifinterface:1.4.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/exifinterface/exifinterface/LICENSE.txt)
-androidx.fragment:fragment-ktx:1.8.9
+androidx.fragment:fragment-ktx:1.9.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.fragment:fragment:1.8.9
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/fragment/fragment-ktx/LICENSE.txt)
+androidx.fragment:fragment:1.9.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.graphics:graphics-path:1.0.1
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/fragment/fragment/LICENSE.txt)
+androidx.graphics:graphics-path:1.1.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/graphics/graphics-path/LICENSE.txt)
+androidx.graphics:graphics-shapes-android:1.1.0
+  The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/graphics/graphics-shapes/LICENSE.txt)
 androidx.interpolator:interpolator:1.0.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
 androidx.legacy:legacy-support-core-ui:1.0.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
 androidx.legacy:legacy-support-core-utils:1.0.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.lifecycle:lifecycle-common-java8:2.10.0
+androidx.lifecycle:lifecycle-common-java8:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-common-java8/LICENSE.txt)
-androidx.lifecycle:lifecycle-common-jvm:2.10.0
+androidx.lifecycle:lifecycle-common-jvm:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-common/LICENSE.txt)
-androidx.lifecycle:lifecycle-livedata-core-ktx:2.10.0
+androidx.lifecycle:lifecycle-livedata-core-ktx:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-livedata-core-ktx/LICENSE.txt)
-androidx.lifecycle:lifecycle-livedata-core:2.10.0
+androidx.lifecycle:lifecycle-livedata-core:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-livedata-core/LICENSE.txt)
-androidx.lifecycle:lifecycle-livedata-ktx:2.10.0
+androidx.lifecycle:lifecycle-livedata-ktx:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-livedata-ktx/LICENSE.txt)
-androidx.lifecycle:lifecycle-livedata:2.10.0
+androidx.lifecycle:lifecycle-livedata:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-livedata/LICENSE.txt)
-androidx.lifecycle:lifecycle-livedata:2.10.0
+androidx.lifecycle:lifecycle-livedata:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-livedata/LICENSE.txt)
-androidx.lifecycle:lifecycle-process:2.10.0
+androidx.lifecycle:lifecycle-process:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-process/LICENSE.txt)
-androidx.lifecycle:lifecycle-runtime-android:2.10.0
+androidx.lifecycle:lifecycle-runtime-android:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-runtime/LICENSE.txt)
-androidx.lifecycle:lifecycle-runtime-compose-android:2.10.0
+androidx.lifecycle:lifecycle-runtime-compose-android:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-runtime-compose/LICENSE.txt)
-androidx.lifecycle:lifecycle-runtime-ktx-android:2.10.0
+androidx.lifecycle:lifecycle-runtime-ktx-android:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-runtime-ktx/LICENSE.txt)
-androidx.lifecycle:lifecycle-service:2.10.0
+androidx.lifecycle:lifecycle-service:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-service/LICENSE.txt)
-androidx.lifecycle:lifecycle-viewmodel-android:2.10.0
+androidx.lifecycle:lifecycle-viewmodel-android:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-viewmodel/LICENSE.txt)
-androidx.lifecycle:lifecycle-viewmodel-compose-android:2.10.0
+androidx.lifecycle:lifecycle-viewmodel-compose-android:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-viewmodel-compose/LICENSE.txt)
-androidx.lifecycle:lifecycle-viewmodel-ktx:2.10.0
+androidx.lifecycle:lifecycle-viewmodel-ktx:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-viewmodel-ktx/LICENSE.txt)
-androidx.lifecycle:lifecycle-viewmodel-savedstate-android:2.10.0
+androidx.lifecycle:lifecycle-viewmodel-savedstate-android:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-viewmodel-savedstate/LICENSE.txt)
-androidx.lifecycle:lifecycle-viewmodel:2.10.0
+androidx.lifecycle:lifecycle-viewmodel:2.11.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/lifecycle/lifecycle-viewmodel/LICENSE.txt)
 androidx.loader:loader:1.0.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
 androidx.localbroadcastmanager:localbroadcastmanager:1.0.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.media3:media3-common-ktx:1.11.0
+androidx.media3:media3-common-ktx:1.11.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.media3:media3-common:1.11.0
+androidx.media3:media3-common:1.11.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.media3:media3-container:1.11.0
+androidx.media3:media3-container:1.11.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.media3:media3-database:1.11.0
+androidx.media3:media3-database:1.11.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.media3:media3-datasource-okhttp:1.11.0
+androidx.media3:media3-datasource-okhttp:1.11.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.media3:media3-datasource:1.11.0
+androidx.media3:media3-datasource:1.11.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.media3:media3-decoder:1.11.0
+androidx.media3:media3-decoder:1.11.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.media3:media3-exoplayer-hls:1.11.0
+androidx.media3:media3-exoplayer-hls:1.11.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.media3:media3-exoplayer:1.11.0
+androidx.media3:media3-exoplayer:1.11.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.media3:media3-extractor:1.11.0
+androidx.media3:media3-extractor:1.11.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.media3:media3-session:1.11.0
+androidx.media3:media3-session:1.11.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.media3:media3-ui-compose-material3:1.11.0
+androidx.media3:media3-ui-compose-material3:1.11.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.media3:media3-ui-compose:1.11.0
+androidx.media3:media3-ui-compose:1.11.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.media3:media3-ui:1.11.0
+androidx.media3:media3-ui:1.11.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
 androidx.media:media:1.7.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.navigationevent:navigationevent-android:1.0.2
+androidx.navigationevent:navigationevent-android:1.1.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/navigationevent/navigationevent/LICENSE.txt)
-androidx.navigationevent:navigationevent-compose-android:1.0.2
+androidx.navigationevent:navigationevent-compose-android:1.1.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/navigationevent/navigationevent-compose/LICENSE.txt)
-androidx.paging:paging-common-android:3.5.1
+androidx.paging:paging-common-android:3.5.3
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/paging/paging-common/LICENSE.txt)
-androidx.paging:paging-common-ktx:3.5.1
+androidx.paging:paging-common-ktx:3.5.3
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/paging/paging-common-ktx/LICENSE.txt)
-androidx.paging:paging-compose-android:3.5.1
+androidx.paging:paging-compose-android:3.5.3
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/paging/paging-compose/LICENSE.txt)
-androidx.paging:paging-runtime:3.5.1
+androidx.paging:paging-runtime:3.5.3
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/paging/paging-runtime/LICENSE.txt)
 androidx.print:print:1.0.0
@@ -270,25 +281,25 @@ androidx.recyclerview:recyclerview:1.4.0
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/recyclerview/recyclerview/LICENSE.txt)
 androidx.resourceinspection:resourceinspection-annotation:1.0.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.room:room-common-jvm:2.8.4
+androidx.room:room-common-jvm:2.8.5
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/room/room-common/LICENSE.txt)
-androidx.room:room-ktx:2.8.4
+androidx.room:room-ktx:2.8.5
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/room/room-ktx/LICENSE.txt)
-androidx.room:room-paging-android:2.8.4
+androidx.room:room-paging-android:2.8.5
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/room/room-paging/LICENSE.txt)
-androidx.room:room-runtime-android:2.8.4
+androidx.room:room-runtime-android:2.8.5
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/room/room-runtime/LICENSE.txt)
-androidx.savedstate:savedstate-android:1.4.0
+androidx.savedstate:savedstate-android:1.5.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/savedstate/savedstate/LICENSE.txt)
-androidx.savedstate:savedstate-compose-android:1.4.0
+androidx.savedstate:savedstate-compose-android:1.5.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/savedstate/savedstate-compose/LICENSE.txt)
-androidx.savedstate:savedstate-ktx:1.4.0
+androidx.savedstate:savedstate-ktx:1.5.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/savedstate/savedstate-ktx/LICENSE.txt)
 androidx.slidingpanelayout:slidingpanelayout:1.0.0
@@ -304,13 +315,12 @@ androidx.startup:startup-runtime:1.2.0
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/startup/startup-runtime/LICENSE.txt)
 androidx.swiperefreshlayout:swiperefreshlayout:1.0.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.tracing:tracing-ktx:1.2.0
+androidx.tracing:tracing-android:2.0.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.tracing:tracing:1.2.0
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/tracing/tracing/LICENSE.txt)
+androidx.tracing:tracing-ktx:2.0.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.transition:transition:1.6.0
-  The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/transition/transition/LICENSE.txt)
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/tracing/tracing-ktx/LICENSE.txt)
 androidx.vectordrawable:vectordrawable-animated:1.1.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
 androidx.vectordrawable:vectordrawable:1.1.0
@@ -319,7 +329,7 @@ androidx.versionedparcelable:versionedparcelable:1.1.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
 androidx.viewpager:viewpager:1.0.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-androidx.webkit:webkit:1.15.0
+androidx.webkit:webkit:1.17.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/webkit/webkit/LICENSE.txt)
 androidx.window:window-core-android:1.5.0
@@ -328,10 +338,10 @@ androidx.window:window-core-android:1.5.0
 androidx.window:window:1.5.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/window/window/LICENSE.txt)
-androidx.work:work-runtime-ktx:2.10.5
+androidx.work:work-runtime-ktx:2.12.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/work/work-runtime-ktx/LICENSE.txt)
-androidx.work:work-runtime:2.10.5
+androidx.work:work-runtime:2.12.0
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
   Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/androidx/work/work-runtime/LICENSE.txt)
 com.android.tools:desugar_jdk_libs:2.1.5
@@ -363,21 +373,21 @@ com.jakewharton.timber:timber:5.0.1
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
 com.mcxiaoke.koi:core:0.5.5
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-com.squareup.okhttp3:okhttp-android:5.1.0
+com.squareup.okhttp3:okhttp-android:5.5.1
   The Apache Software License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
-com.squareup.okio:okio-jvm:3.15.0
+com.squareup.okio:okio-jvm:3.18.2
   The Apache Software License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-io.coil-kt.coil3:coil-android:3.3.0
+io.coil-kt.coil3:coil-android:3.7.0
   The Apache License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
-io.coil-kt.coil3:coil-compose-android:3.3.0
+io.coil-kt.coil3:coil-compose-android:3.7.0
   The Apache License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
-io.coil-kt.coil3:coil-compose-core-android:3.3.0
+io.coil-kt.coil3:coil-compose-core-android:3.7.0
   The Apache License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
-io.coil-kt.coil3:coil-core-android:3.3.0
+io.coil-kt.coil3:coil-core-android:3.7.0
   The Apache License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
-io.coil-kt.coil3:coil-network-core-android:3.3.0
+io.coil-kt.coil3:coil-network-core-android:3.7.0
   The Apache License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
-io.coil-kt.coil3:coil-network-okhttp-jvm:3.3.0
+io.coil-kt.coil3:coil-network-okhttp-android:3.7.0
   The Apache License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
 net.engio:mbassador:1.3.2
   MIT license: http://www.opensource.org/licenses/mit-license.php
@@ -389,45 +399,81 @@ org.bouncycastle:bcprov-jdk18on:1.85.2
 org.checkerframework:checker-qual:3.43.0
   The MIT License: http://opensource.org/licenses/MIT
   Notice 2bf94810693c351040e6c5178cebc67eaf372381a6527f6331700598bbd2d43e (META-INF/LICENSE.txt)
-org.jetbrains.kotlin:kotlin-parcelize-runtime:2.3.20
+org.jetbrains.compose.animation:animation-android:1.13.0
+  The Apache Software License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/org/jetbrains/compose/animation/animation/LICENSE.txt)
+org.jetbrains.compose.animation:animation-core-android:1.13.0
+  The Apache Software License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/org/jetbrains/compose/animation/animation-core/LICENSE.txt)
+org.jetbrains.compose.foundation:foundation-android:1.13.0
+  The Apache Software License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/org/jetbrains/compose/foundation/foundation/LICENSE.txt)
+org.jetbrains.compose.foundation:foundation-layout-android:1.13.0
+  The Apache Software License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/org/jetbrains/compose/foundation/foundation-layout/LICENSE.txt)
+org.jetbrains.compose.runtime:runtime-android:1.13.0
+  The Apache Software License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/org/jetbrains/compose/runtime/runtime/LICENSE.txt)
+org.jetbrains.compose.runtime:runtime-saveable-android:1.13.0
+  The Apache Software License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/org/jetbrains/compose/runtime/runtime-saveable/LICENSE.txt)
+org.jetbrains.compose.ui:ui-android:1.13.0
+  The Apache Software License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/org/jetbrains/compose/ui/ui/LICENSE.txt)
+org.jetbrains.compose.ui:ui-geometry-android:1.13.0
+  The Apache Software License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/org/jetbrains/compose/ui/ui-geometry/LICENSE.txt)
+org.jetbrains.compose.ui:ui-graphics-android:1.13.0
+  The Apache Software License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/org/jetbrains/compose/ui/ui-graphics/LICENSE.txt)
+org.jetbrains.compose.ui:ui-text-android:1.13.0
+  The Apache Software License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/org/jetbrains/compose/ui/ui-text/LICENSE.txt)
+org.jetbrains.compose.ui:ui-unit-android:1.13.0
+  The Apache Software License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/org/jetbrains/compose/ui/ui-unit/LICENSE.txt)
+org.jetbrains.compose.ui:ui-util-android:1.13.0
+  The Apache Software License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
+  Notice 4bf96504d6e83ce5c6fc7167f1795d9ceaa68e70ab86bc5d08ab93184262bbbe (META-INF/org/jetbrains/compose/ui/ui-util/LICENSE.txt)
+org.jetbrains.kotlin:kotlin-parcelize-runtime:2.4.20
   Apache-2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-org.jetbrains.kotlin:kotlin-reflect:2.3.20
+org.jetbrains.kotlin:kotlin-reflect:2.4.20
   Apache-2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-org.jetbrains.kotlin:kotlin-stdlib:2.3.20
+org.jetbrains.kotlin:kotlin-stdlib:2.5.0
   Apache-2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2
+org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0
   Apache-2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
-org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2
+org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0
   Apache-2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
-org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.10.2
+org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.11.0
   Apache-2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
-org.jetbrains.kotlinx:kotlinx-datetime-jvm:0.7.1
+org.jetbrains.kotlinx:kotlinx-datetime-jvm:0.8.0
   Apache-2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
-org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.10.0
+org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.13.0
   Apache-2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
-org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.10.0
+org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.13.0
   Apache-2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
 org.jetbrains:annotations:23.0.0
   The Apache Software License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0.txt
-org.jsoup:jsoup:1.22.2
+org.jsoup:jsoup:1.24.1
   The MIT License: https://jsoup.org/license
   Notice f7d2623f561d3b6e63d587a9c94ebbb7a497bd4008ecb5a02ce0b0ae6800de7b (META-INF/jsoup/LICENSE)
 org.jspecify:jspecify:1.0.0
   The Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0.txt
-org.readium.kotlin-toolkit:readium-navigator:3.3.0
+org.readium.kotlin-toolkit:readium-navigator:3.4.0
   BSD-3-Clause license: https://github.com/readium/kotlin-toolkit/blob/main/LICENSE
   Notice 82c71d25ddd88cd14941b9a60bb5a49a3e613017e9a2c79fb48906ed111cd593 (assets/readium/readium-css/fonts/LICENSE-AccessibleDfa)
   Notice eebcbd6ebb1fe45472a99913bcead24714a3f48cee5d54768c721ddefe42be2f (assets/readium/readium-css/fonts/LICENSE-IaWriterDuospace.md)
-org.readium.kotlin-toolkit:readium-shared:3.3.0
+org.readium.kotlin-toolkit:readium-shared:3.4.0
   BSD-3-Clause license: https://github.com/readium/kotlin-toolkit/blob/main/LICENSE
-org.readium.kotlin-toolkit:readium-streamer:3.3.0
+org.readium.kotlin-toolkit:readium-streamer:3.4.0
   BSD-3-Clause license: https://github.com/readium/kotlin-toolkit/blob/main/LICENSE
-org.slf4j:slf4j-api:2.0.18
+org.slf4j:slf4j-api:2.0.20
   MIT: https://opensource.org/license/mit
-  Notice 7510e4991e2fafe50379b5aef282c30cd1b8c28dc9b810308be82a7bb4cec25c (META-INF/LICENSE.txt)
-org.slf4j:slf4j-nop:2.0.18
+  Notice cb14cc861b77352061001eba8f84345bf99a930db140f2f627b2d379abfdc0f9 (META-INF/LICENSE.txt)
+org.slf4j:slf4j-nop:2.0.20
   MIT: https://opensource.org/license/mit
-  Notice 7510e4991e2fafe50379b5aef282c30cd1b8c28dc9b810308be82a7bb4cec25c (META-INF/LICENSE.txt)
+  Notice cb14cc861b77352061001eba8f84345bf99a930db140f2f627b2d379abfdc0f9 (META-INF/LICENSE.txt)
 
 Notice 2bf94810693c351040e6c5178cebc67eaf372381a6527f6331700598bbd2d43e
 Checker Framework qualifiers
@@ -881,29 +927,6 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-Notice 7510e4991e2fafe50379b5aef282c30cd1b8c28dc9b810308be82a7bb4cec25c
-Copyright (c) 2004-2022 QOS.ch Sarl (Switzerland)
-All rights reserved.
-
-Permission is hereby granted, free  of charge, to any person obtaining
-a  copy  of this  software  and  associated  documentation files  (the
-"Software"), to  deal in  the Software without  restriction, including
-without limitation  the rights to  use, copy, modify,  merge, publish,
-distribute,  sublicense, and/or sell  copies of  the Software,  and to
-permit persons to whom the Software  is furnished to do so, subject to
-the following conditions:
-
-The  above  copyright  notice  and  this permission  notice  shall  be
-included in all copies or substantial portions of the Software.
-
-THE  SOFTWARE IS  PROVIDED  "AS  IS", WITHOUT  WARRANTY  OF ANY  KIND,
-EXPRESS OR  IMPLIED, INCLUDING  BUT NOT LIMITED  TO THE  WARRANTIES OF
-MERCHANTABILITY,    FITNESS    FOR    A   PARTICULAR    PURPOSE    AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE,  ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
 Notice 82c71d25ddd88cd14941b9a60bb5a49a3e613017e9a2c79fb48906ed111cd593
 Copyright (c) Orange 2015, www.orange.com
 with Reserved Font Name Accessible-Dfa.
@@ -1016,6 +1039,29 @@ NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPO
 NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
 DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
 OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.**
+
+Notice cb14cc861b77352061001eba8f84345bf99a930db140f2f627b2d379abfdc0f9
+Copyright (c) 2004-2023 QOS.ch
+All rights reserved.
+
+Permission is hereby granted, free  of charge, to any person obtaining
+a  copy  of this  software  and  associated  documentation files  (the
+"Software"), to  deal in  the Software without  restriction, including
+without limitation  the rights to  use, copy, modify,  merge, publish,
+distribute,  sublicense, and/or sell  copies of  the Software,  and to
+permit persons to whom the Software  is furnished to do so, subject to
+the following conditions:
+
+The  above  copyright  notice  and  this permission  notice  shall  be
+included in all copies or substantial portions of the Software.
+
+THE  SOFTWARE IS  PROVIDED  "AS  IS", WITHOUT  WARRANTY  OF ANY  KIND,
+EXPRESS OR  IMPLIED, INCLUDING  BUT NOT LIMITED  TO THE  WARRANTIES OF
+MERCHANTABILITY,    FITNESS    FOR    A   PARTICULAR    PURPOSE    AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE,  ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 Notice eebcbd6ebb1fe45472a99913bcead24714a3f48cee5d54768c721ddefe42be2f
 # IBM Plex Typeface
