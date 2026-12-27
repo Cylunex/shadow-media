@@ -143,7 +143,7 @@ internal class TimedCueSearch(private val cues: List<TimedCue>) {
     LaunchedEffect(provider, key, selected) {
         try {
             val track = selected
-            if (track == null) tracks = provider.cueTracks(key, provider.plan(key, online = true))
+            if (track == null) tracks = provider.cueTracks(key, provider.plan(key, online = true, localSubtitles = true))
             else {
                 val cues = provider.cues(track)
                 search = withContext(Dispatchers.Default) { TimedCueSearch(cues) }
@@ -191,8 +191,10 @@ internal class TimedCueSearch(private val cues: List<TimedCue>) {
     }, confirmButton = { TextButton(onClick = dismiss) { Text("关闭") } })
 }
 
-internal fun org.json.JSONObject.cueIdentity() =
-    listOf("asset_revision", "content_revision", "asset_id", "season", "episode_number", "episodeNumber")
-        .map { if (isNull(it)) null else getString(it) }
+internal val cueRevisionFields = listOf("asset_revision", "content_revision")
+private val cueFields = cueRevisionFields + listOf("asset_id", "season", "episode_number", "episodeNumber")
+internal val subtitleBindingFields = cueFields + "version_id"
+
+internal fun org.json.JSONObject.cueIdentity() = cueFields.map { if (isNull(it)) null else optString(it) }
 
 internal data class MdcTextTrack(val label: String, val uri: String, val version: String?, val identity: List<String?>)

@@ -32,6 +32,52 @@ class MdcWorkPlaybackTest {
         .put("mime_type", "application/vnd.apple.mpegurl")
     private fun plan(vararg sources: JSONObject) = JSONObject().put("sources", JSONArray(sources.toList()))
 
+    @Test fun localSubtitlesOnlyAuthorizeExactRevisionAndFileOnTheConnectedServer() = runBlocking {
+        val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
+            url = "https://example.com/", token = "REPLACE_TEST"), OkHttpClient())
+        val revision = "a".repeat(32)
+        val path = "/api/media/v1/swipe/queue/file/ticket/asset"
+        val local = source("local-$revision").put("asset_revision", revision)
+            .put("source_id", "asset").put("url", path).put("mime_type", "video/mp4")
+        val candidate = provider.workStream(plan(local).defaultMdcSource())
+        assertEquals("https://example.com$path", candidate.url)
+        assertEquals("Bearer REPLACE_TEST", candidate.requiredHeaders["Authorization"])
+        val online = provider.workStream(source("online"))
+        assertTrue(online.requiredHeaders.isEmpty())
+        assertNull(online.credentialOrigin)
+        for (bad in listOf("https://example.com$path", "https://example.org$path", "$path?q=x",
+            "$path/../asset", "$path-other", path.replace("ticket", "%2F"))) {
+            val fake = JSONObject(local.toString()).put("url", bad)
+            assertTrue(plan(fake).mdcPlayableSources().isEmpty())
+            assertTrue(runCatching { provider.workStream(fake) }.isFailure)
+        }
+        assertTrue(plan(local.put("asset_revision", "b".repeat(32))).mdcPlayableSources().isEmpty())
+        assertTrue(plan(source("online").put("url", path)).mdcPlayableSources().isEmpty())
+    }
+
+    @Test fun subtitleSearchRequiresTheExactRevisionAndEpisodeAcrossManyCuts() = runBlocking {
+        val provider = MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
+            url = "https://example.com/", token = "REPLACE_TEST"), OkHttpClient())
+        val key = MediaKey(provider.descriptor.id, "film")
+        val sources = JSONArray()
+        val tracks = JSONArray()
+        repeat(256) { i ->
+            sources.put(source("v$i").put("asset_revision", "r$i").put("season", 1).put("episode_number", i + 1))
+            val id = i.toString(16).padStart(32, '0')
+            tracks.put(JSONObject().put("url", "/api/media/v1/works/film/subtitles/$id")
+                .put("version_id", "v$i").put("asset_revision", "r$i").put("season", 1).put("episode_number", i + 1))
+        }
+        tracks.getJSONObject(0).remove("asset_revision")
+        tracks.getJSONObject(1).put("asset_revision", "r2")
+        tracks.getJSONObject(2).put("season", 2)
+        tracks.getJSONObject(3).put("episode_number", 99)
+        val plan = JSONObject().put("sources", sources).put("subtitles", tracks)
+        val results = provider.cueTracks(key, plan)
+        assertEquals(256, results.size)
+        assertTrue(results.take(4).all { it.version == null })
+        assertEquals((4..255).map { "v$it" }, results.drop(4).map { it.version })
+    }
+
     @Test fun historyIsIsolatedByConnectionWorkAndVersionAndOnlyUnfinishedCutsCanResume() {
         assertEquals(MediaKey("external:mdc:one", "film:version"), work.key.mdcHistoryPrefix())
         val progress = mdcVersionProgress(work.key, listOf(

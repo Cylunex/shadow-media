@@ -139,13 +139,14 @@ private fun MdcPlaybackControls(
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (resume != null) {
+            val versionLabel = if (resume.version.startsWith("local-")) "本地版本" else "在线版本"
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Button(onClick = { resolve(MdcPlaybackAction.RESUME) }, enabled = !busy, modifier = Modifier.weight(1f)) {
                     Icon(Icons.Rounded.PlayArrow, null)
-                    Text("继续在线版本 · ${formatDuration(resume.positionMs)}")
+                    Text("继续$versionLabel · ${formatDuration(resume.positionMs)}")
                 }
                 IconButton(onClick = { share(resume.handoff(work)) }) {
-                    Icon(Icons.Rounded.Share, "分享上次观看的在线版本和进度")
+                    Icon(Icons.Rounded.Share, "分享上次观看的${versionLabel}和进度")
                 }
             }
             resume.durationMs?.let { duration ->

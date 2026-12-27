@@ -60,21 +60,22 @@ class MdcAssociationTest {
         assertEquals(4, selected.size)
         val paths = (selected + selected.first()).map { choice ->
             val resolved = provider.queueResolve(merged, choice)
-            assertEquals(choice.id, resolved.selected.id)
+            assertTrue(choice.matches(resolved.selected) || choice.expandsTo(resolved.selected))
+            val online = resolved.selected.id.startsWith("site-")
             val entry = resolved.streams.first().second
             val url = entry.url.toHttpUrl()
             require(url.resolve("/") == root && url.query == null)
             require(url.encodedPath.startsWith("/api/media/v1/swipe/"))
             val request = Request.Builder().url(url).apply {
-                if (!choice.id.startsWith("site-")) header("Range", "bytes=0-255")
+                if (!online) header("Range", "bytes=0-255")
                 entry.requestHeaders.forEach { (name, value) -> header(name, value) }
             }.build()
             http.newCall(request).execute().use {
-                assertEquals(if (choice.id.startsWith("site-")) 200 else 206, it.code)
+                assertEquals(if (online) 200 else 206, it.code)
                 if (it.header("Content-Type").orEmpty().contains("mpegurl", ignoreCase = true)) {
-                    assertEquals("#EXTM3U", it.body!!.source().readUtf8LineStrict())
+                    assertEquals("#EXTM3U", it.body.source().readUtf8LineStrict())
                 } else {
-                    assertTrue(it.body!!.source().request(128))
+                    assertTrue(it.body.source().request(128))
                 }
             }
             url.encodedPath

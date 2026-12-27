@@ -68,22 +68,22 @@
 
 ## 隔离联调
 
-使用 JDK 17 和已安装 Shadow Novel 依赖的 Python 环境。在 Media 根目录执行以下命令。两个仓库默认放在同一父目录，也可传入 `--novel` 指定源码目录。
+使用 JDK 17 和按 Shadow Novel 当前 `requirements.txt` 安装好依赖的 Python 环境，脚本与服务共用 `httpx2`。在 Media 根目录执行以下命令。两个仓库默认放在同一父目录，也可传入 `--novel` 指定源码目录。
 
 ```sh
-python scripts/verify-novel-integration.py
+../shadow-novel/.venv/bin/python scripts/verify-novel-integration.py
 ```
 
 脚本为 Novel 单独创建临时配置、书库和数据目录，只监听本机回环地址。用十章合成文本生成阅读包，先保存第二章的位置，再保存第一章的位置。Media 在 Debug 与 Release 下验证目录、阅读包、原生排版、手记导出和历史回看。最后复查服务端进度并清理临时目录。Gradle 依赖已缓存时可附加 `--offline`。附加 `--full` 会同时执行全项目单元测试、Lint 和编译检查。
 
 ### 联合验证片库与书库
 
-从 Media 根目录使用相邻 MDC 检出的 Python 环境。下面的完整检查还会使用相邻 Novel 检出中的 Python 环境。两个环境均需预先安装各自的项目依赖。
+从 Media 根目录使用相邻 MDC 检出的 Python 环境。完整检查默认使用相邻 Novel 检出中的 `.venv/bin/python`。若 Novel 使用独立虚拟环境，可通过 `--novel-python` 传入该环境的 Python 可执行文件路径。两个环境均需预先安装各自的项目依赖。
 
 ```sh
 ../shadow-mdc/.venv/bin/python scripts/verify-mdc-integration.py --offline --full
 ```
 
-MDC 在临时目录启动，仅监听本机回环地址。它使用测试参考数据、独立数据库和两条合成作品，关闭 Redis、翻译与自动播种。客户端验证能力发现、分页、搜索、详情、片单重复提交和成员变更。去掉 `--full` 仅运行 MDC 的 Debug 联调。可以通过 `--mdc` 和 `--novel` 指定两个项目目录。`--offline` 仅限制 Gradle 从本地缓存取依赖。
+MDC 在临时目录启动，仅监听本机回环地址。它使用测试参考数据、独立数据库和两条合成作品，关闭 Redis、翻译与自动播种。客户端验证能力发现、分页、搜索、详情、片单重复提交和成员变更。完整检查会核对 `:app` 的 Debug、Release 和 Benchmark 三份 MDC 单测报告。去掉 `--full` 仅运行 MDC 的 Debug 联调。可以通过 `--mdc` 和 `--novel` 指定两个项目目录。`--offline` 仅限制 Gradle 从本地缓存取依赖。
 
 共享账号按身份分别缓存服务发现结果。失败账号可单独重试，退出登录会移除相关来源。影视仓按站点记录下一页和失败批次，恢复的站点从失败页继续。Novel 实时榜单和书单按服务端实际返回的条数推进，展示时按标识去重。采用云端阅读位置后，同一阅读窗口内的后续翻页仍可保存。

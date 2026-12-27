@@ -46,11 +46,26 @@ internal fun mdcVersionProgress(work: MediaKey, records: List<MediaHistoryEntity
     }
 }
 
+private val localRevision = Regex("[a-f0-9]{32}")
+private val localFile = Regex("/api/media/v1/swipe/queue/file/[a-zA-Z0-9_-]{1,128}/[a-zA-Z0-9_-]{1,128}")
+
+internal fun JSONObject.isLocalWorkSource(): Boolean {
+    val revision = optString("asset_revision")
+    val path = optString("url")
+    return localRevision.matches(revision) && optString("version_id") == "local-$revision" &&
+        localFile.matches(path) && path.substringAfterLast('/') == optString("source_id")
+}
+
+internal fun JSONObject.hasSafeWorkUrl(): Boolean {
+    if (optString("version_id").startsWith("local-")) return isLocalWorkSource()
+    return optString("url").toHttpUrlOrNull()?.let { it.username.isEmpty() && it.password.isEmpty() } == true
+}
+
 private fun JSONObject.mdcAvailableSources(): List<JSONObject> {
     val rows = optJSONArray("sources") ?: return emptyList()
     return (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }.filter { row ->
         row.optBoolean("playable_in_app") && row.optBoolean("probe_ok", true) &&
-            row.optString("url").toHttpUrlOrNull()?.let { it.username.isEmpty() && it.password.isEmpty() } == true
+            row.hasSafeWorkUrl()
     }
 }
 
@@ -83,10 +98,11 @@ internal fun mdcWorkPlan(
         check(action == MdcPlaybackAction.DEFAULT) { "未能获取在线版本，请重新选择线路" }
         return MdcWorkPlan(plan, emptyList(), emby = true)
     }
-    val resumable = progress.filterNot { it.completed }.map { it.version }
+    val resumable = progress.filterNot { it.completed }.map { it.version }.distinct()
+    val ranks = resumable.withIndex().associate { it.value to it.index }
     val available = plan.mdcAvailableSources()
     val sources = available.filter { it.hasMdcVersion() }.sortedBy {
-        resumable.indexOf(it.getString("version_id")).takeIf { index -> index >= 0 } ?: Int.MAX_VALUE
+        ranks[it.getString("version_id")] ?: Int.MAX_VALUE
     }
     val automatic = when (action) {
         MdcPlaybackAction.DEFAULT -> sources.singleOrNull()

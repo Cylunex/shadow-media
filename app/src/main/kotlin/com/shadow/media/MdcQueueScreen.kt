@@ -1,5 +1,7 @@
 package com.shadow.media
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -14,18 +16,20 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
-import com.shadow.media.playback.ExternalPlaybackRuntime
 import com.shadow.media.model.ExternalMediaEntry
+import com.shadow.media.playback.ExternalPlaybackRuntime
 import com.shadow.media.playback.PlaybackAttemptClock
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import okhttp3.HttpUrl
 import kotlin.random.Random
 
 private typealias LineResult = (ExternalMediaEntry, Boolean, Long?) -> Unit
@@ -79,6 +83,7 @@ private fun QueuePager(
     provider: MdcMediaProvider, workId: String?, seed: Int, libraryOnly: Boolean, query: String, reload: () -> Unit, record: LineResult,
 ) {
     val cards = remember { mutableStateListOf<QueueCard>() }
+    val known = remember { mutableSetOf<String>() }
     val consumed = remember { mutableSetOf<String>() }
     var next by remember { mutableStateOf<String?>(null) }
     var finished by remember { mutableStateOf(false) }
@@ -92,7 +97,6 @@ private fun QueuePager(
     var retrySite by remember { mutableStateOf<QueueRetry?>(null) }
     var retryMessage by remember { mutableStateOf<String?>(null) }
     fun append(page: QueuePage) {
-        val known = cards.mapTo(mutableSetOf()) { it.key }
         cards.addAll(page.items.filter { known.add(it.key) })
         stopped += page.stopped
         page.retries.filterNot { it.cursor in consumed }.forEach { retries[it.site] = it }
@@ -102,7 +106,7 @@ private fun QueuePager(
     val context = LocalContext.current
     val memory = remember(provider, visible) { visible?.let { QueueResume(context, provider, it) } }
     val switching = remember(memory) { mutableStateOf(QueueSwitch(intent = memory?.last())) }
-    val playing = switching.value.takeUnless { it.resolving || it.candidate != null }?.current
+    val playing = switching.value.takeUnless { it.resolving || it.candidate != null || it.officialPage != null }?.current
     val active = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
     val nearEnd = pager.settledPage >= cards.size - 4
     val advanceScope = rememberCoroutineScope()
@@ -115,7 +119,8 @@ private fun QueuePager(
             ended = null
             advanceScope.launch {
                 if (!pager.isScrollInProgress && pager.settledPage == page &&
-                    event.canAdvance(cards.getOrNull(page), switching.value.display) && !switching.value.resolving)
+                    event.canAdvance(cards.getOrNull(page), switching.value.display) &&
+                    !switching.value.resolving && switching.value.officialPage == null)
                     pager.animateScrollToPage(page + 1)
             }
         }
@@ -225,20 +230,21 @@ private fun QueueVideo(
         try {
             val result = provider.queueResolve(card, state.intent, token > 0)
             ensureActive()
-            val target = result.streams.first().second
-            val saved = if (target.lineConfirmed && target.sourceId.startsWith("mdc-tvbox:"))
-                container?.localMediaState?.resumePosition(target.historyKey) ?: 0L else memory.position(result)
+            val saved = result.streams.firstOrNull()?.second?.let { target ->
+                if (target.lineConfirmed && target.sourceId.startsWith("mdc-tvbox:"))
+                    container?.localMediaState?.resumePosition(target.historyKey) ?: 0L else memory.position(result)
+            } ?: 0L
             ensureActive()
             state = state.resolved(token, result, position(), saved)
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { ensureActive(); state = state.rejected(token, e is MdcStaleCursorException) }
     }
-    val result = state.current?.result ?: state.menu
+    val result = state.controls
     val slot = state.display
     var picking by remember(card) { mutableStateOf(false) }
     if (picking && result != null) QueueEpisodePicker(provider, card, result, { picking = false }) { choice ->
         picking = false
-        if ((state.current?.result ?: state.menu) === result) state = state.request(choice)
+        if (state.controls === result) state = state.request(choice)
     }
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -268,6 +274,11 @@ private fun QueueVideo(
                 state.intent?.let { Text("正在切换至 ${it.label}", color = Color.White) }
             }
         }
+        state.officialPage?.let { page ->
+            QueueOfficialPage(page, state.current != null, { active && state.officialPage === page }) {
+                state = state.request(null)
+            }
+        }
         state.failure?.let { failure ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(failure, Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
@@ -276,7 +287,7 @@ private fun QueueVideo(
                 TextButton(onClick = { state = state.request(null) }) { Text("恢复自动") }
             }
         }
-        if (result != null) Surface {
+        if (result != null && (card.site == "queue" || result.streams.isNotEmpty())) Surface {
             Row(Modifier.fillMaxWidth()) {
                 val label = if (state.current == null) "选择线路" else result.label
                 if (card.site == "queue" || card.site.startsWith("hpp:")) {
@@ -285,7 +296,7 @@ private fun QueueVideo(
                         picking = true
                     }) { Text("$label · 选集", maxLines = 2, overflow = TextOverflow.Ellipsis) }
                 } else QueueMenu(label, result.choices.map { it.label }, Modifier.weight(1f)) {
-                    if ((state.current?.result ?: state.menu) === result)
+                    if (state.controls === result)
                         state = state.request(result.choices[it])
                 }
                 if (!state.resolving && state.candidate == null && state.current != null && result.streams.size > 1) {
@@ -295,6 +306,36 @@ private fun QueueVideo(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun QueueOfficialPage(page: HttpUrl, playing: Boolean, current: () -> Boolean, retry: () -> Unit) {
+    val context = LocalContext.current
+    var failed by remember(page) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        Text(
+            if (playing) "所选来源仅支持在原站观看，已保留原线路" else "该来源仅支持在原站观看",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        Text(page.host, style = MaterialTheme.typography.labelLarge)
+        if (failed) Text("无法打开原站，请检查浏览器", color = MaterialTheme.colorScheme.error)
+        Row {
+            TextButton(onClick = {
+                if (current()) {
+                    failed = try {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, page.toString().toUri())
+                            .addCategory(Intent.CATEGORY_BROWSABLE))
+                        false
+                    } catch (_: ActivityNotFoundException) {
+                        true
+                    } catch (_: SecurityException) {
+                        true
+                    }
+                }
+            }) { Text("打开原站") }
+            TextButton(onClick = retry) { Text("恢复自动") }
         }
     }
 }

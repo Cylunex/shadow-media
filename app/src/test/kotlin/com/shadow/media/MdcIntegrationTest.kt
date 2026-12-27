@@ -41,7 +41,7 @@ class MdcIntegrationTest {
         }.build()
         OkHttpClient().newCall(ranged).execute().use {
             assertEquals(206, it.code)
-            assertEquals("test", it.body!!.string())
+            assertEquals("test", it.body.string())
         }
         val remote = provider.queueResolve(merged, local.choices.last()).streams.single().second
         assertTrue(remote.url.startsWith(url + "api/media/v1/swipe/plugins/stream/"))
@@ -53,6 +53,27 @@ class MdcIntegrationTest {
         val work = provider.search(ProviderSearchRequest("Lighthouse")).items.single()
         assertEquals("fixture-lighthouse", work.key.itemId)
         assertEquals(90_000L, provider.detail(work.key).item.durationMs)
+        val plan = provider.plan(work.key, online = true, localSubtitles = true)
+        val track = provider.cueTracks(work.key, plan).single()
+        val hit = provider.cues(track).single()
+        assertEquals("Lighthouse", hit.text)
+        assertEquals(7_000L, hit.start)
+        val pinned = provider.plan(work.key, versionId = requireNotNull(track.version))
+        val refreshed = provider.cueTracks(work.key, pinned).single()
+        assertEquals(track, refreshed)
+        assertTrue(hit in provider.cues(refreshed))
+        val source = pinned.defaultMdcSource()
+        assertEquals(track.identity, source.cueIdentity())
+        assertFalse(provider.workSubtitles(work.key, pinned, source).single().manualOnly)
+        val stream = provider.workStream(source)
+        assertEquals(file.credentialOrigin, stream.credentialOrigin)
+        val play = okhttp3.Request.Builder().url(stream.url).header("Range", "bytes=5-9").apply {
+            stream.requiredHeaders.forEach { (name, value) -> header(name, value) }
+        }.build()
+        OkHttpClient().newCall(play).execute().use {
+            assertEquals(206, it.code)
+            assertEquals("range", it.body.string())
+        }
         val request = UUID.randomUUID().toString()
         val created = provider.newPlaylist("Fixture", request, work.key.itemId)
         assertEquals(created.id, provider.newPlaylist("Fixture", request, work.key.itemId).id)

@@ -556,7 +556,7 @@ class MainViewModel(
             val playbackId = key.itemId + ":version:" + sourceId
             val history = localMediaState.history(externalHistoryKey(key.providerId, playbackId).stableId)
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            val url = source.getString("url")
+            val candidate = provider.workStream(source)
             if (navigation != navigationVersion || !currentMdc(provider)) throw CancellationException("片库连接已切换")
             if (handoff != null) acceptHandoff(handoff) else navigationVersion++
             mdcPlayback = MdcPlaybackContext(provider, key, playbackId, sourceId,
@@ -568,8 +568,8 @@ class MainViewModel(
                     id = playbackId,
                     startPositionMs = resumePosition ?: history?.takeUnless { it.completed }?.positionMs ?: 0,
                     sourceId = key.providerId, title = item.title, subtitles = subtitles,
-                    url = url, group = provider.descriptor.name,
-                    mimeType = source.optString("mime_type").takeUnless { it.isBlank() || it == "null" },
+                    url = candidate.url, group = provider.descriptor.name, mimeType = candidate.mimeType,
+                    requestHeaders = candidate.requiredHeaders, credentialOrigin = candidate.credentialOrigin,
                 ),
                 isLoading = false,
             ) }
@@ -1714,11 +1714,13 @@ class MainViewModel(
                     }
                     ensureActive()
                     val subtitles = mdc.provider.workSubtitles(mdc.key, plan, source)
+                    val candidate = mdc.provider.workStream(source)
                     ensureActive()
                     if (state.value.ownsExternal(entry) && currentMdc(mdc.provider)) {
                         update { copy(selectedExternalEntry = entry.copy(
-                            url = source.getString("url"), startPositionMs = positionMs, subtitles = subtitles,
-                            mimeType = source.optString("mime_type").takeUnless { it.isBlank() || it == "null" },
+                            url = candidate.url, startPositionMs = positionMs, subtitles = subtitles,
+                            requestHeaders = candidate.requiredHeaders, credentialOrigin = candidate.credentialOrigin,
+                            mimeType = candidate.mimeType,
                             playWhenReady = playWhenReady, playbackRevision = entry.playbackRevision + 1,
                             refreshAttempts = if (automatic) entry.refreshAttempts + 1 else 0,
                         ), errorMessage = null) }

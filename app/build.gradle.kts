@@ -1,3 +1,4 @@
+import com.android.build.api.variant.HostTestBuilder
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -94,6 +95,15 @@ dependencies {
     testImplementation(libs.robolectric)
     implementation(libs.androidx.work.runtime.ktx)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
+}
+
+// The combined MDC/Novel check reads unit test reports for all three app variants.
+androidComponents {
+    beforeVariants { variant ->
+        if (variant.buildType == "release" || variant.buildType == "benchmark") {
+            variant.hostTests.getValue(HostTestBuilder.UNIT_TEST_TYPE).enable = true
+        }
+    }
 }
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {

@@ -96,6 +96,7 @@ def verify(args, directory):
         }))
         media = directory / "fixture.mp4"
         media.write_bytes(b"test-range")
+        media.with_suffix(".srt").write_text("1\n00:00:07,000 --> 00:00:09,000\nLighthouse\n", encoding="utf-8")
         with runtime.database.session() as session:
             session.add(Library(id="library", name="Sample", root_path=str(directory)))
             for name in ("Lighthouse", "Harbor"):
@@ -106,7 +107,7 @@ def verify(args, directory):
                                    path=str(media), size=media.stat().st_size, hints={}))
         if args.full:
             novel = args.novel.resolve()
-            command = [novel / ".venv/bin/python", "scripts/verify-novel-integration.py", "--novel", novel, "--full"]
+            command = [args.novel_python or novel / ".venv/bin/python", "scripts/verify-novel-integration.py", "--novel", novel, "--full"]
         else:
             command = ["./gradlew", ":app:testDebugUnitTest", "--tests", "*MdcIntegrationTest"]
         if args.offline:
@@ -118,18 +119,21 @@ def verify(args, directory):
             result = ET.parse(report).getroot()
             if int(result.attrib["tests"]) != 1 or any(int(result.attrib[k]) for k in ("skipped", "failures", "errors")):
                 raise RuntimeError(f"Incomplete MDC integration test for {variant}")
-    print("PASS: Media read MDC pages and details and verified playlist changes, mixed sources and ranged media reads in a disposable library.")
+    print("PASS: Media read MDC pages and details and verified playlist changes, mixed sources, revision-bound subtitles and ranged media reads in a disposable library.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mdc", type=Path, default=MEDIA.parent / "shadow-mdc")
     parser.add_argument("--novel", type=Path, default=MEDIA.parent / "shadow-novel")
+    parser.add_argument("--novel-python", type=Path, help="Python with Novel dependencies for --full")
     parser.add_argument("--offline", action="store_true", help="Use the local Gradle dependency cache")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sources", type=Path, help="Private JSON file with local_file, openlist_base_url and remote_path")
     mode.add_argument("--full", action="store_true", help="Include Novel, all unit tests, lint and compile checks")
     args = parser.parse_args()
+    if args.novel_python:
+        args.novel_python = args.novel_python.absolute()
     if args.sources:
         args.sources = args.sources.resolve(strict=True)
     args.mdc, args.novel = args.mdc.resolve(), args.novel.resolve()

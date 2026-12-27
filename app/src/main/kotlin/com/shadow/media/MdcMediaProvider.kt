@@ -138,7 +138,14 @@ internal class MdcMediaProvider(
                 .apply { if (body != null) post(body.toString().toRequestBody("application/json".toMediaType()))
                     else if (post) post(ByteArray(0).toRequestBody()) }.build()
             execute(request) { response ->
-                val responseText = response.body?.string().orEmpty()
+                val responseText = response.body.string()
+                if (response.code == 422 && path == "swipe/resolve" && body?.optString("site")?.startsWith("tube:") == true) {
+                    val detail = runCatching { JSONObject(responseText).optJSONObject("detail") }.getOrNull()
+                    if (detail?.optString("code") == "external_playback") {
+                        val page = detail.opt("page") as? String
+                        if (!page.isNullOrBlank()) throw MdcOfficialPageException(page)
+                    }
+                }
                 if (response.code == 404 && path.startsWith("swipe/") &&
                     (path.endsWith("/resolve") || body?.has("cursor") == true)
                 ) throw MdcStaleCursorException()
@@ -164,6 +171,8 @@ internal class MdcMediaProvider(
         }
 
     private companion object {
+        val WORK_ID = Regex("[a-zA-Z0-9_-]+")
+        val SUBTITLE_KEY = Regex("[a-f0-9]{32}")
         val SWIPE_STREAM = Regex("/api/media/v1/swipe/(?:queue/file|tube|tvbox/stream|plugins/stream/[a-zA-Z0-9_-]+)" +
             "/[a-zA-Z0-9_-]{1,128}/[a-zA-Z0-9_-]{1,128}")
         val TVBOX_STREAM = Regex("/api/media/v1/tvbox/stream/[a-zA-Z0-9_-]{32}/[a-zA-Z0-9_-]{16}")
@@ -213,7 +222,7 @@ internal class MdcMediaProvider(
         val url = connection.base().newBuilder().addPathSegments("api/media/v1/catalog/people").build()
         execute(Request.Builder().url(url).build()) {
             check(it.isSuccessful) { "演员目录读取失败（${it.code}）" }
-            val rows = org.json.JSONArray(it.body?.string().orEmpty())
+            val rows = org.json.JSONArray(it.body.string())
             (0 until rows.length()).map { index ->
                 personCard(rows.getJSONObject(index))
             }
@@ -262,7 +271,7 @@ internal class MdcMediaProvider(
         }.build()
         execute(Request.Builder().url(url).build()) {
             check(it.isSuccessful) { "目录读取失败（${it.code}）" }
-            org.json.JSONArray(it.body?.string().orEmpty())
+            org.json.JSONArray(it.body.string())
         }
     }
     suspend fun playlists(): List<MdcPlaylist> {
@@ -304,21 +313,17 @@ internal class MdcMediaProvider(
     private data class SubtitleTrack(val binding: JSONObject, val subtitle: com.shadow.media.model.ExternalSubtitle)
 
     internal suspend fun cueTracks(key: MediaKey, plan: JSONObject): List<MdcTextTrack> {
-        val sources = plan.mdcPlayableSources()
+        val sources = plan.mdcPlayableSources().mapTo(hashSetOf()) {
+            it.getString("version_id") to it.cueIdentity()
+        }
         return workSubtitleTracks(key, plan).map { row ->
-            val binding = row.binding
-            val version = binding.optString("version_id").takeIf { id ->
-                id.isMdcVersion() && listOf("asset_revision", "content_revision").any {
-                    !binding.isNull(it) && binding.optString(it).isNotBlank()
-                } && sources.any { source ->
-                    source.optString("version_id") == id &&
-                        listOf("asset_revision", "content_revision", "asset_id", "season", "episode_number", "episodeNumber").all { field ->
-                            binding.isNull(field) && source.isNull(field) || !binding.isNull(field) &&
-                                binding.optString(field) == source.optString(field)
-                        }
+            val identity = row.binding.cueIdentity()
+            val version = row.binding.optString("version_id").takeIf { id ->
+                (id to identity) in sources && cueRevisionFields.any { field ->
+                    !row.binding.isNull(field) && row.binding.optString(field).let { it.isNotBlank() && it != "null" }
                 }
             }
-            MdcTextTrack(row.subtitle.label, row.subtitle.uri, version, binding.cueIdentity())
+            MdcTextTrack(row.subtitle.label, row.subtitle.uri, version, identity)
         }.distinctBy { Triple(it.uri, it.version, it.identity) }
     }
 
@@ -329,19 +334,19 @@ internal class MdcMediaProvider(
 
     private fun List<SubtitleTrack>.forSource(source: JSONObject?) = mapNotNull { (row, subtitle) ->
         // Older plans only bind subtitles to a work. Never ignore a more specific binding.
-        for (field in listOf("version_id", "asset_revision", "content_revision", "asset_id", "season", "episodeNumber", "episode_number")) {
+        for (field in subtitleBindingFields) {
             if (row.isNull(field)) continue
             val target = source?.optString(field)
             if (target.isNullOrBlank() || target == "null" || row.optString(field) != target) return@mapNotNull null
         }
-        val unbound = source == null || listOf("version_id", "asset_revision", "content_revision", "asset_id", "season", "episodeNumber", "episode_number").any {
+        val unbound = source == null || subtitleBindingFields.any {
             !source.isNull(it) && row.isNull(it)
         }
         if (unbound) subtitle.copy(manualOnly = true) else subtitle
     }
 
     private suspend fun workSubtitleTracks(key: MediaKey, plan: JSONObject): List<SubtitleTrack> {
-        if (key.providerId != descriptor.id || !Regex("[a-zA-Z0-9_-]+").matches(key.itemId)) return emptyList()
+        if (key.providerId != descriptor.id || !WORK_ID.matches(key.itemId)) return emptyList()
         if (!plan.isNull("work_id") && plan.optString("work_id") != key.itemId) return emptyList()
         val rows = plan.optJSONArray("subtitles") ?: return emptyList()
         if (rows.length() == 0) return emptyList()
@@ -352,7 +357,7 @@ internal class MdcMediaProvider(
             val row = rows.optJSONObject(index) ?: return@mapNotNull null
             if (!row.isNull("work_id") && row.optString("work_id") != key.itemId) return@mapNotNull null
             val path = row.optString("url")
-            if (!path.startsWith(prefix) || !Regex("[a-f0-9]{32}").matches(path.removePrefix(prefix))) return@mapNotNull null
+            if (!path.startsWith(prefix) || !SUBTITLE_KEY.matches(path.removePrefix(prefix))) return@mapNotNull null
             val url = base.newBuilder().addPathSegments("api/media/v1/works").addPathSegment(key.itemId)
                 .addPathSegment("subtitles").addPathSegment(path.removePrefix(prefix)).build()
             SubtitleTrack(row, com.shadow.media.model.ExternalSubtitle(
@@ -364,13 +369,24 @@ internal class MdcMediaProvider(
             ))
         }
     }
-    suspend fun plan(key: MediaKey, online: Boolean = false, versionId: String? = null): JSONObject {
+    suspend fun workStream(source: JSONObject): PlaybackCandidate {
+        require(source.hasSafeWorkUrl()) { "MDC 返回的播放地址无效" }
+        val url = source.getString("url")
+        val mime = source.optString("mime_type").takeUnless { it.isBlank() || it == "null" }
+        return if (source.isLocalWorkSource()) swipeStream(url, mime ?: "video/mp4")
+        else PlaybackCandidate(url, PlayMethod.DIRECT_STREAM, emptyMap(), mimeType = mime)
+    }
+
+    suspend fun plan(
+        key: MediaKey, online: Boolean = false, versionId: String? = null, localSubtitles: Boolean = false,
+    ): JSONObject {
         require(key.providerId == descriptor.id)
         require(versionId == null || versionId.isMdcVersion()) { "在线版本标识无效" }
         return api("works/${key.itemId}/plan", query = buildMap {
             // Previous servers ignore version_id. Keep online=true and match the returned cut locally.
             if (online || versionId != null) put("online", "true")
             if (versionId != null) put("version_id", versionId)
+            if (localSubtitles) put("local_subtitles", "true")
         }, post = true)
     }
 
@@ -402,7 +418,7 @@ internal class MdcMediaProvider(
                 .addQueryParameter("q", query.trim().take(200)).build()
             execute(Request.Builder().url(url).build()) {
                 check(it.isSuccessful) { "无法读取 Emby 候选（${it.code}）" }
-                org.json.JSONArray(it.body?.string().orEmpty())
+                org.json.JSONArray(it.body.string())
             }
         }
         return (0 until result.length()).map { result.getJSONObject(it).let { row -> row.getString("id") to row.getString("title") } }
@@ -425,13 +441,13 @@ internal class MdcMediaProvider(
         if (sources.isEmpty()) return emptyList()
         val subtitles = workSubtitleTracks(work, resolved)
         return sources.map { source ->
-            PlaybackCandidate(source.getString("url"), PlayMethod.DIRECT_STREAM, emptyMap(), subtitles = subtitles.forSource(source),
-                mimeType = source.optString("mime_type").takeUnless { it.isBlank() || it == "null" })
+            workStream(source).copy(subtitles = subtitles.forSource(source))
         }
     }
 
 }
 
+internal class MdcOfficialPageException(val page: String) : IllegalStateException("此线路仅支持在原站播放")
 internal class MdcStaleCursorException : IllegalStateException("片库已更新，请重新加载")
 internal data class MdcPerson(val id: String, val name: String, val aliases: List<String>, val workCount: Int,
     val imageUrl: String? = null, val sameName: Boolean = false)

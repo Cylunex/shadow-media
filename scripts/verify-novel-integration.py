@@ -8,7 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-import httpx
+import httpx2
 
 from isolated_server import serve
 
@@ -96,7 +96,7 @@ def main():
     with TemporaryDirectory(prefix="media-novel-") as directory:
         root = Path(directory).resolve()
         with serve(create_library(args.novel, root)) as url:
-            with httpx.Client(base_url=url + "api/v1/", trust_env=False, timeout=20) as client:
+            with httpx2.Client(base_url=url + "api/v1/", trust_env=False, timeout=20) as client:
                 validate(client, url, root, args)
 
 
