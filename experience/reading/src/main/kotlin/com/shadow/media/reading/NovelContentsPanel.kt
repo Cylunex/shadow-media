@@ -182,12 +182,19 @@ internal fun ColumnScope.NovelContentsBody(
     val focus = LocalFocusManager.current
     val list = rememberLazyListState()
     val entries = page?.novelObjects("items").orEmpty()
+    val localOnly = page?.optBoolean("_downloaded_only") == true
     val total = page?.optInt("total") ?: 0
+    if (!localOnly && page != null) {
+        val all = page.optInt("version_total", -1)
+        val readable = page.optInt("readable_total", -1)
+        val other = page.optInt("other_total", -1)
+        if (all >= 0 && readable >= 0 && other >= 0 && all.toLong() == readable.toLong() + other)
+            Text("本版 $all 项 · 可读 $readable 章 · 其他 $other 项", style = MaterialTheme.typography.labelSmall)
+    }
     val start = page?.optInt("offset") ?: query.offset
     val pages = ((total - 1).coerceAtLeast(0) / query.limit) + 1
     val target = number.toIntOrNull()?.takeIf { it in 1..pages }
     val next = page?.let(::novelContentsNext)
-    val localOnly = page?.optBoolean("_downloaded_only") == true
     fun navigate(to: NovelContentsQuery, position: ContentsPosition = ContentsPosition.PAGE_START) {
         focus.clearFocus()
         pendingPosition = position
@@ -203,7 +210,7 @@ internal fun ColumnScope.NovelContentsBody(
         pendingPosition = null
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(if (localOnly) "已下载 · $total 节" else if (query.q.isNotBlank()) "找到 $total 节" else "共 $total 节",
+        Text(if (localOnly) "已下载 · $total 项" else if (query.q.isNotBlank()) "找到 $total 项" else "共 $total 项",
             Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (currentOrdinal != null || currentId != null) TextButton(onClick = { draft = ""; navigate(query.locate(currentOrdinal ?: 0), ContentsPosition.CURRENT_CHAPTER) }) { Text("当前章") }
         TextButton(onClick = { navigate(query.reverse()) }) { Text(if (query.descending) "倒序" else "正序") }
@@ -264,7 +271,7 @@ internal fun ColumnScope.NovelContentsBody(
                     }
                     Text(entry.optString("title"), maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
                     if (missingDownload) Text("本机缓存已移除", style = MaterialTheme.typography.labelSmall)
-                    else if (active || !readable) Text(if (active) currentLabel else "卷标题", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    else if (active || !readable) Text(if (active) currentLabel else "不可读项", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 }
                 if (id in downloaded) Icon(Icons.Rounded.OfflinePin, "已下载", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }

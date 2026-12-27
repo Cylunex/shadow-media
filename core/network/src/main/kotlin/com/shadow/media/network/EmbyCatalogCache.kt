@@ -25,7 +25,8 @@ internal fun MediaItem.snapshotDto() = BaseItemDto(id, name, type, music?.album.
     runTimeTicks = runTimeTicks, overview = overview?.take(16000), productionYear = productionYear,
     communityRating = communityRating, seriesId = seriesId, imageTags = imageTag?.let { mapOf("Primary" to it) }.orEmpty(),
     backdropImageTags = listOfNotNull(backdropImageTag), providerIds = externalIds,
-    userData = UserDataDto(playbackPositionTicks, played, favorite), isFolder = isFolder, nextUp = nextUp)
+    userData = UserDataDto(playbackPositionTicks, played, favorite), isFolder = isFolder, nextUp = nextUp,
+    premiereDate = premiereDate)
 
 class EmbyCatalogCache(internal val dao: LibraryStateDao) {
     private val locks = Array(64) { Mutex() }

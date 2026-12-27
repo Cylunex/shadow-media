@@ -293,11 +293,11 @@ internal fun UnifiedDetailScreen(state: MainUiState, viewModel: MainViewModel) {
             val history by remember(viewModel, current.item.key) { viewModel.episodeHistory(current.item.key) }
                 .collectAsStateWithLifecycle(initialValue = null)
             remember(current, history, selectedLine) {
-                history?.let { tvBoxEpisodeGuide(current.item, current.children, it, selectedLine) }
+                history?.let { tvBoxEpisodeGuide(current.item, current.children, it, selectedLine, current.canSelectTvBoxEpisode) }
             }
         }
     }
-    val lines = guide?.lines.orEmpty()
+    val lines = guide?.lineChoices.orEmpty()
     val episodes = if (series != null) guide?.episodes.orEmpty() else detail?.children.orEmpty()
     LazyColumn(
         modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding(),
@@ -435,10 +435,13 @@ internal fun UnifiedDetailScreen(state: MainUiState, viewModel: MainViewModel) {
                 }
                 if (lines.isNotEmpty()) item {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (lines.size > 1) ChoiceMenu(guide?.line.orEmpty().ifBlank { "默认线路" },
-                            lines.map { MdcTvBoxChoice(it, it.ifBlank { "默认线路" }) }) { selectedLine = it }
+                        if (lines.size > 1) ChoiceMenu(guide?.line.orEmpty(), lines) { selectedLine = it }
                         if (episodes.size > 1) TextButton(onClick = { descending = !descending }) { Text(if (descending) "倒序" else "正序") }
                     }
+                }
+                if (guide?.needsSelection == true) item {
+                    Text("分集列表尚未确认完整，可从下方手动选集", Modifier.padding(horizontal = 20.dp),
+                        style = MaterialTheme.typography.bodySmall)
                 }
                 items(if (descending) episodes.asReversed() else episodes, key = { it.key.stableId }) { child ->
                     Card(
@@ -457,7 +460,9 @@ internal fun UnifiedDetailScreen(state: MainUiState, viewModel: MainViewModel) {
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(child.title.withoutEmoji(), style = MaterialTheme.typography.titleMedium)
-                                child.subtitle?.let { Text(it.withoutEmoji(), style = MaterialTheme.typography.bodySmall) }
+                                val metadata = listOfNotNull(child.subtitle, child.season?.let { "第 $it 季" })
+                                    .joinToString(" · ")
+                                if (metadata.isNotBlank()) Text(metadata.withoutEmoji(), style = MaterialTheme.typography.bodySmall)
                                 if (guide != null && (child.played || child.progressMs > 0)) {
                                     Text(if (child.played) "已看完" else "看到 ${formatDuration(child.progressMs)}",
                                         style = MaterialTheme.typography.bodySmall)
@@ -755,6 +760,25 @@ private fun HomePosterCard(
 internal fun SeriesDetailScreen(state: MainUiState, viewModel: MainViewModel) {
     BackHandler(onBack = viewModel::back)
     val series = state.selectedSeries
+    val context = LocalContext.current
+    val marks = remember(context) { EpisodeWatchMarks(context) }
+    val provider = state.session?.providerId
+    var revision by remember(provider, series?.id) { mutableIntStateOf(0) }
+    val today = java.time.LocalDate.now()
+    val known = remember(state.detailEpisodes, series?.id, provider, today) {
+        if (provider == null || series == null) emptyMap() else state.detailEpisodes.filter {
+            it.seriesId == series.id && it.type == "Episode" && (it.seasonNumber ?: -1) >= 0 &&
+                (it.episodeNumber ?: 0) > 0 && episodeHasAired(it.premiereDate, today)
+        }.groupBy { requireNotNull(it.seasonNumber) }.mapValues { (_, episodes) ->
+            episodes.map { episodeMarkKey(provider, it) }.distinct()
+        }.toSortedMap()
+    }
+    val seen = remember(provider, state.detailEpisodes, revision) {
+        if (provider == null) emptySet() else state.detailEpisodes.mapNotNullTo(mutableSetOf()) { episode ->
+            val key = episodeMarkKey(provider, episode)
+            key.takeIf { marks.watched(key) || episode.played && marks.read(key) == null }
+        }
+    }
     LazyVerticalGrid(
         columns = GridCells.Adaptive(150.dp),
         modifier = Modifier.fillMaxSize().statusBarsPadding(),
@@ -770,6 +794,9 @@ internal fun SeriesDetailScreen(state: MainUiState, viewModel: MainViewModel) {
                 actionLabel = "返回封面墙",
                 onAction = viewModel::back,
             )
+        }
+        if (series != null && provider != null && series.type == "Series") {
+            item(span = { GridItemSpan(maxLineSpan) }) { SeriesCalendarControls(provider, series, state.detailEpisodes) }
         }
         series?.overview?.takeIf(String::isNotBlank)?.let { overview ->
             item(span = { GridItemSpan(maxLineSpan) }) {
@@ -790,7 +817,24 @@ internal fun SeriesDetailScreen(state: MainUiState, viewModel: MainViewModel) {
                 }
             }
         }
+        known.forEach { (season, keys) ->
+            item(span = { GridItemSpan(maxLineSpan) }, key = "season-$season") {
+                val watched = keys.count(seen::contains)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("第 $season 季 · 已播中看过 $watched / ${keys.size}", Modifier.weight(1f))
+                    TextButton(onClick = {
+                        val account = provider ?: return@TextButton
+                        val ids = keys.toSet()
+                        marks.markEpisodes(account, state.detailEpisodes.filter { episodeMarkKey(account, it) in ids }, watched < keys.size)
+                        revision++
+                    }) {
+                        Text(if (watched == keys.size) "清除本季已播标记" else "标记本季已播集")
+                    }
+                }
+            }
+        }
         gridItems(state.detailEpisodes, key = MediaItem::id) { episode ->
+            Column {
             MediaPosterCard(
                 session = state.session,
                 item = episode,
@@ -800,6 +844,14 @@ internal fun SeriesDetailScreen(state: MainUiState, viewModel: MainViewModel) {
                 onFavorite = { viewModel.toggleFavorite(episode) },
                 onOffline = { viewModel.downloadEmby(episode) },
             )
+            if (provider != null && episode.type == "Episode" && episode.id.isNotBlank()) {
+                val key = episodeMarkKey(provider, episode)
+                TextButton(enabled = key in seen || episodeAirDate(episode.premiereDate) == null ||
+                    episodeHasAired(episode.premiereDate, today), onClick = { marks.markEpisodes(provider, listOf(episode), key !in seen); revision++ }) {
+                    Text(if (key in seen) "已看 · 撤销" else "标为已看")
+                }
+            }
+            }
         }
         if (!state.isLoading && state.detailEpisodes.isEmpty()) {
             item(span = { GridItemSpan(maxLineSpan) }) { EmptyStatePanel("没有找到可播放的剧集") }

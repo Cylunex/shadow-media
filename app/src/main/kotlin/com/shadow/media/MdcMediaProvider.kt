@@ -92,6 +92,32 @@ internal class MdcMediaProvider(
         return protectedStream(path, mimeType)
     }
 
+    internal suspend fun queueSubtitles(card: QueueCard, selected: QueueChoice, body: JSONObject): List<com.shadow.media.model.ExternalSubtitle> {
+        val rows = body.optJSONArray("subtitles") ?: return emptyList()
+        val local = "/api/media/v1/swipe/queue/subtitle/"
+        val plugin = "/api/media/v1/swipe/plugins/"
+        val safePart = Regex("[a-zA-Z0-9_.-]{1,1100}")
+        return (0 until minOf(rows.length(), 64)).mapNotNull { i ->
+            val row = rows.optJSONObject(i) ?: return@mapNotNull null
+            val path = row.optString("url")
+            if (!path.endsWith(".vtt")) return@mapNotNull null
+            val parts = path.substringAfter("/api/media/v1/swipe/", "").split('/')
+            if (parts.any { !safePart.matches(it) || it == "." || it == ".." }) return@mapNotNull null
+            when {
+                path.startsWith(local) && parts.size == 5 && card.site == "queue" &&
+                    parts[2] == card.ticket && parts[3] == selected.id -> Unit
+                path.startsWith(plugin) && parts.size == 4 && parts[2] == "subtitle" &&
+                    (card.site == "hpp:" + parts[1] || card.site == "queue" && selected.id.startsWith("site-")) -> Unit
+                else -> return@mapNotNull null
+            }
+            val file = protectedStream(path, "text/vtt")
+            com.shadow.media.model.ExternalSubtitle(file.url, "text/vtt", row.optString("label", "字幕"),
+                file.requiredHeaders, file.credentialOrigin, language = row.opt("language") as? String,
+                forced = row.optBoolean("forced"), hearingImpaired = row.optBoolean("hearing_impaired"),
+                default = row.optBoolean("default"))
+        }.distinctBy { it.uri }
+    }
+
     private suspend fun protectedStream(path: String, mimeType: String): PlaybackCandidate {
         val url = base.newBuilder().addPathSegments(path.removePrefix("/")).build()
         return PlaybackCandidate(url.toString(), PlayMethod.DIRECT_PLAY, mapOf("Authorization" to "Bearer ${token()}"),
@@ -272,8 +298,51 @@ internal class MdcMediaProvider(
         }
     }
 
-    suspend fun workSubtitles(key: MediaKey, plan: JSONObject): List<com.shadow.media.model.ExternalSubtitle> {
+    suspend fun workSubtitles(key: MediaKey, plan: JSONObject, source: JSONObject? = null) =
+        workSubtitleTracks(key, plan).forSource(source)
+
+    private data class SubtitleTrack(val binding: JSONObject, val subtitle: com.shadow.media.model.ExternalSubtitle)
+
+    internal suspend fun cueTracks(key: MediaKey, plan: JSONObject): List<MdcTextTrack> {
+        val sources = plan.mdcPlayableSources()
+        return workSubtitleTracks(key, plan).map { row ->
+            val binding = row.binding
+            val version = binding.optString("version_id").takeIf { id ->
+                id.isMdcVersion() && listOf("asset_revision", "content_revision").any {
+                    !binding.isNull(it) && binding.optString(it).isNotBlank()
+                } && sources.any { source ->
+                    source.optString("version_id") == id &&
+                        listOf("asset_revision", "content_revision", "asset_id", "season", "episode_number", "episodeNumber").all { field ->
+                            binding.isNull(field) && source.isNull(field) || !binding.isNull(field) &&
+                                binding.optString(field) == source.optString(field)
+                        }
+                }
+            }
+            MdcTextTrack(row.subtitle.label, row.subtitle.uri, version, binding.cueIdentity())
+        }.distinctBy { Triple(it.uri, it.version, it.identity) }
+    }
+
+    internal suspend fun cues(track: MdcTextTrack) = execute(Request.Builder().url(track.uri).build()) { response ->
+        check(response.isSuccessful)
+        timedCues(response.body.byteStream().timedBody())
+    }
+
+    private fun List<SubtitleTrack>.forSource(source: JSONObject?) = mapNotNull { (row, subtitle) ->
+        // Older plans only bind subtitles to a work. Never ignore a more specific binding.
+        for (field in listOf("version_id", "asset_revision", "content_revision", "asset_id", "season", "episodeNumber", "episode_number")) {
+            if (row.isNull(field)) continue
+            val target = source?.optString(field)
+            if (target.isNullOrBlank() || target == "null" || row.optString(field) != target) return@mapNotNull null
+        }
+        val unbound = source == null || listOf("version_id", "asset_revision", "content_revision", "asset_id", "season", "episodeNumber", "episode_number").any {
+            !source.isNull(it) && row.isNull(it)
+        }
+        if (unbound) subtitle.copy(manualOnly = true) else subtitle
+    }
+
+    private suspend fun workSubtitleTracks(key: MediaKey, plan: JSONObject): List<SubtitleTrack> {
         if (key.providerId != descriptor.id || !Regex("[a-zA-Z0-9_-]+").matches(key.itemId)) return emptyList()
+        if (!plan.isNull("work_id") && plan.optString("work_id") != key.itemId) return emptyList()
         val rows = plan.optJSONArray("subtitles") ?: return emptyList()
         if (rows.length() == 0) return emptyList()
         val base = connection.base()
@@ -281,11 +350,18 @@ internal class MdcMediaProvider(
         val headers = mapOf("Authorization" to "Bearer " + token())
         return (0 until rows.length()).mapNotNull { index ->
             val row = rows.optJSONObject(index) ?: return@mapNotNull null
+            if (!row.isNull("work_id") && row.optString("work_id") != key.itemId) return@mapNotNull null
             val path = row.optString("url")
             if (!path.startsWith(prefix) || !Regex("[a-f0-9]{32}").matches(path.removePrefix(prefix))) return@mapNotNull null
             val url = base.newBuilder().addPathSegments("api/media/v1/works").addPathSegment(key.itemId)
                 .addPathSegment("subtitles").addPathSegment(path.removePrefix(prefix)).build()
-            com.shadow.media.model.ExternalSubtitle(url.toString(), "text/vtt", row.optString("label", "片库字幕"), headers, base.toString())
+            SubtitleTrack(row, com.shadow.media.model.ExternalSubtitle(
+                url.toString(), "text/vtt", row.optString("label", "片库字幕"), headers, base.toString(),
+                language = row.optString("language").takeIf { it.isNotBlank() && it != "null" },
+                forced = row.optBoolean("forced"),
+                hearingImpaired = row.optBoolean("hearing_impaired"),
+                default = row.optBoolean("default").takeUnless { row.isNull("default") },
+            ))
         }
     }
     suspend fun plan(key: MediaKey, online: Boolean = false, versionId: String? = null): JSONObject {
@@ -347,9 +423,9 @@ internal class MdcMediaProvider(
             versionId == null || it.optString("version_id") == versionId
         }
         if (sources.isEmpty()) return emptyList()
-        val subtitles = workSubtitles(work, resolved)
+        val subtitles = workSubtitleTracks(work, resolved)
         return sources.map { source ->
-            PlaybackCandidate(source.getString("url"), PlayMethod.DIRECT_STREAM, emptyMap(), subtitles = subtitles,
+            PlaybackCandidate(source.getString("url"), PlayMethod.DIRECT_STREAM, emptyMap(), subtitles = subtitles.forSource(source),
                 mimeType = source.optString("mime_type").takeUnless { it.isBlank() || it == "null" })
         }
     }

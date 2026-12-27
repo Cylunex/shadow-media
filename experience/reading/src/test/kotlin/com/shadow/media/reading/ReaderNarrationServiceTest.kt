@@ -245,4 +245,44 @@ class ReaderNarrationServiceTest {
         assertEquals(text.length, narrationSentenceStep(text, 4, 1))
         assertEquals(0, narrationSentenceStep(text, 0, -1))
     }
+
+    @Test fun followUsesTheLatestWordOnlyForTheCurrentSessionBookAndChapter() {
+        val state = NarrationState(assetId = "book", session = 12, locator =
+            """{"native_text":{"chapter_id":"two","offset":42}}""")
+        assertNull(state.locationFor(11, "book", "two"))
+        assertNull(state.locationFor(12, "another", "two"))
+        assertNull(state.locationFor(12, "book", "one"))
+        assertNull(state.copy(session = null).locationFor(12, "book", "two"))
+        assertEquals(42, state.locationFor(12, "book", "two")!!.getJSONObject("native_text").getInt("offset"))
+    }
+
+    @Test fun coldPausedSentenceCommandsOnlyChangeTheListeningPoint() = kotlinx.coroutines.runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val library = LibraryRepository(context)
+        val file = java.io.File(context.cacheDir, "paused-steps.txt").apply { writeText("甲。乙。丙。") }
+        val id = LibraryRepository.digest("paused-steps")
+        library.importPrepared(id, "local", id, "断句", "txt", file)
+        val snapshot = org.robolectric.util.ReflectionHelpers.getStaticField<kotlinx.coroutines.flow.MutableStateFlow<NarrationState>>(
+            ReaderNarrationService::class.java, "snapshot")
+        snapshot.value = NarrationState(assetId = id)
+        val controller = Robolectric.buildService(ReaderNarrationService::class.java).create()
+        try {
+            val speech = shadowOf(ShadowTextToSpeech.getLastTextToSpeechInstance())
+            speech.onInitListener.onInit(TextToSpeech.SUCCESS)
+            val service = controller.get()
+            service.onStartCommand(Intent(ReaderNarrationService.NEXT), 0, 1)
+            val until = System.nanoTime() + 5_000_000_000
+            while (snapshot.value.locator == null && System.nanoTime() < until) {
+                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(20))
+                Thread.sleep(10)
+            }
+            fun offset() = JSONObject(snapshot.value.locator!!).getJSONObject("native_text").getInt("offset")
+            assertEquals(2, offset())
+            service.onStartCommand(Intent(ReaderNarrationService.PREVIOUS), 0, 2)
+            assertEquals(0, offset())
+            assertFalse(snapshot.value.playing)
+            assertTrue(speech.spokenTextList.isEmpty())
+            assertNull(library.dao.progress(id))
+        } finally { controller.destroy() }
+    }
 }

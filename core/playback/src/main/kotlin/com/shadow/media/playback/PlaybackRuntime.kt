@@ -87,21 +87,16 @@ class PlaybackRuntime(
     private var candidateIndex = 0
     private var positionOffsetMs = 0L
     private var started = false
+    private var lastReportedPosition: Long? = null
+    private var lastReportedCandidate: PlaybackCandidate? = null
     private var remoteReporting = false
     private var progressJob: Job? = null
     private var released = false
     private var foreground = true
     private var allowPreloadedSource = preferences.settings.value.decoder == VideoDecoderMode.AUTO
-    private val telemetryId = UUID.randomUUID().toString()
-    private val telemetryStartedAtEpochMs = System.currentTimeMillis()
-    private val telemetryStartedElapsedMs = SystemClock.elapsedRealtime()
-    private var firstFrameMs: Long? = null
-    private var bufferingCount = 0
-    private var bufferingStartedElapsedMs: Long? = null
-    private var bufferingDurationMs = 0L
-    private var telemetryErrorCode: String? = null
-    private var telemetryErrorMessage: String? = null
-    private var terminalFailure = false
+    private var telemetryId = UUID.randomUUID().toString()
+    private var telemetryStartedAtEpochMs = System.currentTimeMillis()
+    private var attempt = PlaybackAttemptClock(SystemClock::elapsedRealtime, startPlayWhenReady)
     private val httpTrace = AtomicReference(PlaybackHttpTrace())
     private val diagnosticsState = MutableStateFlow(diagnostics())
     private val tracksState = MutableStateFlow(PlaybackTracksState())
@@ -147,6 +142,14 @@ class PlaybackRuntime(
     }
     private val networkMonitor = PlaybackNetworkMonitor(context, recoveryController::setNetworkAvailable)
     val recovery: StateFlow<PlaybackRecoveryState> = recoveryController.state
+    val presented: Boolean get() = attempt.firstFrameMs != null
+    private val progressMonitor = VideoProgressMonitor(scope, player, {
+        !released && foreground && !remoteReporting && !attempt.terminal && recovery.value.phase == PlaybackRecoveryPhase.NONE
+    }) {
+        val timeout = PlaybackException("播放超时", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT)
+        allowPreloadedSource = false
+        if (!recoveryController.recover(classifyPlaybackFailure(timeout, NetworkPolicy.offlineOnly))) tryFallback(timeout)
+    }
     val currentPositionMs: Long
         get() = (positionOffsetMs + player.currentPosition).coerceAtLeast(0L)
     val durationMs: Long
@@ -157,9 +160,12 @@ class PlaybackRuntime(
             currentCandidate().method == PlayMethod.TRANSCODE ||
             transcodingCandidateIndex() >= 0
 
+    private var attemptListener = PlayerListener(attempt)
+
     init {
         preferences.applyLanguages(exoPlayer)
-        exoPlayer.addListener(PlayerListener())
+        preferences.restoreTracks(preferenceKey, exoPlayer)
+        exoPlayer.addListener(attemptListener)
         telemetrySink.record(telemetrySnapshot(completed = false))
         recoveryController.setPlayWhenReady(startPlayWhenReady)
         prepareCandidate(plan.primary, startPositionMs.coerceAtLeast(0L), playWhenReady = startPlayWhenReady)
@@ -167,12 +173,13 @@ class PlaybackRuntime(
 
     fun setForeground(active: Boolean) {
         foreground = active
+        attempt.active(active && player.playWhenReady)
         recoveryController.setForeground(active)
     }
 
     fun retry() {
         if (released || !recoveryController.manualRetry()) return
-        terminalFailure = false
+        if (attempt.terminal) beginAttempt()
         allowPreloadedSource = false
         diagnosticsState.value = diagnosticsState.value.copy(lastError = null)
         prepareCandidate(currentCandidate(), currentPositionMs, player.playWhenReady)
@@ -190,7 +197,7 @@ class PlaybackRuntime(
     fun nextSubtitleTrack() = cycleTrack(C.TRACK_TYPE_TEXT)
 
     fun seekTo(positionMs: Long) {
-        if (released) return
+        if (released || durationMs <= 0) return
         val target = positionMs.coerceIn(0L, durationMs.coerceAtLeast(0L))
         if (currentCandidate().method == PlayMethod.TRANSCODE) {
             prepareCandidate(currentCandidate(), target, player.playWhenReady)
@@ -199,7 +206,9 @@ class PlaybackRuntime(
         } else {
             val transcodeIndex = transcodingCandidateIndex()
             if (transcodeIndex < 0) return
+            finishAttempt()
             candidateIndex = transcodeIndex
+            beginAttempt()
             diagnosticsState.value = diagnostics("直链不支持拖动，已切换 Emby 转码")
             prepareCandidate(currentCandidate(), target, player.playWhenReady)
         }
@@ -212,17 +221,17 @@ class PlaybackRuntime(
         recoveryController.close()
         networkMonitor.close()
         progressJob?.cancel()
-        val finalPosition = currentPositionMs.millisecondsToEmbyTicks()
+        val finalPosition = if (positionReady()) currentPositionMs.millisecondsToEmbyTicks() else lastReportedPosition
         val paused = !player.isPlaying
         val canSeek = isSeekSupported
-        val candidate = currentCandidate()
-        finishBuffering()
-        telemetrySink.record(telemetrySnapshot(completed = !terminalFailure, terminal = true))
+        val candidate = if (positionReady()) currentCandidate() else lastReportedCandidate ?: currentCandidate()
+        exoPlayer.removeListener(attemptListener)
+        finishAttempt()
         audible.close()
         mediaSession.release()
         exoPlayer.release()
         playbackClient.closeOwnedConnections()
-        if (started) {
+        if (started && finalPosition != null) {
             report(PlaybackEvent.STOPPED, finalPosition, paused, canSeek, candidate.method, candidate.mediaSourceId)
         }
         reporter.close()
@@ -247,6 +256,7 @@ class PlaybackRuntime(
         playWhenReady: Boolean,
     ) {
         if (released) return
+        progressMonitor.reset()
         if (candidate.method == PlayMethod.TRANSCODE) {
             positionOffsetMs = absolutePositionMs
             val url = candidate.url.toHttpUrl().newBuilder()
@@ -273,12 +283,25 @@ class PlaybackRuntime(
         }
     }
 
+    private fun positionReady() = presented || (player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO) &&
+        !player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) &&
+        (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_ENDED))
+
+    private fun startReportingIfReady() {
+        if (started || released || remoteReporting || player.playbackState != Player.STATE_READY || !positionReady()) return
+        started = true
+        reportCurrent(PlaybackEvent.STARTED)
+        startProgressLoop()
+    }
+
     private fun reportCurrent(event: PlaybackEvent) {
-        if (!started || released) return
+        if (!started || released || !positionReady()) return
         val position = currentPositionMs.millisecondsToEmbyTicks()
+        lastReportedPosition = position
         val paused = !player.isPlaying
         val canSeek = isSeekSupported
         val candidate = currentCandidate()
+        lastReportedCandidate = candidate
         report(event, position, paused, canSeek, candidate.method, candidate.mediaSourceId)
     }
 
@@ -305,22 +328,20 @@ class PlaybackRuntime(
     }
 
     private fun tryFallback(error: PlaybackException): Boolean {
+        if (released || attempt.terminal) return false
         val next = candidateIndex + 1
-        if (next >= plan.candidates.size || released) {
-            val message = classifyPlaybackFailure(error, NetworkPolicy.offlineOnly).message
-            telemetryErrorCode = error.errorCodeName
-            telemetryErrorMessage = message
-            terminalFailure = true
-            telemetrySink.record(telemetrySnapshot(completed = false, terminal = true))
+        val message = classifyPlaybackFailure(error, NetworkPolicy.offlineOnly).message
+        // Snapshot the failed host and method before the player moves to the next candidate.
+        if (foreground && player.playWhenReady) finishAttempt(error.errorCodeName, message)
+        else finishAttempt()
+        if (next >= plan.candidates.size) {
             diagnosticsState.value = diagnostics(message)
             if (!released && foreground && player.playWhenReady) onTerminalError(currentPositionMs, message)
             return false
         }
         val absolutePosition = currentPositionMs
         candidateIndex = next
-        telemetryErrorCode = error.errorCodeName
-        telemetryErrorMessage = classifyPlaybackFailure(error, NetworkPolicy.offlineOnly).message
-        telemetrySink.record(telemetrySnapshot(completed = false))
+        beginAttempt()
         diagnosticsState.value = diagnostics("上一播放地址失败，已切换回退链路：${error.errorCodeName}")
         prepareCandidate(currentCandidate(), absolutePosition, playWhenReady = player.playWhenReady)
         return true
@@ -416,11 +437,20 @@ class PlaybackRuntime(
         )
     }
 
-    private fun finishBuffering() {
-        bufferingStartedElapsedMs?.let { startedAt ->
-            bufferingDurationMs += (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-            bufferingStartedElapsedMs = null
-        }
+    private fun beginAttempt() {
+        exoPlayer.removeListener(attemptListener)
+        telemetryId = UUID.randomUUID().toString()
+        telemetryStartedAtEpochMs = System.currentTimeMillis()
+        attempt = PlaybackAttemptClock(SystemClock::elapsedRealtime, foreground && player.playWhenReady)
+        attemptListener = PlayerListener(attempt)
+        exoPlayer.addListener(attemptListener)
+        telemetrySink.record(telemetrySnapshot(completed = false))
+    }
+
+    private fun finishAttempt(code: String? = null, message: String? = null) {
+        if (!attempt.finish()) return
+        telemetrySink.record(telemetrySnapshot(completed = code == null && attempt.firstFrameMs != null, terminal = true)
+            .copy(errorCode = code, errorMessage = message))
     }
 
     private fun telemetrySnapshot(completed: Boolean, terminal: Boolean = false): PlaybackTelemetrySnapshot {
@@ -434,45 +464,45 @@ class PlaybackRuntime(
             requestHost = runCatching { candidate.url.toHttpUrl().host }.getOrNull(),
             candidateIndex = candidateIndex,
             startedAtEpochMs = telemetryStartedAtEpochMs,
-            firstFrameMs = firstFrameMs,
-            bufferingCount = bufferingCount,
-            bufferingDurationMs = bufferingDurationMs,
-            errorCode = telemetryErrorCode,
-            errorMessage = telemetryErrorMessage,
+            firstFrameMs = attempt.firstFrameMs,
+            bufferingCount = attempt.bufferingCount,
+            bufferingDurationMs = attempt.bufferingDurationMs,
+            errorCode = null,
+            errorMessage = null,
             completed = completed,
             terminal = terminal,
         )
     }
 
-    private inner class PlayerListener : Player.Listener {
+    private inner class PlayerListener(private val owner: PlaybackAttemptClock) : Player.Listener {
+        private val obsolete get() = released || owner !== attempt || owner.terminal
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+            if (obsolete) return
+            if (reason == Player.DISCONTINUITY_REASON_SEEK && player.playbackState != Player.STATE_READY) attempt.seek()
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (obsolete) return
             if (playbackState == Player.STATE_READY) {
                 recoveryController.ready()
                 diagnosticsState.value = diagnosticsState.value.copy(lastError = null)
             }
-            if (playbackState == Player.STATE_BUFFERING && bufferingStartedElapsedMs == null) {
-                bufferingCount++
-                bufferingStartedElapsedMs = SystemClock.elapsedRealtime()
-            } else if (playbackState != Player.STATE_BUFFERING) {
-                finishBuffering()
-            }
+            attempt.buffering(playbackState == Player.STATE_BUFFERING)
             if (playbackState == Player.STATE_ENDED && started) {
                 progressJob?.cancel()
                 reportCurrent(PlaybackEvent.STOPPED)
                 started = false
             }
-            if (playbackState == Player.STATE_READY && !started && !remoteReporting && !released) {
-                started = true
-                reportCurrent(PlaybackEvent.STARTED)
-                startProgressLoop()
-            }
+            if (playbackState == Player.STATE_READY) startReportingIfReady()
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (obsolete) return
+            attempt.active(foreground && playWhenReady)
             if (playWhenReady) audible.claim() else audible.abandon()
             if (playWhenReady && remoteReporting && !released) {
-                remoteReporting = false; started = true
-                reportCurrent(PlaybackEvent.STARTED); startProgressLoop()
+                remoteReporting = false
+                startReportingIfReady()
             }
             recoveryController.setPlayWhenReady(playWhenReady)
             if (!started || released) return
@@ -480,7 +510,7 @@ class PlaybackRuntime(
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            if (released) return
+            if (obsolete) return
             // A failed preloaded source may retain its fatal load error; reopen via the scoped client.
             allowPreloadedSource = false
             if (recoveryController.recover(classifyPlaybackFailure(error, NetworkPolicy.offlineOnly))) return
@@ -488,13 +518,14 @@ class PlaybackRuntime(
         }
 
         override fun onRenderedFirstFrame() {
-            if (firstFrameMs == null) {
-                firstFrameMs = (SystemClock.elapsedRealtime() - telemetryStartedElapsedMs).coerceAtLeast(0L)
+            if (!obsolete && attempt.frame()) {
                 telemetrySink.record(telemetrySnapshot(completed = false))
+                startReportingIfReady()
             }
         }
 
         override fun onTracksChanged(tracks: Tracks) {
+            if (obsolete) return
             preferences.restoreTracks(preferenceKey, exoPlayer)
             publishTracks()
         }

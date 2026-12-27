@@ -6,6 +6,9 @@ import com.shadow.media.database.LocalMediaStateRepository
 import com.shadow.media.database.MediaHistoryEntity
 import com.shadow.media.database.ShadowMediaDatabase
 import com.shadow.media.model.EmbySession
+import com.shadow.media.model.MediaItem
+import java.time.LocalDate
+import java.time.ZoneId
 import com.shadow.media.network.ClientIdentity
 import com.shadow.media.network.DefaultEmbyRepository
 import kotlinx.coroutines.runBlocking
@@ -34,6 +37,56 @@ class FollowingEpisodesTest {
         for (module in MediaModule.entries - MediaModule.VIDEO) assertTrue(followingAccounts(module, state).isEmpty())
     }
 
+    private fun episode(id: String, season: Int?, number: Int, date: String? = null) = MediaItem(
+        id, "第 $number 集", "Episode", "示例", season, number, null, 0, false, false,
+        seriesId = "series", nextUp = true, premiereDate = date,
+    )
+
+    @Test fun localMarksDoNotCountReplaysOrCrossAccountsAndLateEndsCannotUndoManualChanges() {
+        val app = RuntimeEnvironment.getApplication()
+        app.getSharedPreferences("following_episode_marks", 0).edit().clear().commit()
+        val marks = EpisodeWatchMarks(app)
+        val first = episode("first", 1, 1)
+        val second = episode("second", 2, 1)
+        val list = listOf(active to first, active to first.copy(id = "another-cut"), active to second)
+        val key = episodeMarkKey(active.providerId, first)
+        marks.finish(key, null)
+        val replay = marks.read(key)
+        marks.finish(key, replay)
+        assertEquals(replay, marks.read(key))
+        assertEquals(listOf(first), followingRows(list, marks, FollowingFilter.WATCHED).map { it.item })
+        assertEquals(listOf(second), followingRows(list, marks, FollowingFilter.PENDING).map { it.item })
+        assertFalse(marks.watched(episodeMarkKey(other.providerId, first)))
+        assertFalse(marks.watched(episodeMarkKey(active.providerId, first.copy(seriesId = "different"))))
+        assertFalse(marks.watched(episodeMarkKey(active.providerId, first.copy(seasonNumber = null))))
+        marks.mark(key, false)
+        marks.finish(key, replay)
+        marks.finish(key, null)
+        val restored = EpisodeWatchMarks(app)
+        assertFalse(restored.watched(key))
+        assertEquals(2, followingRows(list, restored, FollowingFilter.PENDING).size)
+        restored.finish(key, restored.read(key))
+        assertTrue(restored.watched(key))
+    }
+
+    @Test fun dateOnlyValuesAreNotShiftedAndUnknownOrRescheduledEpisodesStayInPending() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val monday = LocalDate.of(2026, 1, 5)
+        assertEquals(monday, episodeAirDate("2026-01-05", zone))
+        assertEquals(monday, episodeAirDate("2026-01-04T23:30:00Z", zone))
+        assertNull(episodeAirDate("2026-01-04T23:30:00", zone))
+        assertNull(episodeAirDate("unknown", zone))
+        val app = RuntimeEnvironment.getApplication()
+        app.getSharedPreferences("following_episode_marks", 0).edit().clear().commit()
+        val marks = EpisodeWatchMarks(app)
+        val rows = listOf(active to episode("a", 1, 1, "2026-01-05"), active to episode("b", 1, 2, "2026-01-05"),
+            active to episode("c", 1, 3))
+        assertEquals(listOf("a", "b"), followingRows(rows, marks, FollowingFilter.THIS_WEEK, monday).map { it.item.id })
+        val rescheduled = rows.drop(1) + (active to rows.first().second.copy(premiereDate = "2026-01-12"))
+        assertEquals(listOf("b"), followingRows(rescheduled, marks, FollowingFilter.THIS_WEEK, monday).map { it.item.id })
+        assertEquals(3, followingRows(rescheduled, marks, FollowingFilter.PENDING, monday).size)
+    }
+
     @Test fun followingSkipsUnfinishedSeriesAndStartedEpisodesOnlyInTheirOwnAccount() = runBlocking {
         val db = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), ShadowMediaDatabase::class.java).build()
         try {
@@ -54,10 +107,11 @@ class FollowingEpisodesTest {
                     {"Id":"next","Name":"Next","Type":"Episode","SeriesId":"series"},
                     {"Id":"resume","Name":"Resume","Type":"Episode","SeriesId":"second","UserData":{"PlaybackPositionTicks":3000}},
                     {"Id":"second-next","Name":"Next","Type":"Episode","SeriesId":"second"},
-                    {"Id":"available","Name":"Available","Type":"Episode"}]}"""))
+                    {"Id":"available","Name":"Available","Type":"Episode","PremiereDate":"2026-01-05"}]}"""))
                 server.enqueue(MockResponse().setBody("""{"Items":[{"Id":"current","Name":"Current","Type":"Episode","SeriesId":"series","UserData":{"PlaybackPositionTicks":1000}}]}"""))
                 val results = loadFollowingEpisodes(account, repository, local)
                 assertEquals(listOf("available"), results.map { it.id })
+                assertEquals("2026-01-05", results.single().premiereDate)
                 assertEquals(2, server.requestCount)
                 server.enqueue(MockResponse().setBody("""{"Items":[]}"""))
                 assertTrue(loadFollowingEpisodes(account, repository, local).isEmpty())

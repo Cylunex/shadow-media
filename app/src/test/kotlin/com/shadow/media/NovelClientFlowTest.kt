@@ -456,6 +456,24 @@ class NovelClientFlowTest {
         compose.runOnIdle { assertTrue(state.remaining.isEmpty()); assertTrue(state.pendingIds.isEmpty()); assertEquals(5001, state.matchedCount) }
         scrollTo("结果已达服务端保留上限"); screenshot("novel-search-all-truncated-320")
     }
+    @Test fun largeSourceSnapshotReplacesOnlyReturnedSourcesAndPreservesUnfinishedOrder() {
+        val state = NovelBrowserState()
+        state.jobIds = (1..5000).map { "source-$it" }
+        state.outsideIds = listOf("other")
+        state.baseSources = state.jobIds.map { JSONObject().put("provider_id", it) }
+        val returned = state.jobIds.filterIndexed { index, _ -> index % 2 == 0 }.reversed()
+        val pending = state.jobIds.filterIndexed { index, _ -> index % 2 != 0 }
+        val result = JSONObject().put("sources", org.json.JSONArray(returned.map {
+            JSONObject().put("provider_id", it).put("ok", true)
+        }))
+        state.updateSearch(JSONObject().put("state", "running").put("result", result))
+        assertEquals(pending, state.pendingIds)
+        assertEquals(pending + returned, state.sources.map { it.getString("provider_id") })
+        state.updateSearch(JSONObject().put("state", "succeeded").put("result", result))
+        assertEquals(listOf("other") + pending, state.remaining)
+        assertTrue(state.pendingIds.isEmpty())
+    }
+
     @Test fun autoPauseAndCancellationKeepDifferentContinuationActionsWithoutDroppingResults() {
         val state = NovelBrowserState("山海")
         state.jobIds = listOf("s1", "s2", "s3")

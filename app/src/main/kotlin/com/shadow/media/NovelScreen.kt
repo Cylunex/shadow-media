@@ -57,6 +57,7 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
     var query by remember { mutableStateOf(NovelQuery()) }
     var search by remember { mutableStateOf("") }
     var data by remember { mutableStateOf<JSONObject?>(null) }
+    val pages = remember(connection?.id) { NovelCatalogPages() }
     var navigation by remember { mutableStateOf(JSONObject()) }
     var offset by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
@@ -192,7 +193,8 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
         currentCoroutineContext().ensureActive()
         if (connection?.id != c.id || route != requestedRoute || query != requestedQuery) return
         if (requestedRoute.kind in setOf("works", "authors", "author", "lists", "list")) {
-            result.mergeNovelPage(start, previous?.novelObjects("items").orEmpty()).put("_search", term)
+            if (next && data !== previous) return
+            pages.append(result, start, previous).put("_search", term)
         }
         if (requestedRoute.kind == "work") result.novelId("id")?.let { route = requestedRoute.copy(id = it) }
         data = result; offset = start
@@ -570,6 +572,9 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
                             FilterChip(work.optString("reading_status") == value, enabled = editable && !busy, onClick = { execute { change(listOf("me", "books", route.id), "PATCH", JSONObject().put("reading_status", value)) } }, label = { Text(title) })
                         } }
                         if (!work.isNull("following_binding_id")) TextButton(enabled = editable && !busy, onClick = { execute { change(listOf("me", "books", route.id), "PATCH", JSONObject().put("following_binding_id", JSONObject.NULL)) } }) { Text("停止追更 · ${work.optInt("update_count")} 章更新") }
+                        work.novelId("following_binding_id")?.let { binding ->
+                            if (editable) key(c, binding) { NovelFollowInterval(repository, c, binding, !busy) }
+                        }
                     }
                     item { Text("版本与目录", style = MaterialTheme.typography.titleLarge) }
                     items(work.novelObjects("versions")) { version -> Card { Column(Modifier.fillMaxWidth().padding(16.dp)) {
@@ -580,6 +585,11 @@ private fun novelRootRoute(section: MediaDestination?): NovelRoute = when (secti
                             if (!version.isNull("id") && version.optString("id").isNotBlank()) {
                                 TextButton(enabled = !busy, onClick = { navigate(NovelRoute("contents", workId, version = version.getString("id"))) }) { Text("完整目录") }
                                 TextButton(enabled = !busy, onClick = { open(workId, version.getString("id")) }) { Text("阅读此版本") }
+                                if (editable && version.optString("format").equals("txt", true)) key(c, workId, version.getString("id")) {
+                                    NovelTocReview(repository, c, workId, version.getString("id"), !busy) { applied ->
+                                        navigate(NovelRoute("contents", workId, version = applied))
+                                    }
+                                }
                             }
                             if (!version.isNull("binding_id") && version.optString("binding_id").isNotBlank()) {
                                 TextButton(enabled = editable && !busy, onClick = { execute { change(listOf("me", "books", route.id), "PATCH", JSONObject().put("following_binding_id", version.getString("binding_id"))) } }) { Text("追更此来源") }

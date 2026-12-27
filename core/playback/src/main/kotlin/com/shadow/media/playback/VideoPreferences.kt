@@ -12,6 +12,7 @@ import com.shadow.media.model.ExternalSubtitle
 
 /** Applies only to ordinary video. A software mode needs a software codec installed on the device. */
 enum class VideoDecoderMode { AUTO, HARDWARE, SOFTWARE }
+enum class SubtitleMode { AUTO, OFF, MANUAL }
 data class VideoSettings(
     val decoder: VideoDecoderMode = VideoDecoderMode.AUTO,
     val retries: Int = 2,
@@ -22,10 +23,39 @@ data class VideoSettings(
     val subtitleBottomPadding: Float = .08f,
     val autoSwitchLines: Boolean = true,
     val subtitleOffsetMs: Int = 0,
+    val autoplayEpisodes: Boolean = true,
+    val confirmAutoplay: Boolean = false,
 )
 
 class VideoPreferenceStore internal constructor(context: Context) {
     private val preferences = context.applicationContext.getSharedPreferences("video_preferences", 0)
+    private class SeriesQueue(val members: Set<String>) {
+        val choices = mutableMapOf<Int, JSONObject>()
+    }
+    private var series: SeriesQueue? = null
+
+    /** Only the active, verified series queue may share intent. No track IDs or URIs leave their item. */
+    fun beginSeriesQueue(members: Set<String>, current: String): AutoCloseable {
+        require(current in members)
+        val queue = SeriesQueue(members.toSet())
+        series = queue
+        for (type in listOf(C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_TEXT)) {
+            itemTrack(current, type)?.let { rememberChoice(current, type, it) }
+        }
+        return AutoCloseable { if (series === queue) series = null }
+    }
+
+    private fun rememberChoice(key: String, type: Int, choice: JSONObject) {
+        val queue = series?.takeIf { key in it.members } ?: return
+        val language = choice.optString("language")
+        when {
+            choice.optBoolean("disabled") -> queue.choices[type] = JSONObject().put("disabled", true)
+            language.isBlank() || language == "und" -> queue.choices.remove(type)
+            else -> queue.choices[type] = JSONObject().put("inherited", true)
+                .put("language", language).put("roles", choice.optInt("roles"))
+                .put("forced", choice.optBoolean("forced"))
+        }
+    }
     private val mutableSettings = MutableStateFlow(read())
     val settings = mutableSettings.asStateFlow()
     private fun read() = VideoSettings(
@@ -33,12 +63,14 @@ class VideoPreferenceStore internal constructor(context: Context) {
         preferences.getInt("retries", 2).coerceIn(0, 5), preferences.getString("audio", "").orEmpty(), preferences.getString("text", "").orEmpty(),
         preferences.getFloat("scale", 1f).takeIf { it.isFinite() }?.coerceIn(.5f, 2f) ?: 1f,
         preferences.getBoolean("background", false), preferences.getFloat("bottom", .08f).takeIf { it.isFinite() }?.coerceIn(0f, .4f) ?: .08f, preferences.getBoolean("autoSwitchLines", true),
-        preferences.getInt("subtitleOffset", 0).coerceIn(-10000, 10000))
+        preferences.getInt("subtitleOffset", 0).coerceIn(-10000, 10000),
+        preferences.getBoolean("autoplayEpisodes", true), preferences.getBoolean("confirmAutoplay", false))
     @Synchronized fun update(change: (VideoSettings) -> VideoSettings) {
         val next = change(settings.value).let { it.copy(subtitleOffsetMs = it.subtitleOffsetMs.coerceIn(-10000, 10000), retries = it.retries.coerceIn(0, 5), subtitleScale = it.subtitleScale.takeIf { value -> value.isFinite() }?.coerceIn(.5f, 2f) ?: 1f, subtitleBottomPadding = it.subtitleBottomPadding.takeIf { value -> value.isFinite() }?.coerceIn(0f, .4f) ?: .08f) }
         preferences.edit().putInt("subtitleOffset", next.subtitleOffsetMs).putString("decoder", next.decoder.name).putInt("retries", next.retries).putString("audio", next.audioLanguage)
             .putString("text", next.subtitleLanguage).putFloat("scale", next.subtitleScale).putBoolean("background", next.subtitleBackground)
-            .putFloat("bottom", next.subtitleBottomPadding).putBoolean("autoSwitchLines", next.autoSwitchLines).apply()
+            .putFloat("bottom", next.subtitleBottomPadding).putBoolean("autoSwitchLines", next.autoSwitchLines)
+            .putBoolean("autoplayEpisodes", next.autoplayEpisodes).putBoolean("confirmAutoplay", next.confirmAutoplay).apply()
         mutableSettings.value = next
     }
     private fun scoped(key: String, kind: String) = "$kind:" + MessageDigest.getInstance("SHA-256").digest(key.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -46,7 +78,38 @@ class VideoPreferenceStore internal constructor(context: Context) {
         val value = JSONObject().put("disabled", format == null).put("language", format?.language.orEmpty())
             .put("label", format?.label.orEmpty()).put("mime", format?.sampleMimeType.orEmpty()).put("roles", format?.roleFlags ?: 0)
             .put("channels", format?.channelCount ?: -1)
+        if (type == C.TRACK_TYPE_TEXT) {
+            value.put("sidecar", format?.id?.startsWith("shadow-sidecar-") == true)
+                .put("forced", ((format?.selectionFlags ?: 0) and C.SELECTION_FLAG_FORCED) != 0)
+        }
         preferences.edit().putString(scoped(key, "track:$type"), value.toString()).apply()
+        rememberChoice(key, type, value)
+    }
+
+    private fun savedTrack(key: String, type: Int) =
+        itemTrack(key, type) ?: series?.takeIf { key in it.members }?.choices?.get(type)
+
+    private fun itemTrack(key: String, type: Int): JSONObject? {
+        val payload = preferences.getString(scoped(key, "track:$type"), null)
+        if (payload != null) return runCatching { JSONObject(payload) }.getOrNull()
+        // Older versions saved a picked document separately, without a track selection.
+        return if (type == C.TRACK_TYPE_TEXT && subtitle(key) != null) JSONObject().put("document", true) else null
+    }
+
+    private fun JSONObject?.mode() = when {
+        this == null || optBoolean("auto") -> SubtitleMode.AUTO
+        optBoolean("disabled") -> SubtitleMode.OFF
+        else -> SubtitleMode.MANUAL
+    }
+
+    fun subtitleMode(key: String) = savedTrack(key, C.TRACK_TYPE_TEXT).mode()
+
+    fun useAutomaticSubtitles(key: String, player: Player) {
+        // Keep the document available in the picker, but release the per-item override.
+        val value = JSONObject().put("auto", true)
+        preferences.edit().putString(scoped(key, "track:${C.TRACK_TYPE_TEXT}"), value.toString()).apply()
+        rememberChoice(key, C.TRACK_TYPE_TEXT, value)
+        restoreTracks(key, player)
     }
     fun applyLanguages(player: Player) {
         val settings = settings.value
@@ -57,26 +120,49 @@ class VideoPreferenceStore internal constructor(context: Context) {
     fun restoreTracks(key: String, player: Player) {
         var builder = player.trackSelectionParameters.buildUpon()
         for (type in listOf(C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_TEXT)) {
-            val payload = preferences.getString(scoped(key, "track:$type"), null) ?: continue
-            val saved = runCatching { JSONObject(payload) }.getOrNull() ?: continue
-            if (saved.optBoolean("disabled")) { if (type == C.TRACK_TYPE_TEXT) builder = builder.clearOverridesOfType(type).setTrackTypeDisabled(type, true); continue }
+            val saved = savedTrack(key, type)
+            if (type == C.TRACK_TYPE_TEXT) {
+                val mode = saved.mode()
+                builder = builder.clearOverridesOfType(type).setTrackTypeDisabled(type, mode == SubtitleMode.OFF)
+                if (mode != SubtitleMode.MANUAL) continue
+            }
+            if (saved == null || saved.optBoolean("disabled")) continue
+            if (type == C.TRACK_TYPE_AUDIO) builder = builder.clearOverridesOfType(type)
+            val documentId = if (saved.optBoolean("document")) {
+                val uri = subtitle(key)?.uri ?: continue
+                player.currentMediaItem?.localConfiguration?.subtitleConfigurations
+                    ?.singleOrNull { it.uri.toString() == uri }?.id ?: continue
+            } else null
             val matches = player.currentTracks.groups.filter { it.type == type }.flatMap { group ->
                 (0 until group.length).filter { index ->
                     val format = group.getTrackFormat(index)
-                    group.isTrackSupported(index) && format.language.orEmpty() == saved.optString("language") && format.label.orEmpty() == saved.optString("label") &&
-                        format.sampleMimeType.orEmpty() == saved.optString("mime") && format.roleFlags == saved.optInt("roles") && format.channelCount == saved.optInt("channels", -1)
+                    if (!group.isTrackSupported(index)) return@filter false
+                    if (documentId != null) return@filter format.id == documentId
+                    if (saved.has("sidecar") && saved.optBoolean("sidecar") != (format.id?.startsWith("shadow-sidecar-") == true)) return@filter false
+                    if (type == C.TRACK_TYPE_TEXT && saved.has("forced") && saved.optBoolean("forced") != ((format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0)) return@filter false
+                    if (format.language.orEmpty() != saved.optString("language") || format.roleFlags != saved.optInt("roles")) return@filter false
+                    saved.optBoolean("inherited") || (format.label.orEmpty() == saved.optString("label") &&
+                        format.sampleMimeType.orEmpty() == saved.optString("mime") && format.channelCount == saved.optInt("channels", -1))
                 }.map { group to it }
             }
-            // Ambiguous tracks fall back to language/default selection instead of guessing an index.
-            if (matches.size == 1) matches.single().let { (group, index) -> builder = builder.setTrackTypeDisabled(type, false).setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, listOf(index))) }
+            // Keep a live manual choice among identical tracks, but never guess an index on reload.
+            val choice = matches.singleOrNull() ?: matches.singleOrNull { (group, index) ->
+                !saved.optBoolean("inherited") &&
+                player.trackSelectionParameters.overrides[group.mediaTrackGroup]?.trackIndices == listOf(index)
+            }
+            choice?.let { (group, index) ->
+                builder = builder.setTrackTypeDisabled(type, false).setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, listOf(index)))
+            }
         }
         val parameters = builder.build()
         if (parameters != player.trackSelectionParameters) player.trackSelectionParameters = parameters
     }
     fun saveSubtitle(key: String, subtitle: ExternalSubtitle) {
         require(subtitle.uri.startsWith("content:"))
+        val value = JSONObject().put("document", true)
         preferences.edit().putString(scoped(key, "subtitle"), JSONObject().put("uri", subtitle.uri).put("mime", subtitle.mimeType).put("label", subtitle.label).toString())
-            .remove(scoped(key, "track:${C.TRACK_TYPE_TEXT}")).apply()
+            .putString(scoped(key, "track:${C.TRACK_TYPE_TEXT}"), value.toString()).apply()
+        rememberChoice(key, C.TRACK_TYPE_TEXT, value)
     }
     fun subtitle(key: String): ExternalSubtitle? = runCatching {
         val value = JSONObject(preferences.getString(scoped(key, "subtitle"), null) ?: return null)

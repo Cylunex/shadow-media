@@ -43,6 +43,7 @@ internal fun ColumnScope.ReaderPreferencesPanel(value: ReaderSettings, update: (
         if (tab == 3) ReaderSwitch("左手点击翻页（中央仍打开菜单）", value.leftHanded) { update(value.copy(leftHanded = it)) }
         when (tab) {
             0 -> {
+                ReaderStyleTransfer(value, update)
                 ReaderTypographyPreview(value)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ReaderTypographyPreset.entries.forEach { preset ->
@@ -122,6 +123,10 @@ internal fun ColumnScope.ReaderPreferencesPanel(value: ReaderSettings, update: (
                 ReaderSwitch("左侧上下滑动调亮度", value.brightnessGesture) { update(value.copy(brightnessGesture = it)) }
                 ReaderSwitch("双指缩放调整字号", value.pinchToResize) { update(value.copy(pinchToResize = it)) }
                 if (nativeText) ReaderSwitch("边界与长按触感反馈", value.haptics) { update(value.copy(haptics = it)) }
+                if (nativeText) ReaderSwitch("本机墨水屏模式（白底、无动画）", value.inkDisplay) { update(value.copy(inkDisplay = it)) }
+                if (nativeText) ReaderSwitch("宽屏双页（分页模式）", value.spreads) { update(value.copy(spreads = it)) }
+                if (nativeText) ReaderSwitch("阅读尺（轻点行定位）", value.ruler) { update(value.copy(ruler = it)) }
+                if (nativeText) ReaderSwitch("对白分色", value.dialogueColor) { update(value.copy(dialogueColor = it)) }
                 Text("点击中央呼出菜单；长按正文复制或摘录。跨章在松手后执行，拖动取消不会跳章。", style = MaterialTheme.typography.bodySmall)
             }
         }

@@ -15,7 +15,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.shadow.media.ui.theme.ShadowMediaTheme
 
 class MainActivity : ComponentActivity() {
-    private var playbackActive = false
+    internal val pipPlayback = PictureInPicturePlayback()
     var inPictureInPicture by androidx.compose.runtime.mutableStateOf(false)
         private set
 
@@ -43,16 +43,12 @@ class MainActivity : ComponentActivity() {
         (application as ShadowMediaApplication).container.handoffInbox.offer(intent.data)
     }
 
-    fun setPlaybackActive(active: Boolean) {
-        playbackActive = active
-    }
-
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         val isTv = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK ==
             Configuration.UI_MODE_TYPE_TELEVISION
         if (
-            playbackActive && !isTv && !isInPictureInPictureMode &&
+            pipPlayback.playing && !isTv && !isInPictureInPictureMode &&
             packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
         ) {
             enterPictureInPictureMode(

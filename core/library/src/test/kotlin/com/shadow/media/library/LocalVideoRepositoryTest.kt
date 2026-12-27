@@ -88,6 +88,8 @@ class LocalVideoRepositoryTest {
         val legacy = """[
             {"uri":"content://videos/1","name":"Film.mkv","group":"$folder","parent":"A","subtitles":[
                 {"uri":"content://videos/1.srt","name":"Film.zh.srt"},
+                {"uri":"content://videos/2.srt","name":"Film.S02E01.en.srt"},
+                {"uri":"content://videos/3.srt","name":"Film.cut.en.srt"},
                 {"uri":"content://videos/invalid","name":"bad.txt"},
                 {"uri":"content://videos/1.ass","name":"Film.ass"}]},
             {"uri":"content://videos/2","name":"other.mkv","group":"$folder","parent":"A"},
@@ -99,6 +101,7 @@ class LocalVideoRepositoryTest {
         assertEquals(listOf("Film.mkv", "other.mkv"), repository.siblings(key).map { it.title })
         val candidate = repository.resolve(UnifiedPlaybackRequest(key)).single()
         assertEquals(listOf("Film.zh.srt", "Film.ass"), candidate.subtitles.map { it.label })
+        assertEquals("zh", candidate.subtitles.first().language)
         repository.removeFolder(folder)
         assertTrue(repository.videos().isEmpty())
         assertTrue(runCatching { repository.detail(key) }.isFailure)

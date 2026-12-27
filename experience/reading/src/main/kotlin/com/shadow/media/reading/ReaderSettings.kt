@@ -54,6 +54,10 @@ internal data class ReaderSettings(
     val customFontId: String = "",
     val customFontName: String = "",
     val haptics: Boolean = true,
+    val inkDisplay: Boolean = false,
+    val spreads: Boolean = false,
+    val ruler: Boolean = false,
+    val dialogueColor: Boolean = false,
     val leftHanded: Boolean = false,
     val publisherStyles: Boolean = false,
 ) {
@@ -120,8 +124,16 @@ internal fun readerSwipe(dx: Float, dy: Float, threshold: Float, rtl: Boolean): 
 internal fun readerSystemBackEdge(x: Float, width: Int, left: Int, right: Int) =
     left > 0 && x < left || right > 0 && x > width - right
 
-internal fun readerCommitSwipe(dx: Float, velocityX: Float, width: Int, slop: Float, minimumFling: Float, direction: Int): Boolean {
+/** A rendering override only. Keep the book's paper, night setting and animation intact. */
+internal fun ReaderSettings.nativeAppearance() =
+    if (inkDisplay) copy(paper = ReaderPaper.WHITE, paperTexture = 0f, pageMode = ReaderPageMode.NONE) else this
+
+internal fun readerCommitSwipe(
+    dx: Float, velocityX: Float, width: Int, slop: Float, minimumFling: Float, direction: Int,
+    peak: Float = 0f, density: Float = 1f,
+): Boolean {
     val distance = -direction * dx
     val velocity = -direction * velocityX
-    return distance > maxOf(slop * 2, width * 0.12f) || distance > slop && velocity > minimumFling
+    if (peak - distance > maxOf(2 * slop, 24 * density)) return false
+    return distance > maxOf(slop * 2, minOf(width * 0.12f, 96 * density)) || distance > slop && velocity > minimumFling
 }

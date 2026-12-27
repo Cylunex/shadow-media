@@ -249,6 +249,23 @@ class NativeTextGestureTest {
         } finally { view.dispose() }
     }
 
+    @Test fun onlyTheFinalExplicitTurnWaitsForAnAnimationAndPauseClearsIt() {
+        val view = reader()
+        try {
+            view.configure(ReaderSettings(pageMode = ReaderPageMode.SLIDE))
+            val looper = shadowOf(Looper.getMainLooper())
+            repeat(4) { view.turn(1) }
+            looper.idleFor(java.time.Duration.ofMillis(750))
+            assertEquals(2, view.pageIndex)
+            view.turn(1); view.turn(1); view.turn(-1)
+            looper.idleFor(java.time.Duration.ofMillis(750))
+            assertEquals(2, view.pageIndex)
+            view.turn(1); view.turn(1); view.pause()
+            looper.idleFor(java.time.Duration.ofMillis(750))
+            assertEquals(2, view.pageIndex)
+        } finally { view.dispose() }
+    }
+
     @Test fun aSecondTapCannotCancelAnAlreadyCommittedPageAnimation() {
         val view = reader()
         try {

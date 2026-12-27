@@ -32,6 +32,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+// Additional TXT headings are display offsets only. Legacy chapter IDs remain unchanged.
+private val innerHeading = Regex(
+    """(?im)^[ \t　]*(?:[0-9]{1,5}[.、][ \t　]*)?[【《\[「]?(?:第[零〇一二三四五六七八九十百千万两0-9]+[章節节卷回部](?!合)|chapter[ \t]+(?:[ivxlcdm]+|[0-9]+)\b|序章|楔子|后记|尾声|番外)[^\r\n。！？!?]{0,48}$"""
+)
+
 @Composable
 internal fun ColumnScope.NativeReaderContentsPanel(
     asset: LibraryAssetEntity,
@@ -41,6 +46,7 @@ internal fun ColumnScope.NativeReaderContentsPanel(
     novel: NovelRepository,
     enabled: Boolean,
     onOpen: (NativeChapterRef) -> Unit,
+    onHeading: (Int) -> Unit,
 ) {
     if (publication != null) {
         NovelContentsPanel(novel, runCatching { novel.connection(publication.scope) }.getOrNull(), publication.workId, publication.versionId,
@@ -51,6 +57,20 @@ internal fun ColumnScope.NativeReaderContentsPanel(
             },
             modifier = Modifier.weight(1f).fillMaxWidth(), currentId = current.ref.id, currentOrdinal = current.ref.rowOffset,
             downloadedChapters = { novel.cachedContents(publication) }, contentScope = publication.scope)
+        return
+    }
+    var preview by remember(current.ref.id) { mutableStateOf(false) }
+    TextButton(onClick = { preview = !preview }) {
+        Text(if (preview) "返回原目录" else "预览当前章节内的标题")
+    }
+    if (preview) {
+        val headings = remember(current) { innerHeading.findAll(current.text).map { it.range.first to it.value.trim() }.toList() }
+        if (headings.isEmpty()) Text("当前片段未识别到标题")
+        LazyColumn(Modifier.weight(1f)) {
+            items(headings, key = { it.first }) { (offset, title) ->
+                TextButton(enabled = enabled, onClick = { onHeading(offset) }) { Text(title) }
+            }
+        }
         return
     }
     var requested by rememberSaveable(asset.id, asset.revision) { mutableIntStateOf(current.ref.ordinal) }
@@ -126,7 +146,7 @@ internal fun ColumnScope.NativeContentsBody(
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Go),
             keyboardActions = KeyboardActions(onGo = { jump() }), label = { Text("目录序号") },
             trailingIcon = { IconButton(onClick = { showJump = false; focus.clearFocus() }) { Icon(Icons.Rounded.Close, "收起跳章") } },
-            supportingText = { Text("1–$total，包含卷标题") }, isError = number.isNotEmpty() && target == null)
+            supportingText = { Text("1–$total，含不可读项") }, isError = number.isNotEmpty() && target == null)
         FilledTonalButton(enabled = !loading && target != null, onClick = { jump() }) { Text("定位") }
     }
     if (!showJump) OutlinedTextField(filter, { filter = it }, Modifier.fillMaxWidth(), singleLine = true,
@@ -148,7 +168,7 @@ internal fun ColumnScope.NativeContentsBody(
                     Text("${ref.ordinal + 1}", Modifier.widthIn(min = 28.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(ref.title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
-                        if (active || !ref.readable) Text(if (active) "正在阅读" else "卷标题", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                        if (active || !ref.readable) Text(if (active) "正在阅读" else "不可读", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     }
                     if (ref.id in downloaded) Icon(Icons.Rounded.OfflinePin, "已下载", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -165,52 +185,174 @@ internal fun ColumnScope.NativeContentsBody(
     }
 }
 
-internal class NativeSearchSession(index: Int = 0, pixels: Int = 0) {
-    val query = mutableStateOf("")
-    val includeFuture = mutableStateOf(false)
-    val result = mutableStateOf<NativeSearchResult?>(null)
-    val list = androidx.compose.foundation.lazy.LazyListState(index, pixels)
-    var executed = false
-}
+internal data class NativeSearchTarget(
+    val scope: String,
+    val work: String,
+    val asset: String,
+    val revision: String,
+    val packageRevision: String?,
+    val boundary: NativeSearchBoundary,
+    val windows: List<com.shadow.media.database.NovelSearchWindow> = emptyList(),
+)
 
 @Composable
-internal fun ColumnScope.NativeReaderSearchPanel(asset: LibraryAssetEntity, publication: NovelPublicationEntity?, source: NativeTextSource, enabled: Boolean, before: Pair<Int, Int>? = null, session: NativeSearchSession? = null, onOpen: (NativeSearchHit) -> Unit) {
-    val state = session ?: remember { NativeSearchSession() }
-    var includeFuture by state.includeFuture
-    var preview by remember { mutableStateOf<NativeSearchHit?>(null) }
-    var query by state.query
-    var result by state.result
-    var searching by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var job by remember { mutableStateOf<Job?>(null) }
-    var generation by remember { mutableIntStateOf(0) }
-    val scope = rememberCoroutineScope()
-    DisposableEffect(Unit) { onDispose { job?.cancel() } }
-    if (before != null) Row(verticalAlignment = Alignment.CenterVertically) {
-        Checkbox(includeFuture, onCheckedChange = { includeFuture = it; generation++; job?.cancel(); result = null; searching = false })
-        Text("包括后文")
+private fun searchWindows(source: NativeTextSource, pub: NovelPublicationEntity?): List<com.shadow.media.database.NovelSearchWindow>? {
+    if (pub == null) return emptyList()
+    return key(source, pub) {
+        remember(source, pub) { source.searchWindows(pub) }.collectAsState(initial = null).value
     }
-    preview?.let { hit -> AlertDialog(onDismissRequest = { preview = null }, title = { Text(hit.title) },
-        text = { Text(hit.preview) }, confirmButton = { TextButton(onClick = { preview = null; onOpen(hit) }) { Text("到原文") } },
-        dismissButton = { TextButton(onClick = { preview = null }) { Text("返回结果") } }) }
-    val runSearch = {
-        if (query.isNotBlank() && !searching) {
-            val request = ++generation
-            result = null; error = null; searching = true; state.executed = true
-            job = scope.launch {
-                try {
-                    searchNativeText(source.searchEntries(asset, publication), query,
-                        before = before.takeUnless { includeFuture }).collect { if (request == generation) result = it }
-                } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { if (request == generation) error = e.message ?: "搜索失败，请重试" }
-                finally { if (request == generation) searching = false }
+}
+
+internal fun nativeSearchTarget(asset: LibraryAssetEntity, publication: NovelPublicationEntity?, boundary: NativeSearchBoundary) =
+    NativeSearchTarget(publication?.scope ?: asset.providerId, publication?.workId ?: asset.id,
+        asset.id, asset.revision, publication?.packageRevision, boundary)
+
+@Composable
+internal fun ColumnScope.NativeMentionsPanel(
+    asset: LibraryAssetEntity, publication: NovelPublicationEntity?, source: NativeTextSource,
+    lookup: NativeMentionQuery, enabled: Boolean, onOpen: (NativeSearchHit) -> Unit,
+) {
+    var thisChapter by remember(lookup) { mutableStateOf(false) }
+    val windows = searchWindows(source, publication) ?: return
+    var result by remember(lookup, thisChapter, windows) { mutableStateOf<NativeSearchResult?>(null) }
+    var failed by remember(lookup, thisChapter, windows) { mutableStateOf(false) }
+    LaunchedEffect(lookup, thisChapter, windows) {
+        try {
+            earlierMentions(source.searchEntries(asset, publication), lookup, thisChapter).collect { result = it }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { failed = true }
+    }
+    Text(lookup.displayed, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    Text("仅查本机已有的选区之前内容，最多列出最近三处不同上下文。出现位置不代表已读。", style = MaterialTheme.typography.bodySmall)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(thisChapter, onCheckedChange = { thisChapter = it })
+        Text("只查本章")
+    }
+    val page = result
+    if (failed) Text("本机正文读取失败，请重新选择", color = MaterialTheme.colorScheme.error)
+    else if (page?.complete != true) LinearProgressIndicator(Modifier.fillMaxWidth())
+    if (page != null) {
+        Text("已查 ${page.scanned}/${page.total} 章 · 跳过 ${page.skipped} 章", style = MaterialTheme.typography.labelMedium)
+        if (page.complete && page.hits.isEmpty()) Text("在可查内容中未找到更早的匹配")
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(page.hits, key = { it.assetId + it.locator }) { hit ->
+                Card(onClick = { onOpen(hit) }, enabled = enabled) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        Text(hit.title, style = MaterialTheme.typography.titleSmall)
+                        Text(hit.preview, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                        Text("只读查看", color = MaterialTheme.colorScheme.primary)
+                    }
+                }
             }
         }
     }
-    LaunchedEffect(Unit) { if (state.executed && result == null) runSearch() }
-    NativeSearchBody(query, result, searching, error, publication != null, enabled,
-        onQuery = { generation++; job?.cancel(); query = it; state.executed = false; searching = false; result = null; error = null },
-        onSearch = runSearch, onStop = { generation++; job?.cancel(); searching = false }, onOpen = { preview = it }, listState = state.list)
+}
+
+internal class NativeSearchSession(index: Int = 0, pixels: Int = 0) {
+    var confirmedOnly by mutableStateOf(false)
+    val query = mutableStateOf("")
+    val includeFuture = mutableStateOf(false)
+    val list = androidx.compose.foundation.lazy.LazyListState(index, pixels)
+    var executed = false
+    var target by mutableStateOf<NativeSearchTarget?>(null)
+        private set
+    var result by mutableStateOf<NativeSearchResult?>(null)
+        private set
+    var searching by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+    var preview by mutableStateOf<NativeSearchHit?>(null)
+    private var job: Job? = null
+    private var generation = 0
+
+    fun bind(next: NativeSearchTarget) {
+        val old = target
+        if (old == next) return
+        val resume = old == null && executed
+        val keepQuery = old == null || (old.scope == next.scope && old.work == next.work)
+        edit(if (keepQuery) query.value else "", false)
+        target = next
+        executed = resume
+    }
+
+    fun stop() {
+        generation++
+        job?.cancel()
+        job = null
+        searching = false
+        preview = null
+    }
+
+    fun edit(term: String, future: Boolean) {
+        stop()
+        query.value = term
+        includeFuture.value = future
+        executed = false
+        result = null
+        error = null
+    }
+
+    fun search(scope: kotlinx.coroutines.CoroutineScope, marks: ReaderAnnotations? = null, entries: suspend () -> List<NativeSearchEntry>) {
+        val current = target?.boundary ?: return
+        val term = query.value
+        if (term.isBlank() || searching) return
+        val before = current.position.takeUnless { includeFuture.value }
+        edit(term, includeFuture.value)
+        val request = generation
+        searching = true
+        executed = true
+        job = scope.launch {
+            try {
+                searchNativeText(entries(), term, before = before, current = current, confirmed = marks).collect {
+                    if (request == generation) result = it
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { if (request == generation) error = e.message ?: "搜索失败，请重试" }
+            finally { if (request == generation) searching = false }
+        }
+    }
+}
+
+@Composable
+internal fun ColumnScope.NativeReaderSearchPanel(
+    asset: LibraryAssetEntity, publication: NovelPublicationEntity?, source: NativeTextSource, enabled: Boolean,
+    boundary: NativeSearchBoundary, session: NativeSearchSession? = null, onOpen: (NativeSearchHit) -> Unit,
+) {
+    val state = session ?: remember { NativeSearchSession() }
+    val windows = searchWindows(source, publication) ?: return
+    val target = nativeSearchTarget(asset, publication, boundary).copy(windows = windows)
+    val scope = rememberCoroutineScope()
+    DisposableEffect(state, target) {
+        state.bind(target)
+        onDispose { state.stop() }
+    }
+    // Never render the previous chapter's hits during the frame before the binding effect runs.
+    if (state.target != target) return
+    val query by state.query
+    val includeFuture by state.includeFuture
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(includeFuture, onCheckedChange = { state.edit(query, it) })
+        Text(if (includeFuture) "包括后文" else "包括后文（当前仅查当前位置以前）")
+    }
+    state.preview?.let { hit -> AlertDialog(onDismissRequest = { state.preview = null }, title = { Text(hit.title) },
+        text = { Text(hit.preview) }, confirmButton = { TextButton(enabled = enabled, onClick = {
+            if (state.target == target && state.preview == hit) { state.preview = null; onOpen(hit) }
+        }) { Text("只读查看") } },
+        dismissButton = { TextButton(onClick = { state.preview = null }) { Text("返回结果") } }) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val marks = remember(target) { ReaderAnnotations(context, readerBookSettingsKey(asset.id, publication)) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(state.confirmedOnly, onCheckedChange = { state.edit(query, includeFuture); state.confirmedOnly = it })
+        Text("仅查本机已标读或已播完的片段")
+    }
+    val runSearch = { state.search(scope, marks.takeIf { state.confirmedOnly }) { source.searchEntries(asset, publication) } }
+    LaunchedEffect(state, target) { if (state.executed && state.result == null) runSearch() }
+    NativeSearchBody(query, state.result, state.searching, state.error, publication != null, enabled,
+        onQuery = { state.edit(it, includeFuture) }, onSearch = runSearch,
+        onStop = { state.stop(); state.executed = false },
+        onOpen = { if (state.target == target && state.result?.hits?.contains(it) == true) state.preview = it },
+        listState = state.list)
 }
 
 @Composable
@@ -233,12 +375,15 @@ internal fun ColumnScope.NativeSearchBody(query: String, result: NativeSearchRes
         else LinearProgressIndicator(Modifier.fillMaxWidth())
     }
     error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 8.dp)) }
-    if (result == null && !searching && error == null) ReaderEmptyState(Icons.AutoMirrored.Rounded.ManageSearch, "查找故事里的细节", "输入人物、地点或原文片段，点击结果即可跳到原文。")
+    if (result == null && !searching && error == null) ReaderEmptyState(Icons.AutoMirrored.Rounded.ManageSearch, "查找故事里的细节", "输入人物、地点或原文片段，点击结果可只读查看上下文。")
     result?.let { value ->
-        Text("${if (value.limited) "前" else "共"} ${value.hits.size} 处匹配 · ${value.scanned}/${value.total} 章${if (!searching && !value.complete) " · 已停止" else ""}",
+        Text("${if (value.limited || !value.complete) "已显示" else "共"} ${value.hits.size} 处匹配 · ${value.scanned}/${value.total} 章${if (!searching && !value.complete) " · 已停止" else ""}",
             Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (value.skipped > 0) Text("${value.skipped} 章读取失败，其余结果已保留", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-        if (value.complete && value.hits.isEmpty()) ReaderEmptyState(Icons.Rounded.SearchOff, "没有找到匹配内容", if (downloadedOnly) "试试更短的关键词，或确认目标章节已下载。" else "试试更短的关键词或其他原文片段。")
+        if (value.uncovered > 0) Text("${value.uncovered} 章没有已确认的读听片段")
+        if (value.overLimit > 0) Text("${value.overLimit} 章超出单章处理上限，可先在 Novel 中拆分")
+        if (value.complete && value.hits.isEmpty() && value.skipped + value.uncovered + value.overLimit < value.total)
+            ReaderEmptyState(Icons.Rounded.SearchOff, "没有找到匹配内容", if (downloadedOnly) "试试更短的关键词，或确认目标章节已下载。" else "试试更短的关键词或其他原文片段。")
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState, contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(value.hits, key = { it.assetId + it.locator }) { hit ->
                 Surface(onClick = { focus.clearFocus(); onOpen(hit) }, enabled = enabled, shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {

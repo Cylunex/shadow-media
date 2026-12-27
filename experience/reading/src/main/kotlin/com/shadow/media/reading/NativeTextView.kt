@@ -33,18 +33,41 @@ internal class NativeTextView(context: Context) : View(context) {
     var onReady: () -> Unit = {}
     var onError: (String) -> Unit = {}
     var onSettings: (ReaderSettings) -> Unit = {}
+    var onWordOptions: (NativeMentionQuery) -> Unit = {}
     var onReadFromSelection: (Int) -> Unit = {}
+    var onEarlierMentions: (NativeTextChapter, NativeMentionQuery) -> Unit = { _, _ -> }
     var onExcerpt: (String, Int) -> Unit = { _, _ -> }
     var onBrightnessPreview: (Float?) -> Unit = {}
     internal val selectedText get() = document?.chapter?.text?.let { if (selectionStart >= 0) it.substring(selectionStart, selectionEnd) else "" }.orEmpty()
     private var spokenRange: IntRange? = null
-    fun highlightSentence(offset: Int?) {
-        val text = document?.chapter?.text
-        spokenRange = if (offset == null || text == null) null else {
-            val start = safeTextOffset(text, offset)
-            val end = narrationSentenceStep(text, start, 1)
-            start until end
+    var wordScope: String? = null
+        set(value) { if (field != value) { field = value; refreshWords() } }
+    private var words = emptyList<Pair<String, Int>>()
+    fun refreshWords() {
+        val marks = wordScope?.let { ReaderAnnotations(context, it) }
+        words = if (marks == null) emptyList() else listOf(false, true).flatMap { global ->
+            marks.words(global).filter(String::isNotEmpty).sortedByDescending { it.length }
+                .map { it to if (global) 0xFF6F64D4.toInt() else 0xFFD87722.toInt() }
         }
+        invalidate()
+    }
+    private val spread get() = settings.spreads && settings.pageMode != ReaderPageMode.SCROLL &&
+        width >= resources.displayMetrics.density * 720
+    private val pageWidth get() = if (spread) width / 2 else width
+    private val leftPage get() = if (spread) pageIndex - pageIndex % 2 else pageIndex
+    private fun targetPage(direction: Int) = if (spread) leftPage + 2 * direction else pageIndex + direction
+    private fun pageAtX(x: Float) = if (!spread) pageIndex else leftPage + if (x >= pageWidth) 1 else 0
+    val canFollowSpeech get() = !touchActive && !dragging && selectionStart < 0 && gesturesEnabled
+    fun followSpeech(offset: Int, playing: Boolean) {
+        val doc = document ?: return
+        if (!canFollowSpeech) return
+        if (doc.pageAt(offset) != pageIndex) seek(offset, user = false)
+        highlightSentence(offset.takeIf { playing })
+    }
+    fun highlightSentence(offset: Int?) {
+        val range = offset?.let { document?.chapter?.sentences?.containing(it) }
+        if (spokenRange == range) return
+        spokenRange = range
         invalidate()
     }
     private val startHandle = android.graphics.PointF(Float.NaN, Float.NaN)
@@ -70,7 +93,12 @@ internal class NativeTextView(context: Context) : View(context) {
     private fun moveSelectionHandle(point: Int) {
         val text = document?.chapter?.text ?: return
         if (selectionStart !in text.indices || selectionEnd !in 1..text.length) return
-        if (movingStart) selectionStart = safeTextOffset(text, point.coerceIn(0, selectionEnd - 1))
+        val safe = safeTextOffset(text, point)
+        if (movingStart && safe > selectionEnd) {
+            selectionStart = selectionEnd; selectionEnd = safe; movingStart = false
+        } else if (!movingStart && safe < selectionStart) {
+            selectionEnd = selectionStart; selectionStart = safe; movingStart = true
+        } else if (movingStart) selectionStart = safeTextOffset(text, point.coerceIn(0, selectionEnd - 1))
         else {
             val minimum = selectionStart + Character.charCount(Character.codePointAt(text, selectionStart))
             selectionEnd = safeTextOffset(text, point.coerceIn(minimum, text.length))
@@ -85,29 +113,43 @@ internal class NativeTextView(context: Context) : View(context) {
     }
     private fun offsetAtTouch(x: Float, y: Float): Int? {
         val doc = document ?: return null
-        val index = if (settings.pageMode == ReaderPageMode.SCROLL) (pageIndex + ((y + scrollOffset - doc.topInset) / scrollStride).toInt()).coerceIn(doc.pages.indices) else pageIndex
+        val index = if (settings.pageMode == ReaderPageMode.SCROLL) (pageIndex + ((y + scrollOffset - doc.topInset) / scrollStride).toInt()).coerceIn(doc.pages.indices) else pageAtX(x)
+        if (index !in doc.pages.indices) return null
+        val localX = if (spread) x - (index - leftPage) * pageWidth else x
         val localY = y + (if (settings.pageMode == ReaderPageMode.SCROLL) scrollOffset - (index - pageIndex) * scrollStride else 0f)
         val line = doc.pages[index].lines.minByOrNull { abs(it.baseline - localY) } ?: return null
         var offset = line.start
         for ((i, glyph) in line.glyphs.withIndex()) {
             val nextX = line.glyphs.getOrNull(i + 1)?.x ?: (glyph.x + 24 * resources.displayMetrics.scaledDensity)
-            if (x - doc.margin < (glyph.x + nextX) / 2) return safeTextOffset(doc.chapter.text, offset)
+            if (localX - doc.margin < (glyph.x + nextX) / 2) return safeTextOffset(doc.chapter.text, offset)
             offset += glyph.text.length
         }
         return safeTextOffset(doc.chapter.text, line.end)
     }
     private fun startSelectionMenu() {
         selectionMode?.finish()
+        val original = document?.chapter ?: return
         selectionMode = startActionMode(object : android.view.ActionMode.Callback {
             override fun onCreateActionMode(mode: android.view.ActionMode, menu: android.view.Menu): Boolean {
                 menu.add(0, 1, 0, "复制")
                 menu.add(0, 2, 1, "摘录")
                 menu.add(0, 3, 2, "从这里听")
+                menu.add(0, 4, 3, "前面出现过吗")
+                menu.add(0, 5, 4, "已读、分色与音色")
                 return true
             }
             override fun onPrepareActionMode(mode: android.view.ActionMode, menu: android.view.Menu) = false
             override fun onActionItemClicked(mode: android.view.ActionMode, item: android.view.MenuItem): Boolean {
-                val text = document?.chapter?.text ?: return false
+                val chapter = document?.chapter ?: return false
+                if (chapter !== original || selectionStart < 0 || selectionEnd > chapter.text.length) return false
+                val text = chapter.text
+                if (item.itemId == 4 || item.itemId == 5) {
+                    val query = chapter.mentionQuery(selectionStart, selectionEnd)
+                    mode.finish()
+                    if (query == null) showNotice("请重新选择正文")
+                    else if (item.itemId == 5) onWordOptions(query) else onEarlierMentions(chapter, query)
+                    return true
+                }
                 val selected = text.substring(selectionStart, selectionEnd)
                 if (item.itemId == 1) {
                     (context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager)
@@ -133,17 +175,25 @@ internal class NativeTextView(context: Context) : View(context) {
         feedbackPaint.color = settings.paper.foreground
         val radius = 7 * resources.displayMetrics.density
         for (index in (pageIndex - 1)..(pageIndex + 1)) {
-            if (index !in doc.pages.indices || settings.pageMode != ReaderPageMode.SCROLL && index != pageIndex) continue
+            if (index !in doc.pages.indices || settings.pageMode != ReaderPageMode.SCROLL && index !in leftPage..(if (spread) leftPage + 1 else pageIndex)) continue
+            val margin = doc.margin + if (spread) (index - leftPage) * pageWidth else 0
             val shift = if (settings.pageMode == ReaderPageMode.SCROLL) (index - pageIndex) * scrollStride - scrollOffset else 0f
             for (line in doc.pages[index].lines) {
                 var offset = line.start
                 for ((i, glyph) in line.glyphs.withIndex()) {
                     val end = offset + glyph.text.length
-                    val x = doc.margin + glyph.x
-                    val right = doc.margin + (line.glyphs.getOrNull(i + 1)?.x ?: (glyph.x + 22 * resources.displayMetrics.scaledDensity))
+                    val x = margin + glyph.x
+                    val right = margin + (line.glyphs.getOrNull(i + 1)?.x ?: (glyph.x + 22 * resources.displayMetrics.scaledDensity))
                     if (end > from && offset < to) {
-                        feedbackPaint.alpha = 45
-                        canvas.drawRect(x, line.baseline + shift - 22 * resources.displayMetrics.scaledDensity, right, line.baseline + shift + 4, feedbackPaint)
+                        if (settings.inkDisplay) {
+                            val bottom = line.baseline + shift + 4
+                            feedbackPaint.alpha = 255
+                            canvas.drawRect(x, bottom, right, bottom + 2, feedbackPaint)
+                            if (selected) canvas.drawRect(x, bottom + 4, right, bottom + 6, feedbackPaint)
+                        } else {
+                            feedbackPaint.alpha = 45
+                            canvas.drawRect(x, line.baseline + shift - 22 * resources.displayMetrics.scaledDensity, right, line.baseline + shift + 4, feedbackPaint)
+                        }
                     }
                     feedbackPaint.alpha = 255
                     if (selected && offset == selectionStart) {
@@ -185,7 +235,7 @@ internal class NativeTextView(context: Context) : View(context) {
     /** Only the next chapter gets one prepared bitmap. No position is reported until the turn commits. */
     suspend fun prepareChapter(content: NativeTextChapter, forward: Boolean = false, title: String = bookTitle) {
         val origin = chapter ?: return
-        val w = width; val h = height; val style = settings
+        val w = pageWidth; val h = height; val style = settings
         if (w <= 0 || h <= 0) return
         val key = layoutCacheKey(content, w, h, style)
         val layout = layouts.get(key) {
@@ -212,7 +262,7 @@ internal class NativeTextView(context: Context) : View(context) {
                     }
                 }
                 if (chapter === origin && settings == style && paperTopInset == top && paperBottomInset == bottom &&
-                    w == width && h == height) {
+                    w == pageWidth && h == height) {
                     nextPage?.bitmap?.recycle()
                     nextPage = NextPage(layout, style, title, top, bottom, bitmap)
                     buffer = null
@@ -236,6 +286,9 @@ internal class NativeTextView(context: Context) : View(context) {
     private var overScroll = 0f
     private val scroller = OverScroller(context)
     private var animation: ValueAnimator? = null
+    private var queuedTurn = 0
+    private var waitingTap = 0
+    private var peakDistance = 0f
     private val bitmaps = mutableMapOf<Int, Bitmap>()
     private var paperTexture: Bitmap? = null
     private var paperTopInset = 0
@@ -276,17 +329,22 @@ internal class NativeTextView(context: Context) : View(context) {
         override fun onSingleTapUp(e: MotionEvent): Boolean {
             if (!touchActive || stoppedInertia || !gesturesEnabled || systemEdge || multiTouch || longPress || scaling || dragging || brightnessDrag) return true
             val direction = readerTap(if (settings.leftHanded) 1f - e.x / width.coerceAtLeast(1) else e.x / width.coerceAtLeast(1), settings.tapToTurn, settings.pageMode == ReaderPageMode.SCROLL, false)
-            if (direction == 0) onMenu() else turn(direction)
+            if (direction == 0) onMenu()
+            else if (settings.ruler && spokenRange == null && settings.pageMode != ReaderPageMode.SCROLL &&
+                e.x in width * .12f..width * .88f) offsetAtTouch(e.x, e.y)?.let { seek(it) }
+            else turn(direction)
             return true
         }
         override fun onLongPress(e: MotionEvent) {
             if (!touchActive || !gesturesEnabled || systemEdge || multiTouch || dragging || scaling || brightnessDrag) return
             longPress = true
             val doc = document ?: return
-            if (e.x < doc.margin || e.x > width - doc.margin || e.y < doc.topInset || e.y > height - doc.topInset) return
+            val localX = if (spread && e.x >= pageWidth) e.x - pageWidth else e.x
+            if (localX < doc.margin || localX > pageWidth - doc.margin || e.y < doc.topInset || e.y > height - doc.topInset) return
             val stride = (height - 2 * doc.topInset).coerceAtLeast(1f)
-            val index = if (settings.pageMode == ReaderPageMode.SCROLL && e.y + scrollOffset >= doc.topInset + stride) (pageIndex + 1).coerceAtMost(doc.pages.lastIndex) else pageIndex
-            val localY = e.y + scrollOffset - (index - pageIndex) * stride
+            val index = if (settings.pageMode == ReaderPageMode.SCROLL && e.y + scrollOffset >= doc.topInset + stride) (pageIndex + 1).coerceAtMost(doc.pages.lastIndex) else pageAtX(e.x)
+            if (index !in doc.pages.indices) return
+            val localY = if (spread) e.y else e.y + scrollOffset - (index - pageIndex) * stride
             val line = doc.pages[index].lines.minByOrNull { abs(it.baseline - localY) } ?: return
             val fontHeight = 20 * resources.displayMetrics.scaledDensity * settings.fontSize / 100
             if (localY < line.baseline - fontHeight || localY > line.baseline + fontHeight * .35f) return
@@ -324,8 +382,9 @@ internal class NativeTextView(context: Context) : View(context) {
     fun configure(value: ReaderSettings) {
         if (value == settings) return
         val previous = settings
-        val reflow = layoutKey(previous) != layoutKey(value)
+        val previousWidth = pageWidth
         settings = value
+        val reflow = layoutKey(previous) != layoutKey(value) || previousWidth != pageWidth
         if (reflow) { cancelTurn(); reflow() }
         else {
             if (previous.paper != value.paper || previous.paperTexture != value.paperTexture) { pause(); clearBitmaps() }
@@ -339,7 +398,7 @@ internal class NativeTextView(context: Context) : View(context) {
         val content = chapter ?: return
         if (width <= 0 || height <= 0) return
         layoutJob?.cancel()
-        val w = width; val h = height; val style = settings
+        val w = pageWidth; val h = height; val style = settings
         layoutJob = scope.launch {
             try {
                 val key = layoutCacheKey(content, w, h, style)
@@ -381,9 +440,11 @@ internal class NativeTextView(context: Context) : View(context) {
     }
     fun turn(direction: Int) {
         val doc = document ?: return
-        if (!isEnabled || boundaryPending || layoutJob?.isActive == true || animation != null) return
+        if (!isEnabled || !gesturesEnabled || boundaryPending || layoutJob?.isActive == true || selectionStart >= 0) return
+        if (animation != null) { queuedTurn = direction; return }
         scroller.abortAnimation()
-        if (pageIndex + direction !in doc.pages.indices && (!canPreviewNext(direction))) { requestBoundary(direction); return }
+        if (targetPage(direction) !in doc.pages.indices && (spread || !canPreviewNext(direction))) { requestBoundary(direction); return }
+        if (spread) { cancelTurn(); changePage(targetPage(direction)); return }
         if (settings.pageMode == ReaderPageMode.NONE || settings.pageMode == ReaderPageMode.SCROLL) { cancelTurn(); changePage(pageIndex + direction); return }
         turnDirection = direction; animateTurn(true)
     }
@@ -401,13 +462,17 @@ internal class NativeTextView(context: Context) : View(context) {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     this@NativeTextView.animation = null; turnProgress = 0f; turnDirection = 0
                     if (!cancelled && complete) changePage(pageIndex + direction)
+                    val next = queuedTurn
+                    queuedTurn = 0
+                    if (!cancelled && next != 0) turn(next)
                     invalidate()
                 }
             })
-            start()
         }
+        animation?.start()
     }
     private fun stopMotion() {
+        queuedTurn = 0; waitingTap = 0; peakDistance = 0f
         animation?.cancel(); animation = null; edgeAnimation?.cancel(); edgeAnimation = null
         scroller.abortAnimation(); overScroll = 0f; edgeDragX = 0f; turnProgress = 0f; turnDirection = 0; invalidate()
     }
@@ -456,7 +521,7 @@ internal class NativeTextView(context: Context) : View(context) {
     }
     fun cancelTurn() { pause(); scrollOffset = 0f }
     private fun bitmap(page: Int): Bitmap = bitmaps.getOrPut(page) {
-        Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+        Bitmap.createBitmap(pageWidth, height, Bitmap.Config.ARGB_8888).also {
             document!!.draw(Canvas(it), page, bookTitle, paperTexture, settings, paperTopInset.toFloat(), paperBottomInset.toFloat())
         }
     }
@@ -470,6 +535,61 @@ internal class NativeTextView(context: Context) : View(context) {
     }
     private fun canPreviewNext(direction: Int) = direction == 1 && nextPage != null &&
         settings.pageMode != ReaderPageMode.NONE && settings.pageMode != ReaderPageMode.SCROLL
+    private val markPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private fun drawReadingMarks(canvas: Canvas, doc: NativeTextLayout) {
+        if (selectionStart >= 0 || spokenRange != null || !settings.ruler && !settings.dialogueColor && words.isEmpty()) return
+        val scroll = settings.pageMode == ReaderPageMode.SCROLL
+        val first = if (scroll) maxOf(0, pageIndex - 1) else leftPage
+        val last = minOf(doc.pages.lastIndex, if (scroll) pageIndex + 1 else if (spread) first + 1 else first)
+        val density = resources.displayMetrics.density
+        val text = doc.chapter.text
+        for (index in first..last) {
+            val page = doc.pages[index]
+            val dx = doc.margin + if (spread) (index - first) * pageWidth else 0
+            val dy = if (scroll) (index - pageIndex) * scrollStride - scrollOffset else 0f
+            val focus = if (index == pageIndex && settings.ruler) page.lines.lastOrNull { it.start <= readingOffset } else null
+            val colors = IntArray((page.end - page.start).coerceAtLeast(0))
+            fun color(from: Int, to: Int, value: Int) {
+                val start = maxOf(from, page.start) - page.start
+                val end = minOf(to, page.end) - page.start
+                if (start < end && (start until end).none { colors[it] != 0 }) colors.fill(value, start, end)
+            }
+            if (words.isNotEmpty() || settings.dialogueColor) {
+                val start = maxOf(0, page.start - 128)
+                val window = text.substring(start, minOf(text.length, page.end + 128))
+                for ((word, tint) in words) {
+                    var pos = window.indexOf(word)
+                    while (pos >= 0) {
+                        color(start + pos, start + pos + word.length, tint)
+                        pos = window.indexOf(word, pos + word.length)
+                    }
+                }
+                if (settings.dialogueColor) dialoguePattern.findAll(window).forEach {
+                    for (point in it.range) color(start + point, start + point + 1, 0xFF009688.toInt())
+                }
+            }
+            for (line in page.lines) {
+                val y = line.baseline + dy
+                if (y < doc.topInset || y > height - doc.topInset) continue
+                if (line === focus) {
+                    markPaint.color = settings.paper.foreground
+                    markPaint.alpha = if (settings.inkDisplay) 255 else 120
+                    canvas.drawRect(dx, y + 4 * density, dx + doc.contentWidth, y + 5 * density, markPaint)
+                }
+                var point = line.start
+                for (glyph in line.glyphs) {
+                    val tint = colors.getOrNull(point - page.start) ?: 0
+                    if (tint != 0) {
+                        markPaint.color = if (settings.inkDisplay) settings.paper.foreground else tint
+                        markPaint.alpha = if (settings.inkDisplay) 255 else 70
+                        canvas.drawRect(dx + glyph.x, if (settings.inkDisplay) y + density else y - 15 * doc.scaledDensity,
+                            dx + glyph.x + 12 * doc.scaledDensity, y + 2 * density, markPaint)
+                    }
+                    point += glyph.text.length
+                }
+            }
+        }
+    }
     private fun pruneBitmaps() { bitmaps.keys.filter { abs(it - pageIndex) > 1 }.forEach { bitmaps.remove(it)?.recycle() } }
     override fun onDraw(canvas: Canvas) {
         // AndroidView can receive a canvas whose clip extends into the Compose inset area.
@@ -477,7 +597,15 @@ internal class NativeTextView(context: Context) : View(context) {
         canvas.clipRect(0, 0, width, height)
         canvas.drawColor(settings.paper.background)
         val doc = document ?: return
-        if (doc.width != width || doc.height != height) return
+        if (doc.width != pageWidth || doc.height != height) return
+        if (spread) {
+            for (index in leftPage..minOf(leftPage + 1, doc.pages.lastIndex)) {
+                canvas.withTranslation(((index - leftPage) * pageWidth).toFloat(), 0f) { drawBitmap(bitmap(index), 0f, 0f, null) }
+            }
+            drawReadingMarks(canvas, doc)
+            drawSelection(canvas); drawNotice(canvas)
+            return
+        }
         val current = bitmap(pageIndex)
         if (settings.pageMode == ReaderPageMode.SCROLL) {
             drawReaderPaper(canvas, width.toFloat(), height.toFloat(), settings, paperTexture, paperTopInset.toFloat(), paperBottomInset.toFloat())
@@ -520,6 +648,7 @@ internal class NativeTextView(context: Context) : View(context) {
                 }
             }
         } else canvas.drawBitmap(current, edgeDragX, 0f, null)
+        if (turnProgress == 0f) drawReadingMarks(canvas, doc)
         drawSelection(canvas)
         drawNotice(canvas)
     }
@@ -550,7 +679,15 @@ internal class NativeTextView(context: Context) : View(context) {
             return true
         }
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            if (animation != null) { touchActive = false; return true }
+            if (animation != null) {
+                touchActive = false
+                val insets = ViewCompat.getRootWindowInsets(this)?.getInsets(WindowInsetsCompat.Type.systemGestures())
+                downX = event.x; downY = event.y
+                val x = downX / width.coerceAtLeast(1)
+                waitingTap = if (readerSystemBackEdge(downX, width, insets?.left ?: 0, insets?.right ?: 0)) 0
+                    else readerTap(if (settings.leftHanded) 1f - x else x, settings.tapToTurn, false, false)
+                return true
+            }
             stoppedInertia = !scroller.isFinished
             stopMotion(); touchActive = true; gestureCancelled = false
             downX = event.x; downY = event.y; lastY = event.y
@@ -561,7 +698,15 @@ internal class NativeTextView(context: Context) : View(context) {
                 android.provider.Settings.System.getInt(context.contentResolver, android.provider.Settings.System.SCREEN_BRIGHTNESS, 128) / 255f)
             velocity?.recycle(); velocity = VelocityTracker.obtain()
         }
-        if (!touchActive) return true
+        if (!touchActive) {
+            if (event.actionMasked == MotionEvent.ACTION_CANCEL) { queuedTurn = 0; waitingTap = 0 }
+            if (event.pointerCount != 1 || abs(event.x - downX) > slop || abs(event.y - downY) > slop) waitingTap = 0
+            if (event.actionMasked == MotionEvent.ACTION_UP && waitingTap != 0) {
+                if (event.eventTime - event.downTime < ViewConfiguration.getLongPressTimeout()) turn(waitingTap)
+                waitingTap = 0
+            }
+            return true
+        }
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) gestureCancelled = true
         if (systemEdge) {
             if (event.actionMasked in setOf(MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL)) pause()
@@ -587,9 +732,10 @@ internal class NativeTextView(context: Context) : View(context) {
                     lastY = event.y
                 } else {
                     val direction = readerSwipe(dx, dy, slop.toFloat(), false)
-                    if (!dragging && direction != 0) dragging = true
+                    if (!dragging && direction != 0) { dragging = true; turnDirection = direction }
                     if (dragging) {
-                        if (direction != 0) turnDirection = direction
+                        peakDistance = maxOf(peakDistance, -turnDirection * dx)
+                        if (settings.inkDisplay || spread) return true
                         if (pageIndex + turnDirection in document!!.pages.indices || canPreviewNext(turnDirection)) {
                             edgeDragX = 0f
                             turnProgress = (-turnDirection * dx / width).coerceIn(0f, .999f)
@@ -612,12 +758,13 @@ internal class NativeTextView(context: Context) : View(context) {
                     } else {
                         velocity?.computeCurrentVelocity(1000)
                         val commit = readerCommitSwipe(event.x - downX, velocity?.xVelocity ?: 0f, width, slop.toFloat(),
-                            ViewConfiguration.get(context).scaledMinimumFlingVelocity.toFloat(), turnDirection)
-                        if (pageIndex + turnDirection !in document!!.pages.indices) {
+                            ViewConfiguration.get(context).scaledMinimumFlingVelocity.toFloat(), turnDirection,
+                            peakDistance, resources.displayMetrics.density)
+                        if (targetPage(turnDirection) !in document!!.pages.indices) {
                             if (turnProgress > 0f && canPreviewNext(turnDirection)) animateTurn(commit)
                             else if (commit) requestBoundary(turnDirection) else rebound()
-                        } else if (settings.pageMode == ReaderPageMode.NONE) {
-                            val target = pageIndex + turnDirection; stopMotion(); if (commit) changePage(target)
+                        } else if (settings.pageMode == ReaderPageMode.NONE || spread) {
+                            val target = targetPage(turnDirection); stopMotion(); if (commit) changePage(target)
                         } else animateTurn(commit)
                     }
                 }

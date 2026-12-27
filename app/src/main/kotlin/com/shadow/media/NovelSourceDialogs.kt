@@ -53,7 +53,8 @@ internal data class NovelIntakeAction(val read: Boolean = false, val chapterUrl:
 
 @Composable internal fun NovelSourcePreviewSheet(repository: NovelRepository, connection: CatalogConnection, row: JSONObject,
     bindingWork: JSONObject?, onDismiss: () -> Unit, onAuthor: (String) -> Unit, onWork: (String) -> Unit, onBound: () -> Unit,
-    features: NovelSourceFeatures? = null, automaticReceipt: JSONObject? = null, onRead: (NovelSourceOpening) -> Unit = {}) {
+    features: NovelSourceFeatures? = null, automaticReceipt: JSONObject? = null, onRead: (NovelSourceOpening) -> Unit = {}) =
+    key(connection, novelResultKey(row), bindingWork?.novelId("id")) {
     val context = LocalContext.current
     val task = rememberNovelTask()
     var supported by remember(row) { mutableStateOf(features) }
@@ -64,14 +65,25 @@ internal data class NovelIntakeAction(val read: Boolean = false, val chapterUrl:
     var chosenWork by remember(row, bindingWork) { mutableStateOf(bindingWork?.novelId("id")) }
     var candidates by remember(row) { mutableStateOf<List<JSONObject>>(emptyList()) }
     var pending by remember(row) { mutableStateOf(NovelIntakeAction()) }
+    var checked by remember(row) { mutableStateOf<Pair<NovelSourceOpening, String>?>(null) }
     var tocQuery by remember(row) { mutableStateOf("") }
     var descending by remember(row) { mutableStateOf(false) }
-    val previewJobs = remember(row) { mutableStateMapOf<Pair<Boolean, Boolean>, String>() }
-    fun load(toc: Boolean, body: Boolean = false) = task.run {
+    val list = rememberLazyListState()
+    val previewJobs = remember(row) { mutableStateMapOf<Triple<Boolean, Boolean, String?>, String>() }
+    fun load(toc: Boolean, body: Boolean = false, chapterUrl: String? = null) = task.run {
         if (supported == null) supported = repository.sourceSearch.features(connection)
-        val key = (toc || body) to body
-        preview = mergeNovelPreview(preview, repository.sourceSearch.preview(connection, row, toc, body,
-            previousJob = previewJobs[key], onJob = { id -> if (id == null) previewJobs.remove(key) else previewJobs[key] = id }))
+        val key = Triple(toc || body, body, chapterUrl)
+        val running = currentCoroutineContext()
+        val updateJob: (String?) -> Unit = { id ->
+            running.ensureActive()
+            if (id == null) previewJobs.remove(key) else previewJobs[key] = id
+        }
+        val result = if (chapterUrl == null) repository.sourceSearch.preview(connection, row, toc, body,
+            previousJob = previewJobs[key], features = requireNotNull(supported), onJob = updateJob)
+        else repository.sourceSearch.previewChapter(connection, row, requireNotNull(preview), chapterUrl,
+            previousJob = previewJobs[key], features = requireNotNull(supported), onJob = updateJob)
+        running.ensureActive()
+        preview = mergeNovelPreview(preview, result)
         task.message = null
     }
     LaunchedEffect(row) { load(false) }
@@ -79,11 +91,28 @@ internal data class NovelIntakeAction(val read: Boolean = false, val chapterUrl:
     val workId = chosenWork ?: receipt?.novelId("work_id") ?: preview?.novelId("work_id") ?: row.novelId("library_work_id")
     val toc = preview?.optJSONObject("toc")
     val readable = readableNovelSource(detail)
-    val canCollect = supported != null && (bindingWork == null || supported?.intakeReuse == true || readable)
+    val trialRequired = bindingWork != null && receipt == null && supported?.bodyPreview == true
+    val trialUrl = preview?.optJSONObject("sample")?.takeIf { it.novelId("text") != null }?.novelId("chapter_url")
+    val canCollect = supported != null && (bindingWork == null || supported?.intakeReuse == true || readable) &&
+        (!trialRequired || trialUrl != null)
     fun intake(action: NovelIntakeAction, target: String? = chosenWork, createNew: Boolean = false, retryDirectory: Boolean = false) {
         pending = action
         task.run {
             try {
+                val sample = preview?.optJSONObject("sample")
+                repository.requireConnected(connection)
+                val verifyUrl = action.chapterUrl ?: trialUrl
+                if (trialRequired) require(verifyUrl != null && verifyUrl == trialUrl) { "请先试读要关联的章节" }
+                if (verifyUrl != null && sample != null && sample.novelId("chapter_url") == verifyUrl && receipt == null) {
+                    val latest = repository.sourceSearch.previewChapter(connection, row, requireNotNull(preview), verifyUrl,
+                        features = requireNotNull(supported))
+                    repository.requireConnected(connection)
+                    val updated = latest.getJSONObject("sample")
+                    preview = latest
+                    require(listOf("text", "truncated", "word_count").all { sample.opt(it) == updated.opt(it) }) {
+                        "试读正文已变化，请重新试读再确认"
+                    }
+                }
                 if (receipt == null || retryDirectory || (action.read && receipt?.novelId("job_id") == null && receipt?.novelId("version_id") == null)) {
                     receipt = repository.sourceSearch.collect(connection, detail, target, createNew, requireNotNull(supported).let { if (retryDirectory) it.copy(versionPrepare = false) else it })
                     chosenWork = receipt!!.getString("work_id")
@@ -99,7 +128,13 @@ internal data class NovelIntakeAction(val read: Boolean = false, val chapterUrl:
                         require(supported?.chapterOpen == true) { "此服务尚不支持按预览章节打开" }
                         repository.sourceSearch.openChapter(connection, collected, fixedVersion, action.chapterUrl)
                     } else NovelSourceOpening(collected.getString("work_id"), fixedVersion)
-                    onRead(opening)
+                    val chapter = opening.chapterId
+                    repository.requireConnected(connection)
+                    if (chapter != null && (supported?.revisionGuard == true || bindingWork != null)) {
+                        val text = repository.evidence.selectedText(novelScope(connection), fixedVersion, chapter)
+                        currentCoroutineContext().ensureActive()
+                        checked = opening to text
+                    } else onRead(opening)
                 } else {
                     task.message = if (version != null) "目录已获取，可选择此来源阅读" else "资料已收录"
                     if (bindingWork != null) onBound()
@@ -112,24 +147,49 @@ internal data class NovelIntakeAction(val read: Boolean = false, val chapterUrl:
             }
         }
     }
+    checked?.let { (opening, text) ->
+        AlertDialog(onDismissRequest = { task.cancel(); checked = null }, title = { Text("确认阅读目标章节") },
+            text = { Column {
+                Text("版本 " + opening.versionId.take(8) + " · 以实际正文为准")
+                Text(text.take(600), maxLines = 12)
+                task.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            } },
+            confirmButton = { TextButton(enabled = !task.busy, onClick = { task.run {
+                val current = repository.evidence.selectedText(novelScope(connection), opening.versionId, requireNotNull(opening.chapterId))
+                currentCoroutineContext().ensureActive()
+                if (text != current) {
+                    checked = opening to current
+                    error("正文已变化，请核对后再打开")
+                }
+                checked = null
+                onRead(opening)
+            } }) { Text("确认阅读") } },
+            dismissButton = { TextButton(onClick = { task.cancel(); checked = null }) { Text("暂不切换") } })
+        return
+    }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        LazyColumn(Modifier.fillMaxWidth().imePadding(), contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        LazyColumn(Modifier.fillMaxWidth().imePadding(), state = list, contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 Text(detail.optString("name"), style = MaterialTheme.typography.headlineSmall)
                 Text(detail.optString("provider_name"), style = MaterialTheme.typography.bodySmall)
                 TextButton(onClick = onDismiss) { Text("返回结果") }
                 NovelTaskStatus(task)
+                preview?.optJSONObject("timing")?.let { Text(novelPreviewTiming(it), style = MaterialTheme.typography.bodySmall) }
                 if (!task.busy && previewJobs.isNotEmpty()) TextButton(onClick = {
-                    val key = previewJobs.keys.first(); load(key.first, key.second)
+                    val key = previewJobs.keys.first(); load(key.first, key.second, key.third)
                 }) { Text("继续查看预览任务") }
                 preview?.novelId("message")?.let { Text(it) }; preview?.novelId("error")?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                if (detail.optString("author").isNotBlank()) TextButton(onClick = { onAuthor(detail.optString("author")) }) { Text("作者：${detail.optString("author")} · 继续搜索") }
+                novelSourceAuthor(detail)?.let { author -> TextButton(onClick = { onAuthor(author) }) { Text("作者 $author · 继续搜索") } }
+                novelSourceStatus(preview?.optJSONObject("source") ?: detail)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 if (bindingWork != null) Text("关联到《${bindingWork.optString("title")}》，保留原版本、书架与进度。", style = MaterialTheme.typography.bodySmall)
+                if (trialRequired && trialUrl == null) Text("请先在目录中试读一章，再确认关联。")
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(enabled = !task.busy && receipt == null && canCollect && candidates.isEmpty(), onClick = { intake(NovelIntakeAction()) }) {
                         Text(if (receipt != null) { if (automaticReceipt != null) "已自动关联" else "已收录" } else if (bindingWork != null) "关联当前作品" else "收录作品")
                     }
-                    if (readable) TextButton(enabled = !task.busy && canCollect && candidates.isEmpty(), onClick = { intake(NovelIntakeAction(read = true)) }) {
+                    if (readable && (!trialRequired || supported?.chapterOpen == true)) TextButton(enabled = !task.busy && canCollect && candidates.isEmpty(), onClick = {
+                        intake(NovelIntakeAction(read = true, chapterUrl = trialUrl.takeIf { bindingWork != null && supported?.chapterOpen == true }))
+                    }) {
                         Text(if (bindingWork != null) "使用此来源继续阅读" else "阅读此来源")
                     }
                     if (workId != null) TextButton(onClick = { onWork(workId) }) { Text("打开已收录作品") }
@@ -160,7 +220,10 @@ internal data class NovelIntakeAction(val read: Boolean = false, val chapterUrl:
                     Text("${sample.optInt("word_count")} 字 · ${sample.optInt("duration_ms")} ms", style = MaterialTheme.typography.labelSmall)
                     Text(sample.optString("text"))
                     if (sample.optBoolean("truncated")) Text("这里展示部分正文，打开本章可阅读全文。")
-                    TextButton(enabled = !task.busy && canCollect, onClick = { intake(NovelIntakeAction(read = true, chapterUrl = sample.getString("chapter_url"))) }) { Text("从本章开始阅读") }
+                    val sampleUrl = sample.novelId("chapter_url")
+                    if (supported?.chapterOpen == true && sampleUrl != null && sample.novelId("text") != null)
+                        TextButton(enabled = !task.busy && canCollect && candidates.isEmpty(),
+                            onClick = { intake(NovelIntakeAction(read = true, chapterUrl = sampleUrl)) }) { Text("从本章开始阅读") }
                 }
                 preview?.novelId("sample_error")?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 listOf("kind" to "分类", "category" to "类别", "word_count" to "字数", "latest_chapter" to "最新章节", "source_updated_at" to "来源更新", "status" to "状态").forEach { (key, title) ->
@@ -170,22 +233,40 @@ internal data class NovelIntakeAction(val read: Boolean = false, val chapterUrl:
                     TextButton(enabled = !task.busy, onClick = { load(false) }) { Text("重试详情") }
                     if (detail.novelStrings("capabilities").containsAll(listOf("detail", "toc"))) TextButton(enabled = !task.busy, onClick = { load(true) }) { Text(if (toc == null) "预览目录" else "刷新目录预览") }
                 }
-                Text(if (bindingWork == null) "目录预览不获取正文；试读会联网获取样章，不改阅读进度。点击可读章节会先收录或关联，再打开该章。" else "同名同作者的结果自动关联；试读会联网获取样章，不改阅读进度。点击章节后打开阅读。", style = MaterialTheme.typography.bodySmall)
+                Text("试读会联网获取样章，保留原进度。确认收录或关联后才会添加来源。", style = MaterialTheme.typography.bodySmall)
                 if (readable && supported?.chapterOpen == false) Text("当前服务暂不支持点击预览章节；可收录后从作品目录选章。", style = MaterialTheme.typography.bodySmall)
                 preview?.novelId("toc_error")?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
             if (toc != null) {
                 item {
-                    Text(if (toc.optBoolean("complete")) "完整目录预览 · ${toc.novelObjects("items").size} 章" else "部分目录 · ${toc.optInt("pages")} 页 / ${toc.novelObjects("items").size} 章", style = MaterialTheme.typography.titleMedium)
-                    if (!toc.optBoolean("complete")) Text("最多预览 3 页、200 章，限时 20 秒；以下筛选只覆盖已预览部分。", style = MaterialTheme.typography.bodySmall)
+                    Text(novelPreviewSummary(toc), style = MaterialTheme.typography.titleMedium)
+                    (toc.novelStrings("warnings") + listOfNotNull(toc.novelId("warning"), preview?.novelId("warning"))).distinct().forEach {
+                        Text(it, color = MaterialTheme.colorScheme.error)
+                    }
+                    if (!toc.optBoolean("complete")) Text("筛选只覆盖已预览部分。", style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(tocQuery, { tocQuery = it }, Modifier.fillMaxWidth(), label = { Text("过滤预览标题") }, singleLine = true)
                     FilterChip(descending, { descending = !descending }, label = { Text(if (descending) "倒序" else "正序") })
                 }
                 items(novelPreviewChapters(preview, tocQuery, descending)) { chapter ->
-                    val url = chapter.novelId("chapter_url")
-                    if (readable && supported?.chapterOpen == true && url != null) {
-                        TextButton(enabled = !task.busy && canCollect && candidates.isEmpty(), onClick = { intake(NovelIntakeAction(read = true, chapterUrl = url)) }) { Text(chapter.optString("title")) }
-                    } else Text(chapter.optString("title"))
+                    val url = chapter.novelId("chapter_url")?.takeIf { chapter.optBoolean("readable", true) }
+                    val coroutine = rememberCoroutineScope()
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        if (readable && supported?.chapterOpen == true && url != null) {
+                            TextButton(modifier = Modifier.weight(1f), enabled = !task.busy && (canCollect || trialRequired) && candidates.isEmpty(),
+                                onClick = {
+                                    if (bindingWork != null && supported?.bodyPreview == true) {
+                                        load(true, true, url)
+                                        coroutine.launch { list.scrollToItem(0) }
+                                    } else intake(NovelIntakeAction(read = true, chapterUrl = url))
+                                }) { Text(chapter.optString("title")) }
+                        } else Text(chapter.optString("title"), Modifier.weight(1f))
+                        if (readable && supported?.bodyPreview == true && url != null) {
+                            TextButton(enabled = !task.busy, onClick = {
+                                load(true, true, url)
+                                coroutine.launch { list.scrollToItem(0) }
+                            }) { Text("试读本章") }
+                        }
+                    }
                 }
             }
         }

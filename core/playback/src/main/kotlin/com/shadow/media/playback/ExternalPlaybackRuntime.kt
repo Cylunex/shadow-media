@@ -12,7 +12,6 @@ import androidx.media3.session.MediaSession
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Tracks
-import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Player
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.datasource.BaseDataSource
@@ -52,6 +51,8 @@ class ExternalPlaybackRuntime(
     entry: ExternalMediaEntry,
     networkStorageRepository: NetworkStorageRepository? = null,
     startPlayWhenReady: Boolean = true,
+    telemetrySink: PlaybackTelemetrySink = PlaybackTelemetrySink.NONE,
+    queueQuality: Int? = null,
     private val onTerminalError: (Long, Boolean) -> Unit = { _, _ -> },
 ) : Closeable {
     private val preferences = VideoPreferenceStore.get(context)
@@ -88,27 +89,44 @@ class ExternalPlaybackRuntime(
     private val savedSubtitle = preferences.subtitle(preferenceKey)
     private var mediaItem = MediaItem.Builder().setUri(entry.url).setMediaId(entry.id).setMimeType(externalVideoMimeType(entry.mimeType))
         .setMediaMetadata(MediaMetadata.Builder().setTitle(entry.title).build())
-        .setSubtitleConfigurations((listOfNotNull(savedSubtitle) + entry.subtitles).distinctBy { it.uri }.mapIndexed { index, subtitle ->
-            subtitle.configuration(index == 0 && (savedSubtitle != null || entry.subtitles.size == 1))
+        .setSubtitleConfigurations((entry.subtitles + listOfNotNull(savedSubtitle)).distinctBy { it.uri }.map { subtitle ->
+            subtitle.configuration(subtitle.default ?: (entry.subtitles.singleOrNull()?.uri == subtitle.uri))
         }).build()
-    private var pendingSubtitle: com.shadow.media.model.ExternalSubtitle? = null
     private val exoPlayer = ExoPlayer.Builder(context, videoRenderers(context, preferences.settings.value.decoder)).build().apply {
         setAudioAttributes(AudioAttributes.DEFAULT, true)
         setHandleAudioBecomingNoisy(true)
         setWakeMode(C.WAKE_MODE_LOCAL)
         repeatMode = Player.REPEAT_MODE_OFF
     }
+    private val metrics = ExternalAttemptMetrics(entry, telemetrySink, queueQuality ?: entry.refreshAttempts, exoPlayer, queueQuality != null)
     private val recoveryController = PlaybackRecovery(scope, { !networkMedia || !NetworkPolicy.offlineOnly }, { preferences.settings.value.retries }) {
         prepareCurrent()
     }
     private val networkMonitor = if (networkMedia) PlaybackNetworkMonitor(context, recoveryController::setNetworkAvailable) else null
     val recovery: StateFlow<PlaybackRecoveryState> = recoveryController.state
+    private var presented = false
+    private val initialPosition = entry.startPositionMs.coerceAtLeast(0L)
+    private fun recoveryPosition(): Long =
+        if (presented) exoPlayer.currentPosition.coerceAtLeast(0L) else initialPosition
+    private val progressMonitor = VideoProgressMonitor(scope, exoPlayer, {
+        !released && foreground && networkMedia && recovery.value.phase == PlaybackRecoveryPhase.NONE
+    }) {
+        val failure = PlaybackFailure(PlaybackFailureKind.TIMEOUT, "播放长时间没有进展，请重试或更换线路", true)
+        if (!recoveryController.recover(failure)) {
+            metrics.failed(if (presented) "STALL" else "NO_FRAME")
+            errorState.value = failure.message
+            onTerminalError(recoveryPosition(), exoPlayer.playWhenReady)
+        }
+    }
 
     init {
+        exoPlayer.addListener(metrics)
         preferences.applyLanguages(exoPlayer)
+        preferences.restoreTracks(preferenceKey, exoPlayer)
         recoveryController.setPlayWhenReady(startPlayWhenReady)
         exoPlayer.apply {
             addListener(object : Player.Listener {
+                override fun onRenderedFirstFrame() { if (!released) presented = true }
                 override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                     if (playWhenReady) audible.claim() else audible.abandon()
                     recoveryController.setPlayWhenReady(playWhenReady)
@@ -120,25 +138,13 @@ class ExternalPlaybackRuntime(
                     }
                 }
                 override fun onTracksChanged(tracks: Tracks) {
-                    preferences.restoreTracks(preferenceKey, exoPlayer)
-                    val requested = pendingSubtitle ?: return
-                    for (group in tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }) {
-                        val index = (0 until group.length).firstOrNull {
-                            group.isTrackSupported(it) && group.getTrackFormat(it).label == requested.label
-                        } ?: continue
-                        pendingSubtitle = null
-                        trackSelectionParameters = trackSelectionParameters.buildUpon()
-                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, listOf(index))).build()
-                        break
-                    }
+                    if (!released) preferences.restoreTracks(preferenceKey, exoPlayer)
                 }
                 override fun onPlayerError(error: PlaybackException) {
                     if (released) return
                     // A broken optional track must not exhaust the video's reconnect budget.
                     val failedSubtitle = failedExternalSubtitleUri(error, mediaItem)
                     if (failedSubtitle != null && !(networkMedia && NetworkPolicy.offlineOnly)) {
-                        if (pendingSubtitle?.uri == failedSubtitle) pendingSubtitle = null
                         val remaining = mediaItem.localConfiguration?.subtitleConfigurations.orEmpty()
                             .filterNot { it.uri.toString() == failedSubtitle }
                         mediaItem = mediaItem.buildUpon().setSubtitleConfigurations(remaining).build()
@@ -148,8 +154,9 @@ class ExternalPlaybackRuntime(
                     }
                     val failure = classifyPlaybackFailure(error, networkMedia && NetworkPolicy.offlineOnly)
                     if (networkMedia && recoveryController.recover(failure)) return
+                    metrics.failed("PLAYER_${error.errorCode}")
                     errorState.value = failure.message
-                    if (foreground && playWhenReady) onTerminalError(currentPosition.coerceAtLeast(0), playWhenReady)
+                    if (foreground && playWhenReady) onTerminalError(recoveryPosition(), playWhenReady)
                 }
             })
             setMediaSource(sourceFactory.createMediaSource(mediaItem))
@@ -164,15 +171,18 @@ class ExternalPlaybackRuntime(
     val player: Player = exoPlayer
     val error: StateFlow<String?> = errorState.asStateFlow()
 
-    fun setForeground(active: Boolean) { foreground = active; recoveryController.setForeground(active) }
+    fun setForeground(active: Boolean) { foreground = active; metrics.foreground(active); recoveryController.setForeground(active) }
+
+    fun rejectCandidate() { if (!released) metrics.failed(if (presented) "TIMELINE" else "NO_FRAME") }
 
     fun retry() {
-        if (!released && recoveryController.manualRetry()) prepareCurrent()
+        if (!released && recoveryController.manualRetry()) { metrics.restart(); prepareCurrent() }
     }
 
     private fun prepareCurrent() {
         if (released) return
-        val position = if (exoPlayer.isCurrentMediaItemLive) C.TIME_UNSET else exoPlayer.currentPosition.coerceAtLeast(0L)
+        progressMonitor.reset()
+        val position = if (exoPlayer.isCurrentMediaItemLive) C.TIME_UNSET else recoveryPosition()
         val playing = exoPlayer.playWhenReady
         errorState.value = null
         exoPlayer.setMediaSource(sourceFactory.createMediaSource(mediaItem), position)
@@ -186,25 +196,20 @@ class ExternalPlaybackRuntime(
         preferences.saveSubtitle(preferenceKey, subtitle)
         val position = exoPlayer.currentPosition
         val playing = exoPlayer.playWhenReady
-        pendingSubtitle = subtitle
         errorState.value = null
         mediaItem = mediaItem.buildUpon().setSubtitleConfigurations(
-            mediaItem.localConfiguration?.subtitleConfigurations.orEmpty().filterNot { it.uri.toString() == subtitle.uri } + subtitle.configuration(true)
+            mediaItem.localConfiguration?.subtitleConfigurations.orEmpty().filterNot { it.uri.toString() == subtitle.uri } + subtitle.configuration(false)
         ).build()
         exoPlayer.setMediaSource(sourceFactory.createMediaSource(mediaItem), position)
-        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).clearOverridesOfType(C.TRACK_TYPE_TEXT).build()
+        preferences.restoreTracks(preferenceKey, exoPlayer)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = playing
     }
 
-    private fun com.shadow.media.model.ExternalSubtitle.configuration(default: Boolean) =
-        MediaItem.SubtitleConfiguration.Builder(Uri.parse(uri)).setMimeType(mimeType).setLabel(label)
-            .setId("shadow-sidecar-${java.util.UUID.randomUUID()}")
-            .setSelectionFlags(if (default) C.SELECTION_FLAG_DEFAULT else 0).build()
-
     override fun close() {
         if (released) return
         released = true
+        metrics.close()
         recoveryController.close()
         networkMonitor?.close()
         scope.cancel()
@@ -213,6 +218,16 @@ class ExternalPlaybackRuntime(
         exoPlayer.release()
         client.closeOwnedConnections()
     }
+}
+
+internal fun com.shadow.media.model.ExternalSubtitle.configuration(default: Boolean): MediaItem.SubtitleConfiguration {
+    val builder = MediaItem.SubtitleConfiguration.Builder(Uri.parse(uri)).setMimeType(mimeType).setLabel(label)
+        .setId("shadow-sidecar-${java.util.UUID.randomUUID()}")
+    // A work-wide sidecar can be offered manually, but cannot force itself onto an unknown cut.
+    if (!manualOnly) builder.setLanguage(language)
+        .setRoleFlags(if (hearingImpaired) C.ROLE_FLAG_CAPTION else C.ROLE_FLAG_SUBTITLE)
+        .setSelectionFlags((if (default) C.SELECTION_FLAG_DEFAULT else 0) or (if (forced) C.SELECTION_FLAG_FORCED else 0))
+    return builder.build()
 }
 
 class RoutingDataSource(

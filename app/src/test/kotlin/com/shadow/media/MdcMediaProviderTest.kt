@@ -143,6 +143,7 @@ class MdcMediaProviderTest {
             assertNull(video.credentialOrigin)
             assertEquals("cut", server.takeRequest().requestUrl!!.queryParameter("version_id"))
             val track = video.subtitles.single()
+            assertTrue(track.manualOnly)
             assertEquals(server.url("/novel/services/mdc$path").toString(), track.uri)
             assertEquals("Bearer REPLACE_TOKEN", track.requestHeaders["Authorization"])
         }
@@ -213,6 +214,29 @@ class MdcMediaProviderTest {
         assertEquals("Bearer REPLACE_TOKEN", track.requestHeaders["Authorization"])
         assertEquals(connection.url, track.credentialOrigin)
     }
+    @Test fun boundSubtitlesRejectOtherCutsAndEpisodesAndKeepLanguageAndAccessibility() = runTest {
+        val connection = CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
+            url = "https://example.com/library/", token = "REPLACE_TOKEN")
+        val provider = MdcMediaProvider(connection, OkHttpClient())
+        val key = com.shadow.media.model.MediaKey(provider.descriptor.id, "work1")
+        val source = org.json.JSONObject("""{"version_id":"cut","season":2,"episodeNumber":1}""")
+        val rows = org.json.JSONArray()
+        val valid = org.json.JSONObject(source.toString()).put("url", "/api/media/v1/works/work1/subtitles/" + "a".repeat(32))
+            .put("forced", true).put("language", "zh").put("hearing_impaired", true).put("default", false)
+        rows.put(valid)
+        for (field in listOf("version_id", "season", "episodeNumber", "work_id")) {
+            rows.put(org.json.JSONObject(valid.toString()).put(field, "other"))
+        }
+        val plan = org.json.JSONObject().put("subtitles", rows)
+        assertTrue(provider.workSubtitles(key, plan).isEmpty())
+        val subtitle = provider.workSubtitles(key, plan, source).single()
+        assertFalse(subtitle.manualOnly)
+        assertEquals("zh", subtitle.language)
+        assertTrue(subtitle.forced)
+        assertTrue(subtitle.hearingImpaired)
+        assertEquals(false, subtitle.default)
+    }
+
     @Test fun `default filters remove all collection constraints`() {
         val active = MdcFilters(label = "label", platform = "platform", series = "series").request("sample")
         for (key in listOf("series", "platforms", "labels")) assertTrue(active.has(key))

@@ -97,6 +97,17 @@ private fun continueKind(kind: String) = when (kind) {
         followingAccounts(module, state).associateBy { it.providerId }
     }
     val following = remember(accounts) { mutableStateMapOf<String, List<MediaItem>?>() }
+    val marks = remember(context) { EpisodeWatchMarks(context) }
+    val calendar by produceState<List<Pair<com.shadow.media.model.EmbySession, MediaItem>>>(emptyList(), accounts) {
+        value = emptyList()
+        value = withContext(Dispatchers.IO) {
+            accounts.flatMap { (id, account) ->
+                (container.episodeCalendar.entries(id) + marks.localEpisodes(id)).map { account to it }
+            }
+        }
+    }
+    var markRevision by remember(accounts) { mutableIntStateOf(0) }
+    var filter by remember(accounts) { mutableStateOf(FollowingFilter.PENDING) }
     var retry by remember(accounts) { mutableIntStateOf(0) }
     LaunchedEffect(accounts, retry) {
         val limit = Semaphore(3)
@@ -105,7 +116,7 @@ private fun continueKind(kind: String) = when (kind) {
                 following[id] = limit.withPermit {
                     try {
                         withTimeoutOrNull(15_000) {
-                            loadFollowingEpisodes(account, container.embyRepository, container.localMediaState)
+                            loadFollowingEpisodes(account, container.embyRepository, container.localMediaState, marks)
                         }
                     } catch (_: Exception) {
                         ensureActive()
@@ -117,25 +128,51 @@ private fun continueKind(kind: String) = when (kind) {
     }
     val nextLoading = following.size < accounts.size
     val nextFailure = following.values.any { it == null }
-    val nextEpisodes = accounts.flatMap { (id, account) -> following[id].orEmpty().map { account to it } }
+    val nextEpisodes = accounts.flatMap { (id, account) -> following[id].orEmpty().map { account to it } } +
+        calendar.filter { accounts[it.first.providerId] == it.first }
+    val visibleEpisodes = remember(nextEpisodes, marks, filter, markRevision) {
+        followingRows(nextEpisodes, marks, filter)
+    }
     var association by remember { mutableStateOf<LibraryAssetEntity?>(null) }
     Column(Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 20.dp)) {
         Row { TextButton(onClick = onBack) { Text("返回") }; Text(module?.let { "${it.title}继续记录" } ?: "继续播放与阅读", Modifier.padding(12.dp), style = MaterialTheme.typography.headlineSmall) }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
             if (accounts.isNotEmpty()) item {
                 Text("下一集", style = MaterialTheme.typography.titleMedium)
+                if (nextEpisodes.isNotEmpty()) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FollowingFilter.entries.forEach { option ->
+                            FilterChip(selected = option == filter, onClick = { filter = option }, label = { Text(option.label) })
+                        }
+                    }
+                    Text("显示 Emby 下一集、本机追剧日历和标记过的分集。标记仅存本机，续播位置保持不变。", style = MaterialTheme.typography.bodySmall)
+                    if (visibleEpisodes.isEmpty() && !nextLoading) Text(when (filter) {
+                        FollowingFilter.THIS_WEEK -> "暂无已确认在本周播出的分集，日期未知的分集可在待看中查看。"
+                        FollowingFilter.PENDING -> "暂时没有待看分集"
+                        FollowingFilter.WATCHED -> "暂无标记为已看的分集"
+                    })
+                }
                 if (nextLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (nextFailure && !nextLoading) TextButton(onClick = {
                     following.filterValues { it == null }.keys.forEach(following::remove)
                     retry++
                 }) { Text("下一集加载失败，重试") }
             }
-            items(nextEpisodes, key = { (account, item) -> "next:${account.providerId}:${item.id}" }) { (account, item) ->
+            items(visibleEpisodes, key = { "next:${it.key}" }) { episode ->
+                val (account, item) = episode
                 Card { Column(Modifier.fillMaxWidth().padding(16.dp)) {
                     Text(item.name, style = MaterialTheme.typography.titleMedium)
-                    Text("${item.seriesName.orEmpty()} · S${item.seasonNumber ?: 0}E${item.episodeNumber ?: 0}")
+                    Text(listOfNotNull(item.seriesName, item.seasonNumber?.let { "第 ${it} 季" },
+                        item.episodeNumber?.let { "第 ${it} 集" }, episode.date?.let { "$it 播出" }).joinToString(" · "))
                     Text("Emby · ${account.userName}", style = MaterialTheme.typography.bodySmall)
-                    TextButton(onClick = { onContinue(ContinueRow("next:${account.providerId}:${item.id}", null, account.providerId, item.id, item.name, "EPISODE", 0, item.runTimeTicks?.div(10000), 0.0, 0)) }) { Text("播放下一集") }
+                    FlowRow {
+                        val notAired = episode.date != null && !episodeHasAired(item.premiereDate, java.time.LocalDate.now())
+                        TextButton(enabled = !notAired, onClick = { onContinue(ContinueRow("next:${account.providerId}:${item.id}", null, account.providerId, item.id, item.name, "EPISODE", 0, item.runTimeTicks?.div(10000), 0.0, 0)) }) { Text(if (notAired) "尚未播出" else "播放本集") }
+                        if (item.type == "Episode" && item.id.isNotBlank()) TextButton(enabled = !notAired || episode.watched, onClick = {
+                            marks.markEpisodes(account.providerId, listOf(item), !episode.watched)
+                            markRevision++
+                        }) { Text(if (episode.watched) "撤销已看" else "标为已看") }
+                    }
                 } }
             }
             when (rows.loadState.refresh) {

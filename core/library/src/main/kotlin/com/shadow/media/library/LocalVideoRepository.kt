@@ -173,9 +173,8 @@ class LocalVideoRepository(private val context: Context) : MediaProvider {
         val subtitles = (0 until array.length()).mapNotNull { index ->
             val row = array.optJSONObject(index) ?: return@mapNotNull null
             val name = row.optString("name")
-            val mime = subtitleMimeType(name) ?: return@mapNotNull null
             val uri = row.optString("uri").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            ExternalSubtitle(uri, mime, name)
+            companionSubtitle(record.getString("name"), name, uri)
         }
         listOf(PlaybackCandidate(record.getString("uri"), PlayMethod.DIRECT_PLAY, emptyMap(), subtitles = subtitles))
     }
@@ -183,17 +182,23 @@ class LocalVideoRepository(private val context: Context) : MediaProvider {
 
 private val TreeDocument.stem get() = name.substringBeforeLast('.').lowercase()
 
-/** Index once per directory. Film.cut.zh.srt may accompany both Film and Film.cut. */
+/** Index once per directory. A more specific cut or episode owns its sidecars. */
 private fun companionSubtitles(files: List<TreeDocument>, videos: List<TreeDocument>): Map<String, List<ExternalSubtitle>> {
     if (videos.isEmpty()) return emptyMap()
-    val byStem = videos.associate { it.stem to mutableListOf<ExternalSubtitle>() }
+    val videosByStem = videos.associateBy { it.stem }
+    val byStem = mutableMapOf<String, MutableList<ExternalSubtitle>>()
     for (file in files) {
-        val mime = subtitleMimeType(file.name) ?: continue
-        val subtitle = ExternalSubtitle(file.uri.toString(), mime, file.name)
+        if (subtitleMimeType(file.name) == null) continue
         val stem = file.stem
         var end = stem.length
         while (end >= 0) {
-            byStem[stem.substring(0, end)]?.let { if (it.size < 16) it += subtitle }
+            val owner = stem.substring(0, end)
+            val video = videosByStem[owner]
+            if (video != null) {
+                val tracks = byStem.getOrPut(owner) { mutableListOf() }
+                if (tracks.size < 16) companionSubtitle(video.name, file.name, file.uri.toString())?.let(tracks::add)
+                break
+            }
             end = stem.lastIndexOf('.', end - 1)
         }
     }

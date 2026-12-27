@@ -4,6 +4,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReaderSettingsTest {
+    @Test fun inkDisplayIsAppliedWithoutMutatingBookOrNightStyle() {
+        val custom = ReaderSettings(paper = ReaderPaper.NIGHT, pageMode = ReaderPageMode.CURL)
+        val enabled = custom.copy(inkDisplay = true)
+        val display = enabled.nativeAppearance()
+        assertEquals(ReaderPageMode.NONE, display.pageMode)
+        assertEquals(ReaderPaper.WHITE, display.paper)
+        assertEquals(0f, display.paperTexture)
+        assertEquals(custom, enabled.copy(inkDisplay = false).nativeAppearance())
+    }
     @Test fun nightToggleRestoresTheChosenDayPaperAndPresetsOnlyChangeTypography() {
         val custom = ReaderSettings(paper = ReaderPaper.GREEN, paperTexture = .4f, brightness = .3f,
             pageMode = ReaderPageMode.CURL, volumeToTurn = true, comfortableWidth = false, showProgress = false)
@@ -33,6 +42,8 @@ class ReaderSettingsTest {
         assertFalse(readerCommitSwipe(-3f, -2000f, 432, 8f, 50f, 1))
         assertFalse(readerCommitSwipe(40f, 1500f, 432, 8f, 50f, 1))
         assertTrue(readerCommitSwipe(100f, 0f, 432, 8f, 50f, -1))
+        assertFalse(readerCommitSwipe(-124f, 0f, 432, 8f, 50f, 1, peak = 188f))
+        assertTrue(readerCommitSwipe(-124f, 0f, 2048, 8f, 50f, 1, peak = 130f))
     }
     @Test fun systemGestureEdgesAreReservedOnlyWhenAndroidReportsAnInset() {
         assertTrue(readerSystemBackEdge(10f, 432, 24, 24))

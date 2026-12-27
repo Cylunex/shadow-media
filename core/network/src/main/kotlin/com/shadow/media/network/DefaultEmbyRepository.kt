@@ -455,7 +455,7 @@ class DefaultEmbyRepository(
         private const val HOME_SECTION_LIMIT = 24
         private const val HOME_ITEMS_PER_LIBRARY = 10
         private const val CATALOG_FIELDS =
-            "Overview,ProductionYear,CommunityRating,SeriesId,ImageTags,BackdropImageTags,ProviderIds,Album,AlbumId,Artists,AlbumArtist"
+            "Overview,ProductionYear,PremiereDate,CommunityRating,SeriesId,ImageTags,BackdropImageTags,ProviderIds,Album,AlbumId,Artists,AlbumArtist"
         private val PLAYABLE_ITEM_TYPES = setOf("Movie", "Episode", "Video")
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
@@ -496,6 +496,7 @@ internal fun BaseItemDto.toModel(): MediaItem = MediaItem(
         favorite = userData?.favorite ?: false,
         overview = overview,
         productionYear = productionYear,
+        premiereDate = premiereDate,
         communityRating = communityRating,
         seriesId = seriesId,
         imageTag = imageTags["Primary"],

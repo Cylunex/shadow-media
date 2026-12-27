@@ -54,14 +54,17 @@ internal class NovelBrowserState(initial: String = "", val ranking: NovelRanking
     fun updateSearch(job: JSONObject) {
         searchJobState = job.optString("state")
         val result = job.optJSONObject("result") ?: return
+        if (searchOptions.previewOnly && result.has("items")) require(result.optBoolean("preview_only")) { "试读检索响应已失效，请重新搜索" }
         val updates = result.novelObjects("sources")
-        rows = (baseRows + result.novelObjects("items")).associateBy(::novelResultKey).values.toList()
+        val returnedIds = updates.mapTo(HashSet()) { it.optString("provider_id") }
+        val items = result.novelObjects("items")
+        rows = (baseRows + items).associateBy(::novelResultKey).values.toList()
             .sortedByDescending { row -> searchOptions.precise && listOf("name", "author", "kind").any { SearchText.fold(row.optString(it)).equals(SearchText.fold(submitted), true) } }
-        sources = baseSources.filterNot { old -> updates.any { it.optString("provider_id") == old.optString("provider_id") } } + updates
-        val unfinished = jobIds.filterNot { id -> updates.any { it.optString("provider_id") == id } }
+        sources = baseSources.filterNot { it.optString("provider_id") in returnedIds } + updates
+        val unfinished = jobIds.filterNot { it in returnedIds }
         pendingIds = if (searchJobState == "succeeded") emptyList() else unfinished
         remaining = outsideIds + if (searchJobState == "succeeded") unfinished else emptyList()
-        matchedCount = result.optInt("matched_count", result.novelObjects("items").size)
+        matchedCount = result.optInt("matched_count", items.size)
         serverRemaining = result.optInt("remaining", unfinished.size) + outsideIds.size
         concurrency = result.optInt("concurrency")
         truncated = truncated || result.optBoolean("truncated")
@@ -181,7 +184,7 @@ internal class NovelBrowserState(initial: String = "", val ranking: NovelRanking
                 if (state.features?.autoBind == true) state.autoReceipts = emptyMap()
                 state.searchOptions = NovelSearchOptions(state.precise, state.filter.groups,
                     mode = state.mode.takeIf { state.features?.searchModes == true },
-                    workId = bindingWork?.novelId("id").takeIf { state.features?.autoBind == true })
+                    previewOnly = bindingWork != null && state.features?.previewSearch == true)
             }
             val candidates = ids ?: state.choices.map { it.getString("id") }.filter { state.selected.isEmpty() || it in state.selected }
             require(candidates.isNotEmpty()) { "当前范围没有可搜索书源，可调整分组或筛选。" }
@@ -268,27 +271,6 @@ internal class NovelBrowserState(initial: String = "", val ranking: NovelRanking
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { notice = novelToolError(e) }
     }
-    LaunchedEffect(connection.id, bindingWork?.novelId("id")) {
-        val work = bindingWork ?: return@LaunchedEffect
-        val attempted = state.autoReceipts.keys.toMutableSet()
-        var previousSearch: String? = null
-        var previousRetry = state.autoRetry
-        snapshotFlow { Triple(state.rows, state.searchJobId, state.autoRetry) }.collect { (rows, searchId, retry) ->
-            if (previousSearch != searchId || previousRetry != retry) {
-                attempted.clear(); attempted.addAll(state.autoReceipts.keys)
-                state.autoFailures = emptyMap(); previousSearch = searchId; previousRetry = retry
-            }
-            if (rows.isNotEmpty()) {
-                try {
-                    val features = state.features ?: repository.sourceSearch.features(connection)
-                    repository.sourceSearch.autoBindMatches(connection, work, rows, features, attempted,
-                        onBound = { key, receipt -> state.autoReceipts = state.autoReceipts + (key to receipt); state.autoFailures = state.autoFailures - key },
-                        onFailure = { key, message -> state.autoReceipts = state.autoReceipts - key; state.autoFailures = state.autoFailures + (key to message) })
-                } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { state.autoFailures = state.autoFailures + ("service" to novelToolError(e)) }
-            }
-        }
-    }
     DisposableEffect(state) { onDispose { state.listIndex = list.firstVisibleItemIndex; state.listOffset = list.firstVisibleItemScrollOffset; task?.cancel(); generation++ } }
     var handledBack by remember { mutableIntStateOf(state.backRequests) }
     LaunchedEffect(state.backRequests) {
@@ -337,10 +319,8 @@ internal class NovelBrowserState(initial: String = "", val ranking: NovelRanking
                     TextButton(onClick = onManage) { Text("管理书源") }
                 }
                 if (bindingWork != null && !state.explore) {
-                    Text("书名和作者一致的结果会自动关联；不会改变当前阅读位置。", style = MaterialTheme.typography.bodySmall)
+                    Text("只列出支持详情、目录和正文的来源。试读后可选择关联。", style = MaterialTheme.typography.bodySmall)
                     FilterChip(state.matchingOnly, { state.matchingOnly = !state.matchingOnly }, label = { Text("只看同名同作者") })
-                    if (state.autoReceipts.isNotEmpty()) Text("已自动关联 ${state.autoReceipts.size} 个来源", style = MaterialTheme.typography.labelSmall)
-                    if (state.autoFailures.isNotEmpty()) TextButton(onClick = { if (state.features?.autoBind == true) search() else state.autoRetry++ }) { Text("${state.autoFailures.size} 个来源未关联，重试") }
                 }
                 if (!state.explore) {
                     NovelSearchField(state.keyword, { state.keyword = it.take(200) }, true, { search() }, "搜索书名、作者或分类")
@@ -442,13 +422,12 @@ internal class NovelBrowserState(initial: String = "", val ranking: NovelRanking
                 }
             } else {
                 if (state.rows.isEmpty() && !busy && state.submitted.isNotBlank() && error == null) item { Text("本批未找到匹配项；仍可继续其他书源或单源下一页。") }
-                if (bindingWork != null && state.matchingOnly && state.rows.isNotEmpty() && novelWorkSourceResults(bindingWork, state.rows, true).isEmpty()) item {
-                    Text("暂无同名同作者结果，可关闭筛选查看全部；未知作者不会自动关联。", style = MaterialTheme.typography.bodySmall)
+                val selectable = if (bindingWork == null) state.rows else state.rows.filter(::readableNovelSource)
+                if (bindingWork != null && state.rows.isNotEmpty() && selectable.isEmpty()) item { Text("当前结果没有支持完整试读的来源") }
+                if (bindingWork != null && state.matchingOnly && selectable.isNotEmpty() && novelWorkSourceResults(bindingWork, selectable, true).isEmpty()) item {
+                    Text("暂无同名同作者结果，可关闭筛选查看全部。", style = MaterialTheme.typography.bodySmall)
                 }
-                items(novelResultGroups(novelWorkSourceResults(bindingWork, state.rows, state.matchingOnly)), key = { novelSourceIdentity(it.first()) }) { group -> NovelSourceResultGroup(group, { state.detail = it }) { row ->
-                    if (novelSourceIdentity(row) in state.autoReceipts) Text("已自动关联", style = MaterialTheme.typography.labelSmall)
-                    state.autoFailures[novelSourceIdentity(row)]?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                } }
+                items(novelResultGroups(novelWorkSourceResults(bindingWork, selectable, state.matchingOnly)), key = { novelSourceIdentity(it.first()) }) { group -> NovelSourceResultGroup(group, { state.detail = it }) { } }
                 items(state.sources, key = { it.optString("provider_id") }) { source ->
                     Column {
                         Text("${source.optString("name")} · ${if (source.optBoolean("ok")) "${source.optInt("count")} 条 / 原始 ${source.optInt("raw_count", source.optInt("count"))} 条" else source.optString("message")}", style = MaterialTheme.typography.bodySmall)
@@ -475,7 +454,7 @@ internal class NovelBrowserState(initial: String = "", val ranking: NovelRanking
             state.keyword = it
             if (state.explore) { searchAfterChoices = true; state.selectMode(false) } else search()
         }
-    }, onWork = onWork, onBound = onBound, features = state.features, automaticReceipt = state.autoReceipts[novelSourceIdentity(row)], onRead = { state.detail = null; onRead(it) }) }
+    }, onWork = onWork, onBound = onBound, features = state.features, automaticReceipt = null, onRead = { state.detail = null; onRead(it) }) }
 }
 
 private fun discoveryEntryMatches(provider: JSONObject, entry: JSONObject, query: NovelDiscoveryQuery, kind: String): Boolean =
@@ -492,7 +471,8 @@ internal fun novelDiscoveryMatches(provider: JSONObject, query: NovelDiscoveryQu
 @Composable internal fun NovelSourceResultCard(row: JSONObject, onClick: () -> Unit) {
     Card(onClick = onClick) { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(row.optString("name"), style = MaterialTheme.typography.titleMedium)
-        Text("${row.optString("author").ifBlank { "作者待补全" }} · ${row.optString("provider_name")}", style = MaterialTheme.typography.bodySmall)
+        Text("${novelSourceAuthor(row) ?: "作者待补全"} · ${row.optString("provider_name")}", style = MaterialTheme.typography.bodySmall)
+        novelSourceStatus(row)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         row.optJSONObject("stages")?.let { stages ->
             Text("来源表现 · " + listOf("search" to "搜索", "toc" to "目录", "chapter" to "正文").joinToString(" · ") { (key, label) ->
                 val status = stages.optJSONObject(key)

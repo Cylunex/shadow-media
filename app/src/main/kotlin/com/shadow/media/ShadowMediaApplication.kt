@@ -66,6 +66,7 @@ class AppContainer(private val application: Application) {
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val database = ShadowMediaDatabase.create(application)
     val localMediaState = LocalMediaStateRepository(database.dao())
+    internal val videoHistory = VideoHistoryWriter(applicationScope, localMediaState::recordHistory)
     val providerRegistry = InMemoryProviderRegistry()
     val aggregateSearchEngine = AggregateSearchEngine()
     val handoffInbox = HandoffInbox()
@@ -77,6 +78,7 @@ class AppContainer(private val application: Application) {
         version = BuildConfig.VERSION_NAME,
     )
     val sessionStore: SessionStore = KeystoreSessionStore(application)
+    internal val episodeCalendar by lazy { EpisodeCalendar(application) }
     val accountScopesReady = applicationScope.async { database.migrateAccountScopes(sessionStore.loadAll()); catalogs.migrateOpdsReferences() }
     val embyRepository: EmbyRepository = com.shadow.media.network.CachedEmbyRepository(DefaultEmbyRepository(
         client = OkHttpClient.Builder().addInterceptor(com.shadow.media.network.OfflineModeInterceptor())
@@ -104,9 +106,13 @@ class AppContainer(private val application: Application) {
         }
     }
 
-    val castPlayback by lazy { CastPlaybackController(application, networkStorageRepository) { entry, position, duration ->
-        recordExternalHistory(entry, position, duration, fromCast = true)
-        entry.queueEntryId?.let { videoQueue.position(it, position) }
+    val castPlayback by lazy { CastPlaybackController(application, networkStorageRepository) { entry ->
+        val owner = videoHistory.current(entry.historyKey)
+        CastHistoryTarget(owns = { videoHistory.owns(owner) }) { progress ->
+            if (recordExternalHistory(owner, entry, progress.positionMs, progress.durationMs, fromCast = true)) {
+                entry.queueEntryId?.let { videoQueue.position(it, progress.positionMs) }
+            }
+        }
     } }
 
     fun backgroundResourcesAllowed() = com.shadow.media.library.ResourceDevicePolicy.backgroundAllowed(application)
@@ -190,48 +196,45 @@ class AppContainer(private val application: Application) {
 
     }
 
-    fun recordEmbyHistory(session: EmbySession, item: MediaItem, positionMs: Long, durationMs: Long?) {
+    internal fun recordEmbyHistory(owner: VideoHistorySession, session: EmbySession, item: MediaItem, positionMs: Long, durationMs: Long?, ended: Boolean = false) {
         val key = MediaKey(session.providerId, item.id)
         val progress = castPlayback.returnPositions.playbackProgress(CastKey(key.providerId, key.itemId), positionMs, durationMs)
-        deviceHandoff.observe(key.providerId, item.id, item.name, progress.positionMs)
-        applicationScope.launch {
-            localMediaState.recordHistory(
-                MediaHistoryEntity(
-                    stableKey = key.stableId,
-                    providerId = key.providerId,
-                    itemId = item.id,
-                    title = item.name,
-                    subtitle = item.seriesName,
-                    positionMs = progress.positionMs,
-                    durationMs = progress.durationMs,
-                    completed = com.shadow.media.model.videoCompleted(progress.positionMs, progress.durationMs),
-                    lastPlayedAtEpochMs = System.currentTimeMillis(),
-                )
-            )
-        }
+        val accepted = videoHistory.save(owner,
+            MediaHistoryEntity(
+                stableKey = key.stableId,
+                providerId = key.providerId,
+                itemId = item.id,
+                title = item.name,
+                subtitle = item.seriesName,
+                positionMs = progress.positionMs,
+                durationMs = progress.durationMs,
+                completed = com.shadow.media.model.videoCompleted(progress.positionMs, progress.durationMs, ended),
+                lastPlayedAtEpochMs = System.currentTimeMillis(),
+            ), terminal = ended
+        )
+        if (accepted) deviceHandoff.observe(key.providerId, item.id, item.name, progress.positionMs)
     }
 
-    fun recordExternalHistory(entry: ExternalMediaEntry, positionMs: Long, durationMs: Long?, fromCast: Boolean = false) {
+    internal fun recordExternalHistory(owner: VideoHistorySession, entry: ExternalMediaEntry, positionMs: Long, durationMs: Long?, fromCast: Boolean = false, ended: Boolean = false): Boolean {
         // Capture before switching dispatchers. The page may release its return position on disposal.
         val progress = castPlayback.returnPositions.externalProgress(entry, positionMs, durationMs, fromCast)
-        deviceHandoff.observe(entry.sourceId, entry.id, entry.title, progress.positionMs)
-        applicationScope.launch {
-            val key = externalHistoryKey(entry.sourceId, entry.id, cached = entry.url.startsWith("shadow-cached:"))
-            localMediaState.recordHistory(
-                MediaHistoryEntity(
-                    stableKey = key.stableId,
-                    providerId = key.providerId,
-                    itemId = entry.id,
-                    title = entry.title,
-                    subtitle = entry.group,
-                    posterUrl = entry.logoUrl,
-                    positionMs = progress.positionMs,
-                    durationMs = progress.durationMs,
-                    completed = com.shadow.media.model.videoCompleted(progress.positionMs, progress.durationMs),
-                    lastPlayedAtEpochMs = System.currentTimeMillis(),
-                )
-            )
-        }
+        val key = entry.historyKey
+        val accepted = videoHistory.save(owner,
+            MediaHistoryEntity(
+                stableKey = key.stableId,
+                providerId = key.providerId,
+                itemId = entry.id,
+                title = entry.title,
+                subtitle = entry.group,
+                posterUrl = entry.logoUrl,
+                positionMs = progress.positionMs,
+                durationMs = progress.durationMs,
+                completed = com.shadow.media.model.videoCompleted(progress.positionMs, progress.durationMs, ended),
+                lastPlayedAtEpochMs = System.currentTimeMillis(),
+            ), terminal = ended
+        )
+        if (accepted) deviceHandoff.observe(entry.sourceId, entry.id, entry.title, progress.positionMs)
+        return accepted
     }
 
     private fun persistentDeviceId(application: Application): String {
@@ -249,12 +252,4 @@ internal fun CastReturnPositions.externalProgress(
 internal fun CastReturnPositions.playbackProgress(key: CastKey, positionMs: Long, durationMs: Long?): CastProgress {
     val remote = get(key)
     return CastProgress(remote?.positionMs ?: positionMs, remote?.durationMs ?: durationMs)
-}
-
-/** Shared with resume so historical external-provider keys remain usable after an update. */
-internal fun externalHistoryKey(sourceId: String, itemId: String, cached: Boolean = false): MediaKey {
-    val nativeScope = cached || sourceId == "local-video" || sourceId.startsWith("catalog:") ||
-        sourceId.startsWith("emby:") || sourceId.startsWith("storage:") || sourceId.startsWith("live:") ||
-        sourceId.startsWith("mdc-tvbox:") || sourceId.startsWith("tvbox:")
-    return MediaKey(if (nativeScope) sourceId else "external:$sourceId", itemId)
 }

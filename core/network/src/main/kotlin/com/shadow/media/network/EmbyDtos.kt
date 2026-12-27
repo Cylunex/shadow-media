@@ -53,6 +53,7 @@ internal data class BaseItemDto(
     @SerialName("UserData") val userData: UserDataDto? = null,
     @SerialName("IsFolder") val isFolder: Boolean = false,
     @SerialName("ShadowNextUp") val nextUp: Boolean = false,
+    @SerialName("PremiereDate") val premiereDate: String? = null,
 )
 
 @Serializable

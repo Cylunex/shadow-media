@@ -196,8 +196,7 @@ internal suspend fun downloadNovelContents(repository: NovelRepository, c: Catal
             failed = failures.size, message = message, versionComplete = directory.getBoolean("version_complete"), title = directory.getString("title"))
         onUpdate(task)
     }
-    publish()
-    for (selected in windows) {
+    suspend fun download(selected: List<JSONObject>) {
         currentCoroutineContext().ensureActive()
         check(!LibraryResources.offlineOnly) { "仅离线模式已开启" }
         // Connection removal/replacement must stop this account's task, including mid-download.
@@ -219,7 +218,7 @@ internal suspend fun downloadNovelContents(repository: NovelRepository, c: Catal
                 task = task.copy(serverJobId = "", serverSelection = "")
             }
             val window = ResourceScheduler.process.run(ResourcePriority.OFFLINE) {
-                repository.cache.window(c, task.workId, task.versionId, start, limit, ids.first())
+                repository.cache.downloadWindow(c, task.workId, task.versionId, start, limit, ids.first())
             }
             require(window.mapping.chapters.map { it.getString("id") } == ids) { "下载章节与本机目录不一致" }
             completedCount += ids.size
@@ -234,7 +233,7 @@ internal suspend fun downloadNovelContents(repository: NovelRepository, c: Catal
                 check(repository.connection(task.scope).retainsAccountOf(c)) { "Novel 连接已变化" }
                 try {
                     ResourceScheduler.process.run(ResourcePriority.OFFLINE) {
-                        repository.cache.window(c, task.workId, task.versionId, row.novelRowOffset(), 1, row.getString("id"))
+                        repository.cache.downloadWindow(c, task.workId, task.versionId, row.novelRowOffset(), 1, row.getString("id"))
                     }
                     completedCount++
                 } catch (cancelled: CancellationException) { throw cancelled }
@@ -247,6 +246,17 @@ internal suspend fun downloadNovelContents(repository: NovelRepository, c: Catal
             }
         }
         publish()
+    }
+    publish()
+    for (selected in windows) {
+        val ids = selected.map { it.getString("id") }
+        NovelReadingCache.chaptersInFlight.run(c, task.workId, task.versionId, ids) {
+            // Another reader or a prefetch may have installed just the middle of this batch.
+            val ready = repository.cache.chapterWindows(task.scope, task.workId, task.versionId, ids, verify = true)
+            completedCount += ready.size
+            if (ready.isNotEmpty()) publish()
+            for (gap in missingWindows(selected, task.start, ready.keys)) download(gap)
+        }
     }
     if (failures.isEmpty()) task = task.copy(serverJobId = "", serverSelection = "")
     publish(if (failures.isEmpty()) "completed" else "partial", if (failures.isEmpty()) "已保存到本机，可离线阅读" else "部分章节失败，可重试未完成章节")

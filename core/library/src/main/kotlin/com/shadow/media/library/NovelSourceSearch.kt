@@ -10,13 +10,29 @@ import org.json.JSONArray
 fun readableNovelSource(row: JSONObject): Boolean =
     row.novelStrings("capabilities").containsAll(listOf("detail", "toc", "chapter"))
 
-data class NovelSourceFeatures(val searchModes: Boolean = false, val chapterOpen: Boolean = false, val intakeReuse: Boolean = false, val autoBind: Boolean = false, val versionPrepare: Boolean = false, val bodyPreview: Boolean = false)
+data class NovelSourceFeatures(
+    val searchModes: Boolean = false, val chapterOpen: Boolean = false, val intakeReuse: Boolean = false,
+    val autoBind: Boolean = false, val versionPrepare: Boolean = false, val bodyPreview: Boolean = false,
+    val previewSearch: Boolean = false, val previewTiming: Boolean = false, val revisionGuard: Boolean = false,
+)
+
+fun novelPreviewUrl(row: JSONObject) = row.novelId("chapter_url")?.takeIf { row.optBoolean("readable", true) }
+
+private fun JSONObject.candidateRevision(): Long? = (opt("revision") as? Number)?.toLong()?.takeIf { it >= 0 }
+private fun JSONObject.guardSource(row: JSONObject, features: NovelSourceFeatures) {
+    if (features.revisionGuard) put("expected_provider_revision", requireNotNull(row.candidateRevision()) {
+        "候选缺少书源修订，请重新搜索"
+    })
+}
 class NovelVersionSelectionRequired(val workId: String, val versionId: String) : IllegalStateException("版本间位置无法精确恢复，请从目录选择章节")
 
 data class NovelSourceOpening(val workId: String, val versionId: String, val chapterId: String? = null)
 
 /** Online results and job state stay in memory; their source URLs are only sent back to Novel. */
 class NovelSourceSearch(private val api: NovelApi, private val waitMillis: Long = 60_000) {
+    private data class Trial(val account: CatalogConnection, val source: String, val revision: Long?,
+        val toc: Boolean, val body: Boolean, val chapter: String?, val request: String)
+    private val activeTrials = linkedMapOf<String, Trial>()
     private val jobs = NovelJobPoller(api)
     private data class ChoiceKey(val connection: CatalogConnection, val filter: NovelSourceFilter, val explore: Boolean)
     private data class ChoicePage(val loaded: Long, val rows: List<String>)
@@ -43,11 +59,15 @@ class NovelSourceSearch(private val api: NovelApi, private val waitMillis: Long 
     }
 
     suspend fun features(connection: CatalogConnection): NovelSourceFeatures {
-        val caps = try { api.json(connection, listOf("integration")).optJSONObject("capabilities") }
+        val caps = try { api.json(connection, listOf("integration")).let {
+            if (it.has("capabilities")) it.novelCapabilities() else null
+        } }
         catch (e: NovelApiException) { if (e.status in setOf(404, 405)) null else throw e }
         return NovelSourceFeatures(caps?.optBoolean("source_search_modes") == true,
             caps?.optBoolean("source_chapter_open") == true, caps?.optBoolean("source_intake_reuse") == true, caps?.optBoolean("source_search_auto_bind") == true,
-            caps?.optBoolean("source_version_prepare") == true, caps?.optBoolean("source_body_preview") == true)
+            caps?.optBoolean("source_version_prepare") == true, caps?.optBoolean("source_body_preview") == true,
+            caps?.optBoolean("source_preview_search_v1") == true, caps?.optBoolean("source_preview_timing_v1") == true,
+            caps?.optBoolean("source_revision_guard_v1") == true)
     }
     suspend fun scope(connection: CatalogConnection, filter: NovelSourceFilter): List<String> {
         return choices(connection, filter).mapNotNull { it.novelId("id") }.distinct().also {
@@ -82,17 +102,96 @@ class NovelSourceSearch(private val api: NovelApi, private val waitMillis: Long 
     }
 
     suspend fun preview(connection: CatalogConnection, row: JSONObject, includeToc: Boolean = false, includeBody: Boolean = false,
-        chapterUrl: String? = null, previousJob: String? = null, onJob: (String?) -> Unit = {}): JSONObject {
+        chapterUrl: String? = null, previousJob: String? = null, features: NovelSourceFeatures = NovelSourceFeatures(),
+        onJob: (String?) -> Unit = {}): JSONObject {
+        val target = Trial(connection, novelResultKey(row), row.candidateRevision(), includeToc || includeBody, includeBody,
+            chapterUrl, if (features.previewTiming) java.util.UUID.randomUUID().toString() else "")
+        val trial = if (previousJob == null || !features.previewTiming) target else {
+            val last = synchronized(activeTrials) { activeTrials[previousJob] }
+            if (last == null || last.copy(request = target.request) != target) {
+                onJob(null)
+                error("试读请求已失效，请重新试读")
+            }
+            last
+        }
         val id = previousJob ?: run {
-            val receipt = api.json(connection, listOf("source-previews"), method = "POST", body = JSONObject()
+            val body = JSONObject()
                 .put("provider_id", row.getString("provider_id")).put("url", row.getString("bookUrl"))
-                .put("include_toc", includeToc || includeBody).put("include_body", includeBody).put("chapter_url", chapterUrl.orEmpty()))
-            receipt.novelId("job_id") ?: return receipt
+                .put("include_toc", trial.toc).put("include_body", includeBody).put("chapter_url", chapterUrl.orEmpty())
+            body.guardSource(row, features)
+            if (features.previewTiming) body.put("request_id", trial.request)
+            val receipt = api.json(connection, listOf("source-previews"), method = "POST", body = body)
+            if (features.revisionGuard || features.previewTiming) {
+                val source = receipt.getJSONObject("source")
+                require(novelResultKey(source) == trial.source && (trial.revision == null ||
+                    source.candidateRevision() == trial.revision)) { "书源已变化，请重新搜索" }
+            }
+            receipt.novelId("job_id") ?: run {
+                require(!trial.toc && !includeBody) { "试读任务未获确认，请重试" }
+                return receipt
+            }
+        }
+        if (features.previewTiming) synchronized(activeTrials) {
+            activeTrials[id] = trial
+            if (activeTrials.size > 64) activeTrials.remove(activeTrials.keys.first())
         }
         onJob(id)
-        return awaitJob(connection, id) { job ->
-            if (job.optString("state") in setOf("succeeded", "failed", "cancelled")) onJob(null)
-        }.getJSONObject("result")
+        val result = try {
+            awaitJob(connection, id) { job ->
+                val partial = job.optJSONObject("result")
+                if (features.previewTiming && partial != null && !partial.isNull("request_id") &&
+                    partial.optString("request_id") != trial.request) {
+                    synchronized(activeTrials) { activeTrials.remove(id) }
+                    onJob(null)
+                    error("试读请求已过期")
+                }
+                if (job.optString("state") in setOf("succeeded", "failed", "cancelled")) {
+                    synchronized(activeTrials) { activeTrials.remove(id) }
+                    onJob(null)
+                }
+            }.getJSONObject("result")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            synchronized(activeTrials) { activeTrials.remove(id) }
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                kotlinx.coroutines.withTimeoutOrNull(1500L) { runCatching { cancel(connection, id) } }
+            }
+            throw e
+        }
+        if (features.previewTiming || features.revisionGuard) {
+            require(novelResultKey(result) == trial.source &&
+                (!features.previewTiming || result.novelId("request_id") == trial.request) &&
+                (trial.revision == null || result.optLong("provider_revision", -1) == trial.revision)) {
+                "试读请求或书源已变化，请重新搜索"
+            }
+        }
+        if (includeBody) require(result.novelId("error") == null && result.novelId("toc_error") == null &&
+            result.novelId("sample_error") == null && result.optJSONObject("sample")?.novelId("text") != null) {
+            "试读正文为空或未完整解析，请重新试读"
+        }
+        return result
+    }
+
+    /** Pick an exact, readable row from this preview. Never substitute a first or same-title chapter. */
+    suspend fun previewChapter(connection: CatalogConnection, row: JSONObject, directory: JSONObject, chapterUrl: String,
+        previousJob: String? = null, features: NovelSourceFeatures = NovelSourceFeatures(), onJob: (String?) -> Unit = {}): JSONObject {
+        fun containsChapter(result: JSONObject): Boolean {
+            val source = result.optJSONObject("source") ?: result
+            if (source.novelId("provider_id")?.let { it != row.novelId("provider_id") } == true ||
+                source.novelId("bookUrl")?.let { it != row.novelId("bookUrl") } == true) return false
+            return novelPreviewChapters(result, "", false).singleOrNull {
+                it.novelId("chapter_url") == chapterUrl
+            }?.let(::novelPreviewUrl) == chapterUrl
+        }
+        require(chapterUrl.isNotBlank() && containsChapter(directory)) { "请从当前预览目录选择可读章节" }
+        val result = preview(connection, row, includeToc = true, includeBody = true,
+            chapterUrl = chapterUrl, previousJob = previousJob, features = features, onJob = onJob)
+        val sample = result.optJSONObject("sample")
+        require(result.novelId("sample_error") == null && result.novelId("toc_error") == null &&
+            result.novelId("error") == null && containsChapter(result) &&
+            sample != null && sample.novelId("chapter_url") == chapterUrl && sample.novelId("text") != null) {
+            "本章试读失败或目录已变化，请重新选择"
+        }
+        return result
     }
 
     suspend fun collect(connection: CatalogConnection, row: JSONObject, workId: String? = null,
@@ -106,11 +205,12 @@ class NovelSourceSearch(private val api: NovelApi, private val waitMillis: Long 
                 .also { requireNovelWork(api, connection, workId, it.getString("work_id")) }
         }
         val body = JSONObject().put("provider_id", row.getString("provider_id")).put("url", row.getString("bookUrl"))
-            .put("title", row.getString("name").take(512)).put("author", row.optString("author").take(256)).put("intro", row.optString("intro").take(2000))
+            .put("title", row.getString("name").take(512)).put("author", novelSourceAuthor(row).orEmpty().take(256)).put("intro", row.optString("intro").take(2000))
         row.optJSONObject("popularity")?.let { body.put("popularity", it) }
         workId?.let { body.put("work_id", it) }
         if (createNew) body.put("create_new", true)
         if (features.versionPrepare) body.put("reuse_version", true)
+        body.guardSource(row, features)
         // Collection is idempotent. Keep the receipt even if a subsequent TOC job fails.
         return api.json(connection, listOf("source-results", "collect"), method = "POST", body = body).also {
             require(it.novelId("work_id") != null) { "收录结果与作品身份不一致" }
@@ -150,7 +250,7 @@ class NovelSourceSearch(private val api: NovelApi, private val waitMillis: Long 
 data class NovelSearchOptions(
     val precise: Boolean = false, val groups: List<String> = emptyList(), val providerIds: List<String>? = null,
     val excludeIds: List<String> = emptyList(), val page: Int = 1,
-    val mode: String? = null, val limit: Int = 12, val workId: String? = null,
+    val mode: String? = null, val limit: Int = 12, val workId: String? = null, val previewOnly: Boolean = false,
 ) {
     fun body(keyword: String): JSONObject {
         require(mode == null || mode in setOf("batch", "auto", "all")) { "搜索模式无效" }
@@ -158,7 +258,8 @@ data class NovelSearchOptions(
         return JSONObject().put("q", keyword).put("precise", precise).put("group_ids", JSONArray(groups))
             .put("exclude_ids", JSONArray(excludeIds)).put("page", page).put("limit", limit).also {
                 mode?.let { mode -> it.put("mode", mode) }
-                workId?.takeIf(String::isNotBlank)?.let { work -> it.put("work_id", work) }
+                if (previewOnly) it.put("preview_only", true)
+                else workId?.takeIf(String::isNotBlank)?.let { work -> it.put("work_id", work) }
                 providerIds?.let { ids -> it.put("provider_ids", JSONArray(ids)) }
             }
     }

@@ -146,6 +146,119 @@ class NovelReadingCacheTest {
 
     private fun visit() = JSONObject("""{"work_id":"work","version_id":"v1","chapter_id":"c2","last":1797000001.125}""")
 
+    private fun localLocator() = JSONObject().put("href", "chapters/c1.xhtml")
+        .put("locations", JSONObject().put("progression", .5))
+        .put("native_text", JSONObject().put("schema", 1).put("chapter_id", "c1").put("version_id", "v1")
+            .put("offset", 4).put("text_hash", LibraryRepository.digest("第2章\n正文1。")))
+
+    @Test fun localReferencesStayReadOnlyUntilOneExplicitContinue() = runBlocking {
+        Service().use { service ->
+            val repo = repository(service)
+            val library = LibraryRepository(RuntimeEnvironment.getApplication())
+            val scope = novelScope(service.c)
+            val stateId = NovelRepository.stateId(scope, "work")
+            val item = repo.cache.window(service.c, "work", "v1", 1, 1).asset
+            service.requests.clear()
+            val locator = localLocator()
+            val preview = repo.revisitCached(scope, "work", "v1", item.id, locator.toString())
+            assertNull(repo.dao.state(stateId))
+            assertNull(library.dao.progress(item.id))
+            assertNull(library.dao.progressSession(item.id))
+            assertTrue(service.requests.isEmpty())
+            val wrongText = localLocator().also { it.getJSONObject("native_text").put("text_hash", "0".repeat(64)) }
+            assertTrue(runCatching { repo.continueRevisit(preview, wrongText) }.isFailure)
+            assertNull(repo.dao.state(stateId))
+            repo.continueRevisit(preview, locator)
+            assertTrue(runCatching { repo.continueRevisit(preview, locator) }.isFailure)
+            val committed = requireNotNull(repo.dao.state(stateId))
+            assertEquals(1L, committed.localSequence)
+            assertEquals(0L, committed.revision)
+            assertEquals("c1", JSONObject(committed.localPosition).getString("chapter_id"))
+            assertEquals(locator.toString(), library.dao.progress(item.id)?.locatorJson)
+            assertTrue(service.requests.isEmpty())
+        }
+    }
+
+    @Test fun localReferenceRejectsStaleAccountPackageAndProgressWithoutFetchingOrWriting() = runBlocking {
+        Service().use { service ->
+            val repo = repository(service)
+            val library = LibraryRepository(RuntimeEnvironment.getApplication())
+            val scope = novelScope(service.c)
+            val stateId = NovelRepository.stateId(scope, "work")
+            val original = repo.prepare(service.c, "work", "v1", "c5")
+            val item = repo.cache.window(service.c, "work", "v1", 1, 1).asset
+            val prior = requireNotNull(repo.dao.state(stateId))
+            val saved = library.dao.progress(original.asset.id)
+            service.requests.clear()
+            val locator = localLocator()
+            val preview = repo.revisitCached(scope, "work", "v1", item.id, locator.toString())
+            for ((account, work, version) in listOf(Triple("other", "work", "v1"),
+                Triple(scope, "other", "v1"), Triple(scope, "work", "other"))) {
+                assertTrue(runCatching { repo.revisitCached(account, work, version, item.id, locator.toString()) }.isFailure)
+            }
+            assertEquals(prior, repo.dao.state(stateId))
+            val newer = prior.copy(revision = prior.revision + 1)
+            repo.dao.putState(newer)
+            assertTrue(runCatching { repo.continueRevisit(preview, locator) }.isFailure)
+            val current = repo.revisitCached(scope, "work", "v1", item.id, locator.toString())
+            library.localFile(item).writeText("damaged")
+            assertTrue(runCatching { repo.continueRevisit(current, locator) }.isFailure)
+            assertTrue(runCatching { repo.revisitCached(scope, "work", "v1", item.id, locator.toString()) }.isFailure)
+            assertEquals(newer, repo.dao.state(stateId))
+            assertEquals(saved, library.dao.progress(original.asset.id))
+            assertNull(library.dao.progress(item.id))
+            assertTrue(service.requests.isEmpty())
+        }
+    }
+
+    @Test fun onlyConfirmedHandoffRevokesTheOldWindowWriterAndAStaleCallbackCannotOverwriteIt() = runBlocking {
+        Service().use { service ->
+            val repo = repository(service)
+            val library = LibraryRepository(RuntimeEnvironment.getApplication())
+            val scope = novelScope(service.c)
+            val original = repo.prepare(service.c, "work", "v1", "c5")
+            val oldSession = ProgressWriter.begin(library, original.asset)
+            val item = repo.cache.window(service.c, "work", "v1", 1, 1).asset
+            val target = repo.revisitCached(scope, "work", "v1", item.id, localLocator().toString())
+            val id = NovelRepository.stateId(scope, "work")
+            val before = requireNotNull(repo.dao.state(id))
+            assertNotNull(library.dao.progressSession(original.asset.id))
+            repo.continueRevisit(target, localLocator())
+            assertNull(library.dao.progressSession(original.asset.id))
+            ProgressWriter.begin(library, item)
+            ProgressWriter.save(library, oldSession, "text", JSONObject(requireNotNull(original.locator)), .9)
+            ProgressWriter.flush()
+            val current = requireNotNull(repo.dao.state(id))
+            assertEquals(before.localSequence + 1, current.localSequence)
+            assertEquals("c1", JSONObject(current.localPosition).getString("chapter_id"))
+        }
+    }
+
+    @Test fun comparingBothSidesOfAConflictOnlyUsesVerifiedCachedPositions() = runBlocking {
+        Service().use { service ->
+            val repo = repository(service)
+            val scope = novelScope(service.c)
+            val item = repo.cache.window(service.c, "work", "v1", 1, 2).asset
+            val cloud = remote(2, 8)
+            val state = NovelReadingStateEntity(NovelRepository.stateId(scope, "work"), scope, "work", "device",
+                localPosition = remote(1, 7).toString(), localSequence = 3,
+                conflictJson = JSONObject().put("current", cloud).put("code", "progress_conflict").toString(),
+                requestJson = """{"mutation_id":"frozen"}""")
+            repo.dao.putState(state)
+            service.requests.clear()
+            val local = requireNotNull(repo.compareCached(scope, "work", JSONObject(state.localPosition)))
+            val other = requireNotNull(repo.compareCached(scope, "work", cloud))
+            assertEquals("c1", local.chapterId)
+            assertEquals("c2", other.chapterId)
+            assertNull(repo.compareCached(scope, "work", remote(4, 9)))
+            assertNull(repo.compareCached("other", "work", cloud))
+            assertTrue(runCatching { repo.continueRevisit(other, JSONObject(other.prepared.locator!!)) }.isFailure)
+            assertEquals(state, repo.dao.state(state.id))
+            assertNull(LibraryRepository(RuntimeEnvironment.getApplication()).dao.progress(item.id))
+            assertTrue(service.requests.isEmpty())
+        }
+    }
+
     @Test fun calendarRevisitDoesNotSeedProgressAndOnlyExplicitResumeUsesCurrentRevision() = runBlocking {
         Service().use { service ->
             service.remotePosition = remote(5, 12)
@@ -569,6 +682,56 @@ class NovelReadingCacheTest {
             assertEquals("completed", retry.state)
             assertTrue(service.requests.isEmpty())
             assertNull(repo.dao.state(NovelRepository.stateId(task.scope, task.workId)))
+        }
+    }
+
+    @Test fun batchRechecksTheMiddleChapterAndForegroundReusesItsInstalledWindow() = runBlocking {
+        Service(total = 5).use { service ->
+            val repository = repository(service)
+            val scope = novelScope(service.c)
+            val task = NovelDownloadTask(scope, "work", "v1", "书名")
+            var first = true
+            val result = downloadNovelContents(repository, service.c, task) {
+                if (first) {
+                    first = false
+                    // Install after the download planned its five-row batch but before acquisition.
+                    repository.cache.window(service.c, "work", "v1", 2, 1, "c2")
+                }
+            }
+            assertEquals(5, result.completed)
+            assertEquals(listOf(2 to 1, 0 to 2, 3 to 2), service.packages.toList())
+            service.requests.clear()
+            val single = repository.cache.window(service.c, "work", "v1", 3, 1, "c3")
+            assertEquals(listOf("c3", "c4"), single.mapping.chapters.map { it.getString("id") })
+            assertTrue(service.requests.isEmpty())
+            assertNull(repository.dao.state(NovelRepository.stateId(scope, "work")))
+        }
+    }
+
+    @Test fun cancellingOneChapterWaiterCannotCancelItsBatchOrBlockAnotherAccount() = runBlocking {
+        Service().use { service ->
+            val gate = NovelChapterGate()
+            val release = CompletableDeferred<Unit>()
+            val work = launch(start = CoroutineStart.UNDISPATCHED) {
+                gate.run(service.c, "work", "v1", listOf("c1", "c2")) { release.await() }
+            }
+            val abandoned = launch(start = CoroutineStart.UNDISPATCHED) {
+                gate.run(service.c, "work", "v1", listOf("c1")) { fail("cancelled waiter resumed") }
+            }
+            val survivor = async(start = CoroutineStart.UNDISPATCHED) {
+                gate.run(service.c, "work", "v1", listOf("c2", "c3")) { "ready" }
+            }
+            try {
+                abandoned.cancelAndJoin()
+                assertTrue(work.isActive)
+                assertFalse(survivor.isCompleted)
+                withTimeout(2_000) {
+                    gate.run(service.c.copy(id = "other"), "work", "v1", listOf("c1")) { }
+                    gate.run(service.c, "work", "v2", listOf("c1")) { }
+                    gate.run(service.c, "other", "v1", listOf("c1")) { }
+                }
+            } finally { release.complete(Unit) }
+            withTimeout(2_000) { work.join(); assertEquals("ready", survivor.await()) }
         }
     }
 

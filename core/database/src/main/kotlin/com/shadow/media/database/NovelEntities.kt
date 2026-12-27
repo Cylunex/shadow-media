@@ -48,7 +48,17 @@ data class NovelReadingStateEntity(
         requestJson = "", requestSequence = 0, conflictJson = "", message = "")
 }
 
+data class NovelSearchWindow(val assetId: String, val packageRevision: String, val revision: String)
+
 @Dao interface NovelDao {
+    @Query("""SELECT p.assetId, p.packageRevision, a.revision FROM novel_publications p
+        JOIN library_assets a ON a.id = p.assetId AND a.providerId = p.scope
+        WHERE p.scope = :scope AND p.workId = :work AND p.versionId = :version ORDER BY p.assetId""")
+    fun searchWindows(scope: String, work: String, version: String): Flow<List<NovelSearchWindow>>
+    @Query("""SELECT p.assetId, p.packageRevision, a.revision FROM novel_publications p
+        JOIN library_assets a ON a.id = p.assetId AND a.providerId = p.scope
+        WHERE p.scope = :scope ORDER BY p.assetId""")
+    fun shelfSearchWindows(scope: String): Flow<List<NovelSearchWindow>>
     @Query("SELECT * FROM novel_publications WHERE assetId = :id") suspend fun publication(id: String): NovelPublicationEntity?
     @Query("SELECT * FROM novel_publications WHERE scope = :scope AND workId = :work AND versionId = :version LIMIT 1")
     suspend fun publication(scope: String, work: String, version: String): NovelPublicationEntity?

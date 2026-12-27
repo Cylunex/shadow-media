@@ -9,6 +9,8 @@ import com.shadow.media.database.LibraryAssetEntity
 import com.shadow.media.database.NovelPublicationEntity
 import com.shadow.media.library.*
 
+internal class NativeChapterTooLong : IllegalArgumentException("此章节超过 512,000 个 UTF-16 单元，请先在 Novel 中拆分章节")
+
 internal data class NativeChapterRef(val id: String, val title: String, val ordinal: Int, val href: String, val readable: Boolean = true, val rowOffset: Int = ordinal)
 
 internal data class NativeTextChapter(
@@ -22,19 +24,23 @@ internal data class NativeTextChapter(
     val originalText: String? = null,
     val rulesWarning: String = "",
     val projection: ChineseProjection? = null,
+    val rulesRevision: Int = 0,
 ) {
     private val canonicalText = projection?.original ?: text
     val textHash = LibraryRepository.digest(canonicalText)
+    val sentences by lazy { SpeechSentences(text) }
     val layoutHash = if (projection == null) textHash else LibraryRepository.digest(text)
     fun canonicalOffset(offset: Int, end: Boolean = false): Int =
         projection?.canonical(offset, end) ?: safeTextOffset(text, offset)
-    fun locator(offset: Int): JSONObject {
-        val safe = canonicalOffset(offset)
+    fun locator(offset: Int): JSONObject = canonicalLocator(canonicalOffset(offset))
+    fun canonicalLocator(offset: Int, endExclusive: Int = canonicalText.length): JSONObject {
+        val safe = safeTextOffset(canonicalText, offset)
+        val end = safeTextOffset(canonicalText, minOf(safe + 80, endExclusive.coerceAtLeast(safe)))
         return JSONObject().put("href", ref.href).put("type", "application/xhtml+xml").put("title", ref.title)
             .put("locations", JSONObject().put("progression", safe.toDouble() / canonicalText.length.coerceAtLeast(1)))
             .put("native_text", JSONObject().put("schema", 1).put("chapter_id", ref.id).put("version_id", version)
-                .put("text_hash", textHash).put("offset", safe))
-            .put("text", JSONObject().put("after", canonicalText.substring(safe, safeTextOffset(canonicalText, safe + 80))))
+                .put("text_hash", textHash).put("offset", safe).put("rules_revision", rulesRevision))
+            .put("text", JSONObject().put("after", canonicalText.substring(safe, end)))
     }
     fun restore(locator: JSONObject?): Int {
         if (locator == null) return 0
@@ -69,33 +75,37 @@ internal fun safeTextOffset(text: String, offset: Int): Int {
 
 /** TXT is decoded directly; Novel's immutable EPUB window is only a transport/cache container. */
 internal class NativeTextSource(private val library: LibraryRepository, private val novel: NovelRepository) {
+    fun searchWindows(pub: NovelPublicationEntity) = novel.dao.searchWindows(pub.scope, pub.workId, pub.versionId)
+
     // Immutable transport windows can be reused without repeatedly opening ZIP/XML on chapter jumps.
     private val parsed = android.util.LruCache<String, NativeTextChapter>(4)
-    private var localAsset: String? = null
-    private var localChapters = emptyList<NativeTextChapter>()
+    private data class LocalBook(val id: String, val revision: String, val encoding: String, val chapters: List<NativeTextChapter>)
+    @Volatile private var localBook: LocalBook? = null
     suspend fun local(asset: LibraryAssetEntity): List<NativeTextChapter> = withContext(Dispatchers.IO) {
-        if (localAsset != asset.id) {
-            val file = library.localFile(asset)
-            require(file.length() <= 32L * 1024 * 1024) { "TXT 大于 32 MiB，请拆分后导入" }
-            val text = TextPublication.decode(file.readBytes(), library.textEncoding(asset.id).takeUnless { it == "自动" })
-            localChapters = parseTxt(text, asset.revision)
-            localAsset = asset.id
-        }
-        localChapters
+        val encoding = library.textEncoding(asset.id)
+        localBook?.takeIf { it.id == asset.id && it.revision == asset.revision && it.encoding == encoding }
+            ?.let { return@withContext it.chapters }
+        val file = library.localFile(asset)
+        require(file.length() <= 32L * 1024 * 1024) { "TXT 大于 32 MiB，请拆分后导入" }
+        val text = TextPublication.decode(file.readBytes(), encoding.takeUnless { it == "自动" })
+        val chapters = parseTxt(text, asset.revision)
+        ensureActive()
+        localBook = LocalBook(asset.id, asset.revision, encoding, chapters)
+        chapters
     }
-    fun invalidate() { localAsset = null; localChapters = emptyList(); parsed.evictAll() }
+    fun invalidate() { localBook = null; parsed.evictAll() }
     private suspend fun purify(chapter: NativeTextChapter, scope: String?): NativeTextChapter {
         val settings = novel.textRules(scope)
         val result = NovelTextRules.apply(chapter.text, settings)
         // Keep paragraph joining identical to the Web character anchors.
         val body = result.text.lineSequence().filter { it.isNotBlank() }.joinToString("\n")
-        return chapter.copy(text = body, originalText = chapter.text, rulesWarning = result.warning)
+        return chapter.copy(text = body, originalText = chapter.text, rulesWarning = result.warning,
+            rulesRevision = settings.optInt("revision"))
     }
     suspend fun searchEntries(asset: LibraryAssetEntity, publication: NovelPublicationEntity?): List<NativeSearchEntry> = withContext(Dispatchers.IO) {
         if (publication == null) return@withContext local(asset).map { content -> NativeSearchEntry(asset.id, content.ref) { purify(content, null) } }
         // Snapshot package metadata once. Overlapping windows must not duplicate search hits.
-        novel.dao.publications(publication.scope)
-            .filter { it.workId == publication.workId && it.versionId == publication.versionId }
+        novel.dao.windows(publication.scope, publication.workId, publication.versionId)
             .flatMap { pub ->
                 ensureActive()
                 val item = library.dao.asset(pub.assetId)
@@ -125,7 +135,7 @@ internal class NativeTextSource(private val library: LibraryRepository, private 
         val paragraphs = xml.getElementsByTagNameNS("*", "p")
         val body = (0 until paragraphs.length).joinToString("\n") { paragraphs.item(it).textContent }
         require(body.isNotBlank()) { "此章节没有可读正文" }
-        require(body.length <= 512_000) { "此章节超过 50 万字，请先在 Novel 中拆分章节" }
+        if (body.length > 512_000) throw NativeChapterTooLong()
         val raw = NativeTextChapter(NativeChapterRef(ref.getString("id"), ref.getString("title"), ref.getInt("ordinal"), ref.getString("href"), rowOffset = ref.novelRowOffset()),
             body, publication.versionId, mapping.json.getInt("total")).also { parsed.put(cacheKey, it) }
         purify(raw, publication.scope)

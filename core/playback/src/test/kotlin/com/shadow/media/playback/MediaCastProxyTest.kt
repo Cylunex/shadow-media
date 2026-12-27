@@ -1,8 +1,15 @@
 package com.shadow.media.playback
 
 import java.net.InetAddress
+import java.net.ProtocolException
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -20,6 +27,218 @@ class MediaCastProxyTest {
     private val context: android.content.Context get() = RuntimeEnvironment.getApplication()
     private val loopback = InetAddress.getByName("127.0.0.1")
     private val client = OkHttpClient()
+    private val prefix = ByteArray(64 * 1024) { it.toByte() }
+
+    private fun ServerSocket.movie(id: String) =
+        ExternalMediaEntry(id, "source", "movie", "http://127.0.0.1:$localPort/$id.mp4")
+
+    // Keep the upstream socket open after the prefix. The proxy must enforce its own deadline.
+    private fun ServerSocket.withPartialRange(
+        proxy: MediaCastProxy,
+        length: Int = 1024 * 1024,
+        check: (Socket, Response) -> Unit,
+    ) {
+        soTimeout = 5_000
+        val request = Request.Builder().url(proxy.url).header("Range", "bytes=0-${length - 1}").build()
+        val pending = CompletableFuture.supplyAsync { client.newCall(request).execute() }
+        accept().use { origin ->
+            origin.soTimeout = 5_000
+            val reader = origin.getInputStream().bufferedReader(Charsets.US_ASCII)
+            while (reader.readLine()?.isNotEmpty() == true) { /* consume request headers */ }
+            origin.getOutputStream().apply {
+                write(("HTTP/1.1 206 Partial Content\r\nContent-Length: $length\r\n" +
+                    "Content-Range: bytes 0-${length - 1}/1048576\r\nContent-Type: video/mp4\r\n\r\n")
+                    .toByteArray(Charsets.US_ASCII))
+                write(prefix)
+                flush()
+            }
+            pending.get(5, TimeUnit.SECONDS).use { response ->
+                assertEquals(206, response.code)
+                assertEquals("bytes 0-${length - 1}/1048576", response.header("Content-Range"))
+                assertEquals(length.toLong(), response.body.contentLength())
+                assertArrayEquals(prefix, response.body.source().readByteArray(prefix.size.toLong()))
+                check(origin, response)
+            }
+        }
+    }
+
+    @Test fun silentRangeTruncatesTheResponseAndFreesTheFourthSlot() {
+        ServerSocket(0, 4, loopback).use { upstream ->
+            MediaCastProxy(context, upstream.movie("stall"), loopback, loopback, null, readTimeoutMs = 750).use { proxy ->
+                upstream.withPartialRange(proxy) { origin, response ->
+                    assertEquals(-1, origin.getInputStream().read())
+                    assertThrows(ProtocolException::class.java) { response.body.source().readByte() }
+                }
+                // Hold three requests in the header reader until the fourth range has finished.
+                val waiting = List(3) { Socket(loopback, proxy.url.toHttpUrl().port).apply { soTimeout = 5_000 } }
+                try {
+                    upstream.withPartialRange(proxy, prefix.size) { _, response ->
+                        assertTrue(response.body.source().exhausted())
+                    }
+                    waiting.forEach { socket ->
+                        socket.getOutputStream().write("GET /unknown HTTP/1.1\r\n\r\n".toByteArray())
+                        assertTrue(socket.getInputStream().bufferedReader().readLine().startsWith("HTTP/1.1 404"))
+                    }
+                } finally {
+                    waiting.forEach { it.close() }
+                }
+            }
+        }
+    }
+
+    @Test fun switchingSourceCancelsAnOpenBodyWithoutInterruptingTheNewProxy() {
+        ServerSocket(0, 4, loopback).use { upstream ->
+            MediaCastProxy(context, upstream.movie("old"), loopback, loopback, null).use { old ->
+                upstream.withPartialRange(old) { first, previous ->
+                    MediaCastProxy(context, upstream.movie("new"), loopback, loopback, null).use { next ->
+                        upstream.withPartialRange(next, prefix.size + 1) { second, current ->
+                            old.close()
+                            assertEquals(-1, first.getInputStream().read())
+                            assertThrows(ProtocolException::class.java) { previous.body.source().readByte() }
+                            second.getOutputStream().write(42)
+                            assertArrayEquals(byteArrayOf(42), current.body.source().readByteArray())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun prematureCloseFailsMidBodyWhileContinuousSmallReadsSurviveTheIdleTimeout() {
+        ServerSocket(0, 4, loopback).use { upstream ->
+            MediaCastProxy(context, upstream.movie("slow"), loopback, loopback, null, readTimeoutMs = 750).use { proxy ->
+                upstream.withPartialRange(proxy) { origin, response ->
+                    origin.shutdownOutput()
+                    assertThrows(ProtocolException::class.java) { response.body.source().readByte() }
+                }
+                upstream.withPartialRange(proxy, prefix.size + 5) { origin, response ->
+                    repeat(5) { n ->
+                        Thread.sleep(180)
+                        origin.getOutputStream().write(n)
+                        assertEquals(n.toByte(), response.body.source().readByte())
+                    }
+                    assertTrue(response.body.source().exhausted())
+                }
+            }
+        }
+    }
+
+    private fun range(proxy: MediaCastProxy, bytes: String? = null, head: Boolean = false): Response {
+        val request = Request.Builder().url(proxy.url)
+        if (bytes != null) request.header("Range", "bytes=$bytes")
+        if (head) request.head()
+        return client.newCall(request.build()).execute()
+    }
+
+    @Test fun boundedRangesUseExactBytesForBoth206AndAnUpstreamIgnoringRange() {
+        MockWebServer().use { upstream ->
+            val body = ByteArray(5_640) { (it % 251).toByte() }
+            fun full() = MockResponse().setBody(okio.Buffer().write(body))
+            upstream.enqueue(full())
+            upstream.enqueue(MockResponse().setResponseCode(206).setHeader("Content-Range", "bytes 1880-3759/5640")
+                .setBody(okio.Buffer().write(body, 1880, 1880)))
+            upstream.enqueue(full())
+            upstream.enqueue(full())
+            upstream.enqueue(full())
+            upstream.enqueue(full())
+            val entry = ExternalMediaEntry("id", "source", "movie", upstream.url("/slice.ts").toString())
+            MediaCastProxy(context, entry, loopback, loopback, null).use { proxy ->
+                for (start in listOf(0, 1880, 1880)) {
+                    val requested = "$start-${start + 1879}"
+                    range(proxy, requested).use {
+                        assertEquals(206, it.code)
+                        assertEquals("bytes $requested/5640", it.header("Content-Range"))
+                        assertArrayEquals(body.copyOfRange(start, start + 1880), it.body.bytes())
+                    }
+                    assertEquals("bytes=$requested", upstream.takeRequest().getHeader("Range"))
+                }
+                range(proxy).use { assertArrayEquals(body, it.body.bytes()) }
+                range(proxy, "5636-6000", head = true).use {
+                    assertEquals(206, it.code)
+                    assertEquals("bytes 5636-5639/5640", it.header("Content-Range"))
+                    assertEquals("4", it.header("Content-Length"))
+                    assertTrue(it.body.source().exhausted())
+                }
+                range(proxy, "5636-6000").use { assertArrayEquals(body.takeLast(4).toByteArray(), it.body.bytes()) }
+            }
+        }
+    }
+
+    @Test fun missingShiftedOrShortContentRangeFailsAndOutOfBoundsIs416() {
+        MockWebServer().use { upstream ->
+            for (contentRange in listOf(null, "bytes 2-5/12", "bytes 4-6/12", "bytes 4-7/12")) {
+                val response = MockResponse().setResponseCode(206).setBody(if (contentRange == "bytes 4-7/12") "456" else "4567")
+                if (contentRange != null) response.setHeader("Content-Range", contentRange)
+                upstream.enqueue(response)
+            }
+            repeat(2) { upstream.enqueue(MockResponse().setResponseCode(416).setHeader("Content-Range", "bytes */12")) }
+            val entry = ExternalMediaEntry("id", "source", "movie", upstream.url("/wrong.mp4").toString())
+            MediaCastProxy(context, entry, loopback, loopback, null).use { proxy ->
+                repeat(4) { range(proxy, "4-7").use { assertEquals(502, it.code) } }
+                for (outside in listOf("12-", "13-14")) range(proxy, outside).use { assertEquals(416, it.code) }
+            }
+        }
+        val file = java.io.File(context.cacheDir, "edge.mp4").apply { writeText("1234") }
+        val entry = ExternalMediaEntry("id", "local", "movie", file.toURI().toString())
+        MediaCastProxy(context, entry, loopback, loopback, null).use { proxy ->
+            for (outside in listOf("4-", "5-7")) range(proxy, outside).use { assertEquals(416, it.code) }
+        }
+    }
+
+    @Test fun redirectedMasterKeepsExtensionlessPlaylistsOpaqueAndFailuresLocalToTheirResource() {
+        MockWebServer().use { origin -> MockWebServer().use { cdn ->
+            val master = """#EXTM3U
+                |#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="中文",DEFAULT=YES,URI="zh?key=private"
+                |#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",URI="en"
+                |#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="Optional",URI="sub"
+                |#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="mux",NAME="Embedded"
+                |#EXT-X-STREAM-INF:BANDWIDTH=350000,AUDIO="a",SUBTITLES="s"
+                |video
+                |#EXT-X-STREAM-INF:BANDWIDTH=250000,AUDIO="mux"
+                |fallback""".trimMargin()
+            cdn.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val body = when (request.requestUrl?.encodedPath) {
+                        "/live/master" -> master
+                        "/live/en" -> "#EXTM3U\n#EXT-X-ENDLIST"
+                        "/live/video" -> "#EXTM3U\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:1,\npart"
+                        "/live/fallback" -> "#EXTM3U\n#EXTINF:1,\nmuxed?key=private"
+                        "/live/muxed" -> "muxed bytes"
+                        else -> return MockResponse().setResponseCode(404)
+                    }
+                    return MockResponse().setHeader("Content-Type", "application/octet-stream").setBody(body)
+                }
+            }
+            cdn.start()
+            origin.enqueue(MockResponse().setResponseCode(302).setHeader("Location", cdn.url("/live/master")))
+            val entry = ExternalMediaEntry("id", "source", "live", origin.url("/stream").toString(),
+                requestHeaders = mapOf("Authorization" to "Bearer private", "Cookie" to "private"),
+                mimeType = "application/vnd.apple.mpegurl")
+            fun read(url: String, expected: Int = 200): String =
+                client.newCall(Request.Builder().url(url).build()).execute().use {
+                    assertEquals(expected, it.code)
+                    it.body.string().also { body -> assertFalse(body.contains("private")) }
+                }
+            fun refs(text: String) = Regex("URI=\"([^\"]+)\"").findAll(text).map { it.groupValues[1] }.toList()
+            MediaCastProxy(context, entry, loopback, loopback, null).use { proxy ->
+                val root = read(proxy.url)
+                val (zh, en, sub) = refs(root)
+                val (video, embedded) = root.lines().filter { it.startsWith("http:") }
+                read(zh, 404)
+                read(en, 502)
+                read(sub, 404)
+                read(refs(read(video)).single(), 404)
+                assertEquals("muxed bytes", read(read(embedded).lines().last()))
+            }
+            assertEquals("Bearer private", origin.takeRequest().getHeader("Authorization"))
+            repeat(cdn.requestCount) {
+                val request = cdn.takeRequest()
+                assertNull(request.getHeader("Authorization"))
+                assertNull(request.getHeader("Cookie"))
+            }
+        } }
+    }
+
     @Test fun explicitHlsOnlyOverridesGenericMimeAtTheRoot() {
         MockWebServer().use { upstream ->
             val generic = "application/octet-stream"

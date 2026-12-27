@@ -54,6 +54,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.w3c.dom.Element
 import com.shadow.media.model.ExternalSubtitle
+import com.shadow.media.model.companionSubtitle
 import com.shadow.media.model.MediaDetail
 import com.shadow.media.model.MediaKey
 import com.shadow.media.model.NetworkStorageConnection
@@ -69,7 +70,6 @@ import com.shadow.media.model.UnifiedMediaItem
 import com.shadow.media.model.UnifiedMediaPage
 import com.shadow.media.model.UnifiedPlaybackRequest
 import com.shadow.media.model.isCompanionSubtitle
-import com.shadow.media.model.subtitleMimeType
 import com.shadow.media.provider.MediaProvider
 import com.shadow.media.provider.ProviderBrowseRequest
 import com.shadow.media.provider.ProviderSearchRequest
@@ -800,10 +800,8 @@ internal class NetworkStorageMediaProvider(
         return siblings.asSequence().filter { !it.isDirectory && isCompanionSubtitle(file.name, it.name) }
             .take(16).toList().mapNotNull { sidecar ->
                 val resolved = optionalStorageRequest { backend.resolve(sidecar) } ?: return@mapNotNull null
-                ExternalSubtitle(
-                    resolved.url, requireNotNull(subtitleMimeType(sidecar.name)), sidecar.name,
-                    resolved.headers, resolved.credentialOrigin,
-                )
+                companionSubtitle(file.name, sidecar.name, resolved.url)?.copy(
+                    requestHeaders = resolved.headers, credentialOrigin = resolved.credentialOrigin)
             }
     }
 

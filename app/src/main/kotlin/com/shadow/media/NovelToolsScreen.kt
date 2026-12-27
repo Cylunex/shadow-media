@@ -68,6 +68,7 @@ internal data class NovelExport(val name: String, val path: List<String>, val bo
             "sources" -> NovelSourceManager(repository, connection, { exportFile(it) }, { importFile(listOf("providers", "import")) })
             "groups" -> NovelSourceGroups(repository, connection)
             "notes" -> NovelNotesLibrary(repository, novelScope(connection))
+            "inspection" -> key(connection) { NovelInspection(repository, connection) }
             "shelf_groups" -> NovelShelfGroupManager(repository, connection, {})
             "rules" -> NovelTextRulesPanel(repository, novelScope(connection), onSaved = { task.message = "全局替换已保存，重新打开正文后应用" })
             "books" -> NovelBulkBooks(repository, connection, onWork)
@@ -75,6 +76,9 @@ internal data class NovelExport(val name: String, val path: List<String>, val bo
             "search" -> NovelSearchSettings(repository, connection, onDismiss = { page = "" }, onSearch = { page = ""; onSearch(it) })
             else -> LazyColumn(Modifier.fillMaxSize().imePadding(), contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 if (page.isEmpty()) {
+                    if (!LibraryResources.offlineOnly) item {
+                        TextButton(onClick = { page = "inspection" }) { Text("书库核对、书源状态与未匹配资料") }
+                    }
                     item {
                         Text("书库工具", style = MaterialTheme.typography.headlineSmall)
                         summary?.let { Text("作品 ${it.optInt("works")} · 书架 ${it.optInt("on_shelf")} · 有阅读记录 ${it.optInt("read_works")}\n追更 ${it.optInt("following")} · 笔记 ${it.optInt("notes")}") }

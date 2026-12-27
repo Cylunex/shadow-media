@@ -2,6 +2,7 @@ package com.shadow.media.playback
 
 import android.content.Context
 import androidx.media3.common.*
+import com.shadow.media.model.ExternalSubtitle
 import java.lang.reflect.Proxy
 import org.junit.*
 import org.junit.Assert.*
@@ -77,12 +78,114 @@ class VideoPreferencesTest {
         store.restoreTracks("movie-two", other.player)
         assertFalse(other.parameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
     }
+    private fun supported(group: TrackGroup) = Tracks.Group(
+        group, false, IntArray(group.length) { C.FORMAT_HANDLED }, BooleanArray(group.length),
+    )
+
+    @Test fun manualOffAndAutoSurviveRetriesWithoutLosingLanguageOrAudio() {
+        val store = VideoPreferenceStore(context)
+        store.update { it.copy(subtitleLanguage = "zh") }
+        val audio = Format.Builder().setSampleMimeType("audio/aac").setLanguage("en").build()
+        val text = Format.Builder().setSampleMimeType("text/vtt").setLanguage("ja").build()
+        val speech = TrackGroup("audio", audio)
+        val captions = TrackGroup("text", text)
+        val fake = TrackPlayer(listOf(supported(speech), supported(captions)))
+        store.applyLanguages(fake.player)
+        store.saveTrack("one", C.TRACK_TYPE_TEXT, text)
+        store.saveTrack("one", C.TRACK_TYPE_AUDIO, audio)
+        store.restoreTracks("one", fake.player)
+        assertEquals(SubtitleMode.MANUAL, store.subtitleMode("one"))
+        assertTrue(fake.parameters.overrides.containsKey(captions))
+        fake.tracks = Tracks(listOf(supported(speech)))
+        store.restoreTracks("one", fake.player)
+        assertFalse(fake.parameters.overrides.containsKey(captions))
+        assertEquals(SubtitleMode.MANUAL, store.subtitleMode("one"))
+        val replacement = TrackGroup("new-text", text.buildUpon().setId("replacement").build())
+        fake.tracks = Tracks(listOf(supported(speech), supported(replacement)))
+        store.restoreTracks("one", fake.player)
+        assertTrue(fake.parameters.overrides.containsKey(replacement))
+        store.saveTrack("one", C.TRACK_TYPE_TEXT, null)
+        store.applyLanguages(fake.player)
+        VideoPreferenceStore(context).restoreTracks("one", fake.player)
+        assertEquals(SubtitleMode.OFF, store.subtitleMode("one"))
+        assertTrue(C.TRACK_TYPE_TEXT in fake.parameters.disabledTrackTypes)
+        assertFalse(fake.parameters.overrides.containsKey(replacement))
+        store.useAutomaticSubtitles("one", fake.player)
+        VideoPreferenceStore(context).restoreTracks("one", fake.player)
+        assertEquals(SubtitleMode.AUTO, store.subtitleMode("one"))
+        assertFalse(C.TRACK_TYPE_TEXT in fake.parameters.disabledTrackTypes)
+        assertEquals(setOf(speech), fake.parameters.overrides.keys)
+        assertEquals(listOf("zh"), fake.parameters.preferredTextLanguages)
+    }
+
+    @Test fun forcedAndDefaultTracksOfOneLanguageCanBeReorderedOrDisabled() {
+        val store = VideoPreferenceStore(context)
+        val base = Format.Builder().setSampleMimeType("text/vtt").setLanguage("zh")
+        val forced = base.setSelectionFlags(C.SELECTION_FLAG_FORCED).build()
+        val normal = base.setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build()
+        store.saveTrack("show:1", C.TRACK_TYPE_TEXT, forced)
+        val reordered = TrackGroup("new", normal, forced)
+        val fake = TrackPlayer(listOf(supported(reordered)))
+        store.restoreTracks("show:1", fake.player)
+        assertEquals(listOf(1), fake.parameters.overrides[reordered]?.trackIndices)
+        store.saveTrack("show:1", C.TRACK_TYPE_TEXT, null)
+        store.restoreTracks("show:1", fake.player)
+        assertTrue(C.TRACK_TYPE_TEXT in fake.parameters.disabledTrackTypes)
+        assertTrue(fake.parameters.overrides.isEmpty())
+        store.restoreTracks("show:2", fake.player)
+        assertFalse(C.TRACK_TYPE_TEXT in fake.parameters.disabledTrackTypes)
+        assertTrue(fake.parameters.overrides.isEmpty())
+    }
+
+    @Test fun unverifiedSidecarsCannotForceTheirOwnAutomaticSelection() {
+        val file = ExternalSubtitle("content://example.com/sub", "text/vtt", "title.vtt",
+            language = "zh", forced = true, hearingImpaired = true)
+        val verified = file.configuration(true)
+        assertEquals(C.SELECTION_FLAG_DEFAULT or C.SELECTION_FLAG_FORCED, verified.selectionFlags)
+        assertEquals(C.ROLE_FLAG_CAPTION, verified.roleFlags)
+        assertEquals("zh", verified.language)
+        val unverified = file.copy(manualOnly = true).configuration(true)
+        assertEquals(0, unverified.selectionFlags)
+        assertEquals(0, unverified.roleFlags)
+        assertNull(unverified.language)
+    }
+
+    @Test fun pickedFileResolvesByCurrentConfigurationAndCannotOverrideALaterOffOrAuto() {
+        val store = VideoPreferenceStore(context)
+        val file = ExternalSubtitle("content://example.com/file/one", "text/vtt", "same.vtt")
+        store.saveSubtitle("one", file)
+        val format = Format.Builder().setSampleMimeType(file.mimeType).setLabel(file.label).build()
+        val embedded = TrackGroup("embedded", format.buildUpon().setId("embedded").build())
+        val sidecar = TrackGroup("attached", format.buildUpon().setId("shadow-sidecar-2").build())
+        val fake = TrackPlayer(listOf(supported(embedded)))
+        fake.item = MediaItem.Builder().setUri("content://example.com/video")
+            .setSubtitleConfigurations(listOf(MediaItem.SubtitleConfiguration.Builder(android.net.Uri.parse(file.uri))
+                .setId("shadow-sidecar-2").setLabel(file.label).setMimeType(file.mimeType).build())).build()
+        store.restoreTracks("one", fake.player)
+        assertTrue(fake.parameters.overrides.isEmpty())
+        fake.tracks = Tracks(listOf(supported(embedded), supported(sidecar)))
+        VideoPreferenceStore(context).restoreTracks("one", fake.player)
+        assertEquals(setOf(sidecar), fake.parameters.overrides.keys)
+        store.saveTrack("one", C.TRACK_TYPE_TEXT, null)
+        store.restoreTracks("one", fake.player)
+        assertTrue(C.TRACK_TYPE_TEXT in fake.parameters.disabledTrackTypes)
+        assertTrue(fake.parameters.overrides.isEmpty())
+        store.useAutomaticSubtitles("one", fake.player)
+        VideoPreferenceStore(context).restoreTracks("one", fake.player)
+        assertEquals(file, store.subtitle("one"))
+        assertTrue(fake.parameters.overrides.isEmpty())
+        assertFalse(C.TRACK_TYPE_TEXT in fake.parameters.disabledTrackTypes)
+        assertNull(store.subtitle("two"))
+    }
+
     private inner class TrackPlayer(groups: List<Tracks.Group>) {
-        val tracks = Tracks(groups)
+        var tracks = Tracks(groups)
+        var item: MediaItem? = null
         var parameters = TrackSelectionParameters.Builder(context).build()
         val player = Proxy.newProxyInstance(Player::class.java.classLoader, arrayOf(Player::class.java)) { _, method, args ->
             when (method.name) {
                 "getCurrentTracks" -> tracks
+                "getCurrentMediaItem" -> item
                 "getTrackSelectionParameters" -> parameters
                 "setTrackSelectionParameters" -> { parameters = args!![0] as TrackSelectionParameters; null }
                 else -> null

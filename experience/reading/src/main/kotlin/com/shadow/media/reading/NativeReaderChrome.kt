@@ -56,6 +56,7 @@ internal fun NativeReaderControls(
     chapter: String, pageLabel: String, progress: Float, enabled: Boolean, narrating: Boolean,
     canReturn: Boolean, onReturn: () -> Unit, onSeek: (Float) -> Unit, onPrevious: () -> Unit,
     onNext: () -> Unit, onSpeak: () -> Unit, onPanel: (String) -> Unit, compact: Boolean = false,
+    onForward: (() -> Unit)? = null,
 ) {
     Surface(shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp), color = MaterialTheme.colorScheme.surface, shadowElevation = 2.dp) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(vertical = 4.dp)) {
@@ -68,6 +69,7 @@ internal fun NativeReaderControls(
                 if (canReturn) IconButton(enabled = enabled, onClick = onReturn) {
                     Icon(Icons.AutoMirrored.Rounded.Undo, "返回跳转前的位置")
                 }
+                if (onForward != null) TextButton(enabled = enabled, onClick = onForward) { Text("前进") }
                 ReaderProgressControl(progress, enabled, "本章", compact = true, modifier = Modifier.weight(1f), seek = onSeek)
                 val speakLabel = if (narrating) "停止朗读" else "朗读"
                 val speakIcon = if (narrating) Icons.Rounded.Stop else Icons.Rounded.PlayArrow

@@ -5,6 +5,7 @@ import com.shadow.media.model.MediaKey
 import com.shadow.media.model.PlayMethod
 import com.shadow.media.model.PlaybackCandidate
 import com.shadow.media.network.DlnaPosition
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -13,6 +14,49 @@ class ExternalCastProgressTest {
     private val version = ExternalMediaEntry("film:version:cut", "mdc:one", "Film", "https://example.com/video")
     private val key = version.castKey
     private val remote = CastPlaybackState(positionMs = 43_000, durationMs = 90_000)
+
+    @Test fun failedSetupDoesNotSeedAZeroAndAnExplicitSeekToZeroStillSaves() {
+        val recorded = mutableListOf<CastProgress>()
+        val target = CastHistoryTarget({ true }) { recorded += it }
+        store.start(key, target)
+        store.finish(key)
+        assertNull(store.take(key))
+        assertTrue(recorded.isEmpty())
+        store.start(key, target)
+        store.save(key, remote.copy(positionMs = 0))
+        store.finish(key)
+        assertEquals(listOf(CastProgress(0, 90_000)), recorded)
+    }
+
+    @Test fun returningToLocalPlaybackStopsAllLaterCastWritesToTheSameSession() {
+        val positions = mutableListOf<Long>()
+        store.start(key, CastHistoryTarget({ true }) { positions += it.positionMs })
+        store.save(key, remote)
+        store.checkpoint(key)
+        assertEquals(43_000L, store.take(key))
+        positions += 1_000L // Local seek after the return position has been consumed.
+        store.save(key, remote.copy(positionMs = 50_000))
+        store.checkpoint(key)
+        store.finish(key)
+        assertEquals(listOf(43_000L, 1_000L), positions)
+    }
+
+    @Test fun reopeningTheSameVideoRejectsTheOldCastHistoryAndItsReturnPosition() = runTest {
+        val history = VideoHistoryWriter(backgroundScope) { }
+        val owner = history.begin(version.historyKey)
+        val captured = history.current(version.historyKey)
+        assertSame(owner, captured)
+        store.start(key, CastHistoryTarget({ history.owns(captured) }) { fail("obsolete cast write") })
+        store.save(key, remote)
+        assertEquals(43_000L, store.get(key)?.positionMs)
+        val next = history.begin(version.historyKey)
+        assertNull(store.get(key))
+        store.save(key, remote.copy(positionMs = 60_000))
+        store.checkpoint(key)
+        store.finish(key)
+        assertNull(store.take(key))
+        assertTrue(history.owns(next))
+    }
 
     @Test fun rendererResetOnStopPreservesDirectAndTranscodedPositionsButExplicitSeekToZeroWins() {
         val stopped = DlnaPosition(0, 0, "STOPPED", "")

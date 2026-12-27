@@ -147,10 +147,11 @@ class PublicationDownloadWorker(context: Context, params: WorkerParameters) : Co
             }
             Result.success()
         } catch (e: CancellationException) { throw e }
-        catch (_: Exception) {
+        catch (failure: Exception) {
             OfflineLocks.forAsset(id).withLock {
                 val current = dao.task(id)?.takeIf { it.operationId == operation && it.state == "OFFLINE_PENDING" }
-                if (current != null) dao.update(id, operation, if (LibraryResources.offlineOnly || !ResourceDevicePolicy.backgroundAllowed(applicationContext)) "OFFLINE_PAUSED" else "OFFLINE_FAILED", current.bytes, current.totalBytes, "下载暂停或失败，请检查网络、设备状态和剩余空间", System.currentTimeMillis())
+                val reason = (failure as? NovelFileChanged)?.message ?: "下载暂停或失败，请检查网络、设备状态和剩余空间"
+                if (current != null) dao.update(id, operation, if (LibraryResources.offlineOnly || !ResourceDevicePolicy.backgroundAllowed(applicationContext)) "OFFLINE_PAUSED" else "OFFLINE_FAILED", current.bytes, current.totalBytes, reason, System.currentTimeMillis())
             }
             Result.failure()
         }

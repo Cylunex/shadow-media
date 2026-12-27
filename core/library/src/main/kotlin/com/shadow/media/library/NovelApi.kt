@@ -14,6 +14,41 @@ fun JSONObject.novelObjects(key: String): List<JSONObject> = optJSONArray(key)?.
 fun JSONObject.novelStrings(key: String): List<String> = optJSONArray(key)?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty()
 fun novelScope(c: CatalogConnection) = "novel:${c.id}"
 
+// The server advertises relative routes. Keep the configured origin and reverse proxy prefix.
+internal fun JSONObject.novelCapabilities(): JSONObject {
+    val caps = JSONObject(getJSONObject("capabilities").toString())
+    val links = optJSONObject("links") ?: return caps
+    fun route(feature: String, name: String, template: String) {
+        val path = links.novelId(name) ?: return
+        if (!path.startsWith("/") || path.startsWith("//") || !path.endsWith("/api/v1/$template")) caps.remove(feature)
+    }
+    route("chapters", "chapter", "chapters/{chapter_id}")
+    route("excerpt_ranges_v1", "note", "me/notes/{note_id}")
+    route("excerpt_ranges_v1", "note_locate", "me/notes/{note_id}/locate")
+    route("excerpt_verify_v1", "note_verify", "me/notes/{note_id}/verify")
+    route("note_history_v1", "note_history", "me/notes/{note_id}/history")
+    route("note_history_v1", "note_restore", "me/notes/{note_id}/restore")
+    route("read_intervals_v1", "read_intervals", "works/{work_id}/read-intervals")
+    route("reading_recap_v1", "reading_recap", "works/{work_id}/recap")
+    route("evidence_search_v1", "evidence_search", "works/{work_id}/evidence-search")
+    route("library_evidence_search_v1", "library_evidence_search", "evidence-search")
+    route("evidence_aliases_v1", "evidence_aliases", "works/{work_id}/evidence-aliases")
+    route("evidence_aliases_v1", "evidence_alias_list", "works/{work_id}/evidence-aliases/list")
+    route("source_preview_search_v1", "search_jobs", "search-jobs")
+    route("source_preview_timing_v1", "source_previews", "source-previews")
+    route("source_revision_guard_v1", "source_previews", "source-previews")
+    route("source_revision_guard_v1", "source_collect", "source-results/collect")
+    route("ranking_coverage_v1", "ranking_coverage", "providers/{provider_id}/ranking-coverage")
+    route("discovery_evidence_v1", "discovery_signals", "works/{work_id}/signals")
+    route("detached_records_v1", "detached_records", "me/detached-records")
+    route("custom_toc_v1", "toc_preview", "works/{work_id}/toc-preview")
+    route("custom_toc_v1", "toc_apply", "works/{work_id}/toc-apply")
+    route("scoped_scan_v1", "scoped_scan", "library/scan/scopes")
+    route("library_health_v1", "library_health", "library/health")
+    route("follow_schedule_v1", "follow_schedule", "bindings/{binding_id}/schedule")
+    return caps
+}
+
 class NovelApiException(val status: Int, val code: String, val detail: JSONObject) : IOException(
     when (code) {
         "choose_existing_work" -> "库内存在同名作品，请选择要关联的作品"
@@ -21,6 +56,7 @@ class NovelApiException(val status: Int, val code: String, val detail: JSONObjec
         "progress_conflict" -> "另一设备已有新进度，请选择继续位置"
         "version_unavailable" -> "暂无可读版本，请选择可用版本或先在 Novel 获取正文"
         "content_changed" -> "内容已变化，请重新选择版本"
+        "provider_changed" -> "书源规则已更新，请重新搜索并试读"
         "authentication_required" -> "登录已失效，请重新登录统一账号"
         else -> when {
             status == 409 -> "数据已被更新，输入已保留，请读取最新版本后合并"

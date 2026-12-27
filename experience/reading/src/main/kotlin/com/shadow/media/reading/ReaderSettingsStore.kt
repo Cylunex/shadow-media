@@ -33,11 +33,17 @@ internal class ReaderSettingsStore(private val preferences: SharedPreferences, p
             titleAlignment = enumValue("titleAlignment", base?.titleAlignment ?: ReaderTitleAlignment.START),
             customFontId = getString("customFontId", base?.customFontId ?: "").orEmpty(), customFontName = getString("customFontName", base?.customFontName ?: "").orEmpty(),
             haptics = getBoolean("haptics", base?.haptics ?: true),
+            inkDisplay = base?.inkDisplay ?: getBoolean("inkDisplay", false),
+            spreads = base?.spreads ?: getBoolean("spreads", false),
+            ruler = base?.ruler ?: getBoolean("ruler", false),
+            dialogueColor = base?.dialogueColor ?: getBoolean("dialogueColor", false),
             leftHanded = getBoolean("leftHanded", base?.leftHanded ?: false), publisherStyles = getBoolean("publisherStyles", base?.publisherStyles ?: false)
         ).normalized()
     }
 
     fun save(value: ReaderSettings) = with(value.normalized()) {
+        (defaults ?: this@ReaderSettingsStore).preferences.edit().putBoolean("inkDisplay", inkDisplay)
+            .putBoolean("spreads", spreads).putBoolean("ruler", ruler).putBoolean("dialogueColor", dialogueColor).apply()
         preferences.edit().putFloat("font", fontSize).putFloat("line", lineHeight)
             .putFloat("paragraph", paragraphSpacing).putFloat("letter", letterSpacing).putFloat("margins", margins)
             .putString("fontFamily", font.name).putBoolean("bold", bold).putBoolean("indent", indent)

@@ -160,6 +160,9 @@ internal class NovelRankingPickerState(val sourcesOnly: Boolean = false, val ini
             TextButton(enabled = !working && (index != null || indexError != null), onClick = {
                 if (sourceEntries != null) picker = NovelRankingPickerState(true, sourceEntries) else onExplore()
             }) { Text("书源排行榜") }
+            if (!LibraryResources.offlineOnly) key(connection, selection.provider) {
+                NovelEvidenceCharts(repository, connection, selection.provider.takeUnless { selection.local }, onWork)
+            }
         }
         if (selection.local) {
             RankingChoices(kind, NOVEL_LOCAL_RANKINGS.toList(), !working) { kind = it }
@@ -195,7 +198,9 @@ internal class NovelRankingPickerState(val sourcesOnly: Boolean = false, val ini
                         Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
 
                 }
-                Text(if (selection.local) "仅统计自己的书库与评分 · 总榜" else "${NOVEL_RANKING_PERIODS[selection.period]} · 保留来源原始排名与指标",
+                Text(if (selection.local) "仅统计自己的书库与评分 · 总榜"
+                    else if (page?.optString("rank_basis") == "first_page_order") "首页顺序 · 不代表完整榜单"
+                    else "${NOVEL_RANKING_PERIODS[selection.period] ?: "榜期未知"} · 保留来源原始排名与指标",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 page?.let {
                     Text("${it.optString("metric")} · ${it.optInt("total")} 本", style = MaterialTheme.typography.labelMedium)
@@ -221,6 +226,8 @@ internal class NovelRankingPickerState(val sourcesOnly: Boolean = false, val ini
                     Column(Modifier.weight(1f)) {
                         NovelWorkCard(work, !loading) { if (workId.isNotBlank()) onWork(workId) else onSearch(row.optString("name")) }
                         if (!selection.local) Text(listOf(row.optString("score"), when {
+                            page?.optBoolean("sampling_interrupted") == true || row.optBoolean("sampling_interrupted") ||
+                                row.optJSONObject("trend")?.optString("state") == "gap" -> "采样中断，暂无趋势"
                             !row.isNull("change") -> row.optInt("change").let { if (it > 0) "↑ $it" else if (it < 0) "↓ ${-it}" else "排名持平" }
                             row.optBoolean("new_entry") -> "上次未上榜"
                             else -> "首次观测"

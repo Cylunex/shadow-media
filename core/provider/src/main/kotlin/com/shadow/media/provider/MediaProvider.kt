@@ -56,7 +56,18 @@ data class ProviderSearchRequest(
 )
 
 class InMemoryProviderRegistry(initial: List<MediaProvider> = emptyList()) : ProviderRegistry {
-    private val mutableProviders = kotlinx.coroutines.flow.MutableStateFlow(initial.distinctBy { it.descriptor.id })
+    private fun available(input: List<MediaProvider>): List<MediaProvider> {
+        val registered = linkedMapOf<String, MediaProvider>()
+        for (provider in input) {
+            val id = try { provider.descriptor.id }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { continue }
+            catch (_: LinkageError) { continue }
+            if (id.isNotBlank()) registered.putIfAbsent(id, provider)
+        }
+        return registered.values.toList()
+    }
+    private val mutableProviders = kotlinx.coroutines.flow.MutableStateFlow(available(initial))
     override val providers: Flow<List<MediaProvider>> = mutableProviders
 
     override fun provider(id: String): MediaProvider? = mutableProviders.value.firstOrNull {
@@ -64,6 +75,6 @@ class InMemoryProviderRegistry(initial: List<MediaProvider> = emptyList()) : Pro
     }
 
     fun replace(providers: List<MediaProvider>) {
-        mutableProviders.value = providers.distinctBy { it.descriptor.id }
+        mutableProviders.value = available(providers)
     }
 }

@@ -142,8 +142,7 @@ internal class NativeTextLayout(
                             currentCoroutineContext().ensureActive()
                             var chunkEnd = safeTextOffset(paragraph, (chunkStart + 4096).coerceAtMost(end))
                             if (chunkEnd < end) {
-                                val punctuation = paragraph.lastIndexOfAny(charArrayOf('。', '！', '？', '；'), chunkEnd - 1)
-                                if (punctuation >= chunkEnd - 200 && punctuation >= chunkStart) chunkEnd = punctuation + 1
+                                chunkEnd = preferredChunkEnd(paragraph, chunkStart, chunkEnd)
                                 val boundary = BreakIterator.getCharacterInstance(Locale.CHINA).apply { setText(paragraph) }
                                 if (!boundary.isBoundary(chunkEnd)) {
                                     val previous = boundary.preceding(chunkEnd)

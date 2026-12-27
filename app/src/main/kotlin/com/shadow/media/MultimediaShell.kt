@@ -36,6 +36,7 @@ import com.shadow.media.library.CatalogKind
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -252,7 +253,39 @@ import com.shadow.media.reading.ReaderActivity
         if (showContinue) HomeContinue(container, state, module, ::resumeRow) { resetUtility(); continueModule = module; continueScreen = true }
     }
     fun returnToModule() { resetUtility(); viewModel.showHome() }
-    if (playerScreen) { LegacyMediaRoot(viewModel, container, mdcSession); return }
+    if (playerScreen) {
+        var minimized by remember(state.session, state.screen) { mutableStateOf(false) }
+        val small = minimized && (context as? MainActivity)?.inPictureInPicture != true
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val wide = maxWidth >= 600.dp
+            val videoWidth = if (wide) maxWidth * .48f else maxWidth
+            val videoHeight = minOf(videoWidth * .5625f, maxHeight * .5f)
+            if (small) Box(Modifier.fillMaxSize().then(if (wide) Modifier.padding(end = videoWidth)
+                else Modifier.padding(top = videoHeight))) {
+                ContinueScreen(container, onBack = { minimized = false },
+                    onOpen = { minimized = false; open(it) },
+                    onContinue = { row ->
+                        minimized = false
+                        val entry = state.selectedExternalEntry
+                        if (!(entry != null && entry.historyKey.providerId == row.providerId && entry.id == row.itemId ||
+                                state.screen == Screen.PLAYER && state.session?.providerId == row.providerId &&
+                                state.selectedItem?.id == row.itemId)) resumeRow(row)
+                    }, module = MediaModule.VIDEO, state = state)
+            }
+            // Resizing the same composition preserves the player, its decoder and its history owner.
+            Box(if (small) Modifier.align(Alignment.TopEnd).size(videoWidth, videoHeight).clipToBounds() else Modifier.fillMaxSize()) {
+                CompositionLocalProvider(LocalMinimizeVideo provides { minimized = true }) {
+                    LegacyMediaRoot(viewModel, container, mdcSession)
+                }
+                if (small) {
+                    BackHandler { minimized = false }
+                    TextButton(onClick = { minimized = false }, modifier = Modifier.align(Alignment.TopEnd)
+                        .statusBarsPadding().background(Color.Black)) { Text("展开", color = Color.White) }
+                }
+            }
+        }
+        return
+    }
     BackHandler(enabled = audioExpanded) { audioExpanded = false }
     BackHandler(enabled = localShelf || generalSettings) { returnToModule() }
     BackHandler(enabled = settingsRoot) { selectDestination(module.destinations.first()) }
@@ -266,7 +299,9 @@ import com.shadow.media.reading.ReaderActivity
         },
         bottomBar = {
             if (!audioExpanded) Column {
-                if (audioState.id != null) AudioMiniBar(controller, onOpen = { audioExpanded = true }, onToggle = { controller?.let { toggleAudio(it) } })
+                com.shadow.media.reading.NarrationOrAudioBar(audioState.playing) {
+                    if (audioState.id != null) AudioMiniBar(controller, onOpen = { audioExpanded = true }, onToggle = { controller?.let { toggleAudio(it) } })
+                }
                 if (!television && state.screen != Screen.MDC) MediaModuleNavigation(module, destination, ::selectDestination)
             }
         },
@@ -668,12 +703,23 @@ private fun audioTime(value: Long): String { val seconds = value.coerceAtLeast(0
 @Composable private fun AudioNowPlaying(controller: MediaController?, library: LibraryRepository, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val state = rememberAudioUi(controller, visible = true)
-    var item by remember(state.id) { mutableStateOf<LibraryAssetEntity?>(null) }
-    LaunchedEffect(state.id) { item = state.id?.let { library.dao.asset(it) } }
+    val track = state.queue.getOrNull(state.currentIndex)
+    val entry = track?.mediaMetadata?.extras?.getString("shadow.audio.entry")
+    val revision = track?.mediaMetadata?.extras?.getString("shadow.audio.revision")
+    var item by remember(state.id, revision) { mutableStateOf<LibraryAssetEntity?>(null) }
+    LaunchedEffect(state.id, revision) { item = state.id?.let { library.dao.asset(it) } }
+    fun seekTrack(point: Long) {
+        val player = controller ?: return
+        val current = player.currentMediaItem ?: return
+        if (entry == null || current.mediaId != state.id || current.mediaMetadata.extras?.getString("shadow.audio.entry") != entry ||
+            current.mediaMetadata.extras?.getString("shadow.audio.revision") != revision ||
+            !player.isCurrentMediaItemSeekable || player.duration <= 0 || point !in 0L..player.duration) return
+        player.seekTo(point)
+    }
     val currentChapter = state.chapters.chapterAt(state.position)
     val sleep by AudioSleep.remainingMs.collectAsStateWithLifecycle()
     var panel by remember { mutableStateOf<String?>(null) }
-    var drag by remember(state.currentIndex, state.queue.getOrNull(state.currentIndex)) { mutableStateOf<Float?>(null) }
+    var drag by remember(entry, revision, state.duration) { mutableStateOf<Float?>(null) }
     LazyColumn(Modifier.fillMaxSize().statusBarsPadding(), contentPadding = PaddingValues(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(20.dp)) {
         item { Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回") }; Text("正在收听", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium); IconButton(onClick = { panel = "队列" }) { Icon(Icons.AutoMirrored.Rounded.QueueMusic, "播放队列") } } }
         item { if (item != null) PublicationCover(requireNotNull(item), Modifier.widthIn(max = 360.dp).fillMaxWidth().aspectRatio(1f)) else Icon(Icons.Rounded.Headphones, null, Modifier.size(140.dp)) }
@@ -685,7 +731,12 @@ private fun audioTime(value: Long): String { val seconds = value.coerceAtLeast(0
             }
         }
         item { Column(Modifier.fillMaxWidth()) {
-            Slider(value = drag ?: if (state.duration > 0) state.position.toFloat() / state.duration else 0f, onValueChange = { drag = it }, onValueChangeFinished = { drag?.let { controller?.seekTo((it * state.duration).toLong()) }; drag = null }, enabled = state.duration > 0 && controller?.isCurrentMediaItemSeekable == true)
+            key(entry, revision, state.duration) {
+                Slider(value = drag ?: if (state.duration > 0) state.position.toFloat() / state.duration else 0f,
+                    onValueChange = { drag = it },
+                    onValueChangeFinished = { drag?.let { seekTrack((it.toDouble() * state.duration).toLong()) }; drag = null },
+                    enabled = entry != null && state.duration > 0 && controller?.isCurrentMediaItemSeekable == true)
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) { Text(audioTime(state.position)); Text(audioTime(state.duration)) }
         } }
         item { Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
@@ -713,7 +764,10 @@ private fun audioTime(value: Long): String { val seconds = value.coerceAtLeast(0
                 TextButton(onClick = { controller?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled } }) { Text(if (controller?.shuffleModeEnabled == true) "随机播放 · 开" else "随机播放 · 关") }
                 TextButton(onClick = { controller?.let { it.repeatMode = (it.repeatMode + 1) % 3 } }) { Text(when (controller?.repeatMode) { Player.REPEAT_MODE_ONE -> "单曲循环"; Player.REPEAT_MODE_ALL -> "列表循环"; else -> "顺序播放" }) }
                 TextButton(onClick = { panel = "歌词" }) { Text("歌词") }
-            } else TextButton(onClick = { panel = "书签" }) { Text("查看所有书签") }
+            } else {
+                TextButton(onClick = { panel = "书签" }) { Text("查看所有书签") }
+                if (item != null) TextButton(onClick = { panel = "文稿" }) { Text("本轨文稿") }
+            }
         } }
         if (currentChapter != null) item { Row {
             TextButton(onClick = { controller?.let { AudiobookController.chapter(it, false) } }) { Text("上一章") }
@@ -725,6 +779,10 @@ private fun audioTime(value: Long): String { val seconds = value.coerceAtLeast(0
         Column(Modifier.padding(24.dp)) {
             Text(panel!!, style = MaterialTheme.typography.titleLarge)
             when (panel) {
+                "文稿" -> item?.takeIf { it.id == state.id && it.kind != "MUSIC" }?.let { current ->
+                    if (current.revision != revision || entry == null) Text("音轨已变化，请重新打开有声书")
+                    else key(entry) { AudioTranscript(current, state.position, state.duration, ::seekTrack) }
+                }
                 "歌词" -> {
                     val context = LocalContext.current
                     var lyrics by remember(state.id) { mutableStateOf("") }

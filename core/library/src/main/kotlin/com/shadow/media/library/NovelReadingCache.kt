@@ -23,6 +23,37 @@ data class NovelCachedWindow(val asset: LibraryAssetEntity, val publication: Nov
 data class NovelCachedAdjacency(val chapter: JSONObject?)
 class NovelCachedChapterUnreadable(val chapterId: String, cause: Exception) : IllegalStateException("章节正文无法用于原生阅读", cause)
 
+/** Overlapping windows share completion, never a caller's cancellation or an unverified result. */
+internal class NovelChapterGate {
+    private data class Chapter(val connection: CatalogConnection, val work: String, val version: String, val id: String)
+    private val pending = mutableMapOf<Chapter, CompletableDeferred<Unit>>()
+
+    suspend fun <T> run(c: CatalogConnection, work: String, version: String, ids: List<String>,
+        foreground: Boolean = false, block: suspend () -> T): T {
+        val keys = ids.map { Chapter(c, work, version, it) }
+        val completion = CompletableDeferred<Unit>()
+        suspend fun acquire() {
+            while (true) {
+                val wait = synchronized(pending) {
+                    val busy = keys.firstNotNullOfOrNull { pending[it] }
+                    if (busy == null) keys.forEach { pending[it] = completion }
+                    busy
+                } ?: return
+                wait.await()
+            }
+        }
+        try {
+            // A slow manual download must not indefinitely delay a user opening one chapter.
+            if (foreground) withTimeoutOrNull(1_500) { acquire() } else acquire()
+            currentCoroutineContext().ensureActive()
+            return block()
+        } finally {
+            synchronized(pending) { keys.forEach { pending.remove(it, completion) } }
+            completion.complete(Unit)
+        }
+    }
+}
+
 /** Content acquisition never opens a reading session, seeds a locator, or writes progress. */
 class NovelReadingCache(private val context: Context, private val library: LibraryRepository, private val api: NovelApi, private val dao: NovelDao, private val pages: LibraryStateDao) {
     val changes = changed.asStateFlow()
@@ -130,7 +161,21 @@ class NovelReadingCache(private val context: Context, private val library: Libra
     /** Bounded windows share a lock, while unrelated foreground reading remains independent. */
     suspend fun window(c: CatalogConnection, work: String, version: String, offset: Int, limit: Int = NovelRepository.WINDOW,
         requiredChapter: String? = null): NovelCachedWindow =
-        acquireWindow(c, work, version, offset, limit, requiredChapter, null)
+        if (limit == 1 && requiredChapter != null)
+            chaptersInFlight.run(c, work, version, listOf(requiredChapter), foreground = true) {
+                acquireWindow(c, work, version, offset, limit, requiredChapter, null)
+            }
+        else acquireWindow(c, work, version, offset, limit, requiredChapter, null)
+
+    /** Read-only navigation may package existing cached text but must never fetch from a source. */
+    internal suspend fun previewWindow(c: CatalogConnection, work: String, version: String, offset: Int, id: String) =
+        chaptersInFlight.run(c, work, version, listOf(id), foreground = true) {
+            acquireWindow(c, work, version, offset, 1, id, null, cachedOnly = true)
+        }
+
+    /** Called only from a download batch that has already claimed these chapter IDs. */
+    internal suspend fun downloadWindow(c: CatalogConnection, work: String, version: String, offset: Int, limit: Int,
+        requiredChapter: String) = acquireWindow(c, work, version, offset, limit, requiredChapter, null)
 
     private suspend fun cacheBody(c: CatalogConnection, version: String, id: String) {
         currentCoroutineContext().ensureActive()
@@ -142,18 +187,22 @@ class NovelReadingCache(private val context: Context, private val library: Libra
 
     /** Only a fresh, validated manifest from this prefetch pass can supply a single row. */
     private suspend fun acquireWindow(c: CatalogConnection, work: String, version: String, offset: Int, limit: Int,
-        requiredChapter: String?, verifiedPage: JSONObject?): NovelCachedWindow {
+        requiredChapter: String?, verifiedPage: JSONObject?, cachedOnly: Boolean = false): NovelCachedWindow {
         val key = "${novelScope(c)}/$work/$version/$offset/$limit"
         return locks[(key.hashCode() and Int.MAX_VALUE) % locks.size].withLock {
-            val existingWindow = if (verifiedPage == null) cachedWindow(novelScope(c), work, version, offset, limit, requiredChapter)
-                else cachedSingleChapter(novelScope(c), work, version, offset, requireNotNull(requiredChapter))
+            val existingWindow = if (limit == 1 && requiredChapter != null)
+                cachedSingleChapter(novelScope(c), work, version, offset, requiredChapter)
+            else cachedWindow(novelScope(c), work, version, offset, limit, requiredChapter)
             existingWindow?.let { return@withLock it }
             val page = verifiedPage ?: manifest(c, work, version, offset, limit)
             val rows = page.novelObjects("items").filter {
                 it.getBoolean("readable") && (verifiedPage == null || it.novelRowOffset() == offset)
             }
             require(rows.isNotEmpty() && (requiredChapter == null || rows.any { it.getString("id") == requiredChapter })) { "窗口内没有所选可读章节" }
-            for (row in rows) if (!row.optBoolean("cached")) cacheBody(c, version, row.getString("id"))
+            for (row in rows) if (!row.optBoolean("cached")) {
+                check(!cachedOnly) { "暂无已缓存的原文，请先下载此章" }
+                cacheBody(c, version, row.getString("id"))
+            }
             val temp = withContext(Dispatchers.IO) { File.createTempFile("novel-cache-", ".epub", context.cacheDir) }
             try {
                 val path = listOf("works", work, "publication.epub")
@@ -161,6 +210,7 @@ class NovelReadingCache(private val context: Context, private val library: Libra
                 try { api.download(c, path, temp, query) }
                 catch (e: NovelApiException) {
                     if (e.code != "publication_not_cached") throw e
+                    check(!cachedOnly) { "原文缓存已失效，请先下载此章" }
                     val missing = e.detail.novelStrings("missing_chapter_ids")
                     require(missing.isNotEmpty() && missing.size <= limit && missing.all { id -> rows.any { it.getString("id") == id } }) { "服务端请求窗口以外的正文" }
                     for (id in missing.distinct()) cacheBody(c, version, id)
@@ -352,9 +402,11 @@ class NovelReadingCache(private val context: Context, private val library: Libra
             // Small immutable packages are immediately usable offline; no reader or progress side effects.
             try {
                 if (row.getString("id") !in cached) {
-                    com.shadow.media.network.ResourceScheduler.process.run(com.shadow.media.network.ResourcePriority.ADJACENT) {
-                        acquireWindow(c, publication.workId, publication.versionId, row.novelRowOffset(), 1,
-                            row.getString("id"), verifiedPage = page)
+                    chaptersInFlight.run(c, publication.workId, publication.versionId, listOf(row.getString("id"))) {
+                        com.shadow.media.network.ResourceScheduler.process.run(com.shadow.media.network.ResourcePriority.ADJACENT) {
+                            acquireWindow(c, publication.workId, publication.versionId, row.novelRowOffset(), 1,
+                                row.getString("id"), verifiedPage = page)
+                        }
                     }
                 }
                 // Make the immediate next chapter renderable before fetching farther chapters.
@@ -366,6 +418,7 @@ class NovelReadingCache(private val context: Context, private val library: Libra
     }
 
     companion object {
+        internal val chaptersInFlight = NovelChapterGate()
         private val locks = List(64) { Mutex() }
         private val directoryLocks = List(32) { Mutex() }
         private val pageLocks = List(32) { Mutex() }

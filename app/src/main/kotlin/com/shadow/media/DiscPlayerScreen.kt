@@ -49,6 +49,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -83,6 +85,18 @@ import com.shadow.media.playback.MpvIsoPlaybackRuntime
 import com.shadow.media.playback.MpvIsoPlaybackState
 
 @Composable
+private fun ObserveDiscPlayback(runtime: MpvIsoPlaybackRuntime, state: MpvIsoPlaybackState, external: Boolean = false) {
+    val pip = (androidx.compose.ui.platform.LocalContext.current.findActivity() as? MainActivity)?.pipPlayback ?: return
+    val token = remember(runtime) { Any() }
+    val playing = state.playbackStarted && state.isPlaying && !state.isBuffering && !external
+    DisposableEffect(pip, token) {
+        pip.attach(token, playing)
+        onDispose { pip.release(token) }
+    }
+    SideEffect { pip.update(token, playing) }
+}
+
+@Composable
 internal fun ExternalIsoPlayerScreen(
     entry: com.shadow.media.model.ExternalMediaEntry,
     viewModel: MainViewModel,
@@ -92,9 +106,13 @@ internal fun ExternalIsoPlayerScreen(
     val context = androidx.compose.ui.platform.LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val runtime = remember(handoffToken, entry.sourceId, entry.id, entry.url, entry.startPositionMs, entry.playbackRevision) {
-        MpvIsoPlaybackRuntime(context.applicationContext, entry, container.networkStorageRepository, onTerminalError = { position, _ -> viewModel.refreshExternalPlayback(position, true, automatic = true) })
+        MpvIsoPlaybackRuntime(context.applicationContext, entry, container.networkStorageRepository, onTerminalError = { position, _ ->
+            if (viewModel.state.value.ownsExternal(entry)) viewModel.refreshExternalPlayback(position, true, automatic = true)
+        })
     }
     val playbackState by runtime.state.collectAsStateWithLifecycle()
+    ObserveDiscPlayback(runtime, playbackState)
+    val history = remember(runtime) { container.videoHistory.begin(entry.historyKey) }
     LaunchedEffect(runtime, playbackState.playbackStarted, playbackState.isPlaying, playbackState.isBuffering) {
         if (playbackState.playbackStarted && playbackState.isPlaying && !playbackState.isBuffering) handoffToken?.let(container.deviceHandoff::started)
     }
@@ -115,8 +133,8 @@ internal fun ExternalIsoPlayerScreen(
                 Lifecycle.Event.ON_START -> {
                     runtime.setForeground(true)
                     if (resumeAfterBackground) {
-                    runtime.play()
-                    resumeAfterBackground = false
+                        runtime.play()
+                        resumeAfterBackground = false
                     }
                 }
                 else -> Unit
@@ -126,7 +144,8 @@ internal fun ExternalIsoPlayerScreen(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             val snapshot = runtime.state.value
-            container.recordExternalHistory(entry, snapshot.positionMs, snapshot.durationMs.takeIf { it > 0 })
+            if (snapshot.playbackStarted) container.recordExternalHistory(history, entry, snapshot.positionMs,
+                snapshot.durationMs.takeIf { it > 0 }, ended = snapshot.ended)
             runtime.close()
         }
     }
@@ -207,11 +226,8 @@ private fun ExternalIsoControls(
     sourceStats: com.fongmi.android.tv.player.iso.IsoSourceStats,
     modifier: Modifier = Modifier,
 ) {
-    var positionMs by remember(runtime) { mutableLongStateOf(state.positionMs) }
-    var isScrubbing by remember(runtime) { mutableStateOf(false) }
-    LaunchedEffect(state.positionMs, isScrubbing) {
-        if (!isScrubbing) positionMs = state.positionMs
-    }
+    val preview = remember(runtime, state.canScrub) { mutableStateOf<Long?>(null) }
+    val positionMs = preview.value ?: state.positionMs
     Column(
         modifier = modifier.fillMaxWidth()
             .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
@@ -220,13 +236,7 @@ private fun ExternalIsoControls(
     ) {
         Text("DISC IMAGE", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
         Text(title, color = Color.White, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Slider(
-            value = positionMs.coerceIn(0L, state.durationMs.coerceAtLeast(0L)).toFloat(),
-            onValueChange = { isScrubbing = true; positionMs = it.toLong() },
-            onValueChangeFinished = { runtime.seekTo(positionMs); isScrubbing = false },
-            valueRange = 0f..state.durationMs.coerceAtLeast(1L).toFloat(),
-            enabled = state.isSeekable && state.durationMs > 0,
-        )
+        DiscSeekSlider(runtime, state, preview)
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column {
                 Text("${formatDuration(positionMs)} / ${formatDuration(state.durationMs)}", color = Color.White)
@@ -292,6 +302,7 @@ internal fun IsoPlayer(
         )
     }
     val playbackState by runtime.state.collectAsStateWithLifecycle()
+    val history = remember(runtime) { container.videoHistory.begin(com.shadow.media.model.MediaKey(session.providerId, item.id)) }
     var startRecorded by remember(runtime) { mutableStateOf(false) }
     LaunchedEffect(runtime, playbackState.playbackStarted, playbackState.isPlaying, playbackState.isBuffering) {
         if (!startRecorded && playbackState.playbackStarted && playbackState.isPlaying && !playbackState.isBuffering) {
@@ -306,24 +317,32 @@ internal fun IsoPlayer(
     var launchedAtPosition by remember(plan) { mutableLongStateOf(0L) }
     var showDiagnostics by remember(runtime) { mutableStateOf(false) }
     var externalPlaybackActive by remember(runtime) { mutableStateOf(false) }
+    ObserveDiscPlayback(runtime, playbackState, externalPlaybackActive)
     val controls = LocalVideoControlState.current
     LaunchedEffect(runtime, playbackState.ended) {
-        if (playbackState.ended && !externalPlaybackActive && !controls.sleepExpired &&
+        if (playbackState.ended && playbackState.playbackStarted && container.videoHistory.owns(history) &&
+            !externalPlaybackActive && !controls.sleepExpired &&
             lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-            container.recordEmbyHistory(session, item, playbackState.positionMs, playbackState.durationMs.takeIf { it > 0 })
+            container.recordEmbyHistory(history, session, item, playbackState.positionMs, playbackState.durationMs.takeIf { it > 0 }, ended = true)
             onEnded()
         }
     }
     val focusRequester = remember(runtime) { FocusRequester() }
     LaunchedEffect(runtime) { runCatching { focusRequester.requestFocus() } }
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+    val launcher = androidx.compose.runtime.key(runtime) {
+        rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (!externalPlaybackActive || !container.videoHistory.owns(history) || state.playbackPlan !== plan)
+            return@rememberLauncherForActivityResult
         externalPlaybackActive = false
         val returnedPosition = result.data?.getLongExtra(VLC_RESULT_POSITION, -1L) ?: -1L
-        if (returnedPosition >= 0) runtime.seekTo(returnedPosition)
-        onStopped(plan, returnedPosition.takeIf { it >= 0 } ?: launchedAtPosition)
+        val valid = returnedPosition.takeIf { it >= 0 && (playbackState.durationMs <= 0 || it <= playbackState.durationMs) }
+        valid?.let(runtime::seekTo)
+        onStopped(plan, valid ?: launchedAtPosition)
+        }
     }
 
     fun launchVlc() {
+        if (externalPlaybackActive || !container.videoHistory.owns(history)) return
         val startPosition = playbackState.positionMs.coerceAtLeast(0L)
         val playbackUrl = plan.primary.url.toHttpUrl()
         val serverUrl = session.serverUrl.toHttpUrl()
@@ -381,6 +400,11 @@ internal fun IsoPlayer(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            val snapshot = runtime.state.value
+            if (snapshot.playbackStarted && !externalPlaybackActive) {
+                container.recordEmbyHistory(history, session, item, snapshot.positionMs,
+                    snapshot.durationMs.takeIf { it > 0 }, ended = snapshot.ended)
+            }
             runtime.close()
         }
     }
@@ -499,6 +523,26 @@ internal fun IsoPlayer(
     }
 }
 
+private val MpvIsoPlaybackState.canScrub: Boolean get() = isSeekable && durationMs > 0
+
+@Composable
+private fun DiscSeekSlider(runtime: MpvIsoPlaybackRuntime, state: MpvIsoPlaybackState, preview: MutableState<Long?>) {
+    androidx.compose.runtime.key(runtime, state.canScrub) {
+        Slider(
+            value = (preview.value ?: state.positionMs).coerceIn(0L, state.durationMs.coerceAtLeast(0L)).toFloat(),
+            onValueChange = { preview.value = it.toLong() },
+            onValueChangeFinished = {
+                val current = runtime.state.value
+                val position = preview.value
+                preview.value = null
+                if (position != null && current.canScrub) runtime.seekTo(position.coerceIn(0L, current.durationMs))
+            },
+            valueRange = 0f..state.durationMs.coerceAtLeast(1L).toFloat(),
+            enabled = state.canScrub,
+        )
+    }
+}
+
 @Composable
 private fun IsoPlaybackControls(
     item: MediaItem,
@@ -510,13 +554,8 @@ private fun IsoPlaybackControls(
     onExternalFallback: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var positionMs by remember(runtime) { mutableLongStateOf(0L) }
-    var isScrubbing by remember(runtime) { mutableStateOf(false) }
-    val activeSegment = segments.firstOrNull { positionMs in it.startMs until it.endMs }
-
-    LaunchedEffect(state.positionMs, isScrubbing) {
-        if (!isScrubbing) positionMs = state.positionMs
-    }
+    val preview = remember(runtime, state.canScrub) { mutableStateOf<Long?>(null) }
+    val positionMs = preview.value ?: state.positionMs
 
     Column(
         modifier = modifier.fillMaxWidth()
@@ -533,19 +572,7 @@ private fun IsoPlaybackControls(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        Slider(
-            value = positionMs.coerceIn(0L, state.durationMs.coerceAtLeast(0L)).toFloat(),
-            onValueChange = {
-                isScrubbing = true
-                positionMs = it.toLong()
-            },
-            onValueChangeFinished = {
-                runtime.seekTo(positionMs)
-                isScrubbing = false
-            },
-            valueRange = 0f..state.durationMs.coerceAtLeast(1L).toFloat(),
-            enabled = state.isSeekable && state.durationMs > 0,
-        )
+        DiscSeekSlider(runtime, state, preview)
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -589,13 +616,8 @@ private fun IsoPlaybackControls(
                 Spacer(Modifier.size(5.dp))
                 Text("保存时刻")
             }
-            if (activeSegment != null && state.isSeekable) {
-                TextButton(onClick = { runtime.seekTo(activeSegment.endMs) }) {
-                    Icon(Icons.Rounded.SkipNext, null)
-                    Spacer(Modifier.size(5.dp))
-                    Text(activeSegment.type.skipLabel())
-                }
-            } else {
+            SegmentSkipControls(runtime, segments, positionMs, state.durationMs, state.isPlaying && !state.isBuffering,
+                preview.value != null, state.canScrub, runtime::seekTo) {
                 TextButton(
                     onClick = { onSaveSegment(SegmentType.INTRO, 0L, positionMs) },
                     enabled = positionMs >= 5_000,

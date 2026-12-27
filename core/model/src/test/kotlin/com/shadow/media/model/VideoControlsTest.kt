@@ -14,6 +14,15 @@ class VideoControlsTest {
         assertTrue(isCompanionSubtitle("A.B.2026.mp4", "A.B.2026.zh.srt"))
         assertFalse(isCompanionSubtitle("A.B.2026.mp4", "A.B.2025.srt"))
     }
+    @Test fun `extra cuts and episodes are not mistaken for subtitle language tags`() {
+        for (other in listOf("Film.S02E01.zh.srt", "Film.cut.en.srt", "Film.2026.ass", "Film.CD2.zh.srt")) {
+            assertFalse(other, isCompanionSubtitle("Film.mkv", other))
+        }
+        val tags = requireNotNull(companionSubtitle("Film.cut.S02E01.mp4", "Film.cut.S02E01.chs.forced.sdh.vtt", "file"))
+        assertEquals("zh-Hans", tags.language)
+        assertTrue(tags.forced)
+        assertTrue(tags.hearingImpaired)
+    }
     @Test fun `subtitle mime types cover supported parsers`() {
         assertEquals("application/x-subrip", subtitleMimeType("字幕.SRT"))
         assertEquals("text/x-ssa", subtitleMimeType("字幕.ass"))

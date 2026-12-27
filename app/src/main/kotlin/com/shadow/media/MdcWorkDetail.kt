@@ -106,6 +106,7 @@ private fun MdcPlaybackControls(
     var error by remember { mutableStateOf<String?>(null) }
     var binding by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf(false) }
+    var cueSearch by remember { mutableStateOf(false) }
     fun share(item: UnifiedMediaItem) {
         val link = vm.handoffLink(item)
         context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
@@ -163,6 +164,7 @@ private fun MdcPlaybackControls(
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton(enabled = !busy, onClick = { binding = true }) { Text("选择或更换 Emby 影片") }
             TextButton(enabled = !busy, onClick = { search = true }) { Text("在影视仓跨站找片") }
+            TextButton(enabled = !busy, onClick = { cueSearch = true }) { Text("查找本片字幕") }
         }
         if (busy && pending == null) Row(verticalAlignment = Alignment.CenterVertically) {
             LinearProgressIndicator(Modifier.weight(1f))
@@ -172,6 +174,21 @@ private fun MdcPlaybackControls(
         message?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
     }
     if (search) MdcCrossSiteSearch(work, vm) { search = false }
+    if (cueSearch) MdcCueDialog(provider, work.key, dismiss = { cueSearch = false }) { selected, hit ->
+        cueSearch = false
+        request {
+            val version = requireNotNull(selected.version)
+            val plan = provider.plan(work.key, online = true, versionId = version)
+            val track = provider.cueTracks(work.key, plan).singleOrNull { it == selected }
+                ?: error("字幕版本已变化，请重新查找")
+            check(provider.cues(track).contains(hit)) { "字幕内容或时间已变化，请重新查找" }
+            check(plan.optJSONObject("emby") == null) { "当前播放计划未绑定所查文件，请重新选择版本" }
+            val source = plan.mdcPlayableSources().firstOrNull {
+                it.getString("version_id") == version && it.cueIdentity() == selected.identity
+            } ?: error("文件修订已变化，请重新查找")
+            vm.playMdc(provider, work.key, plan, source, resumePosition = hit.start)
+        }
+    }
     if (binding) MdcBindingDialog(provider, work, onClose = { binding = false }, onBound = {
         binding = false
         error = null

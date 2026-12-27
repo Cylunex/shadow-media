@@ -53,6 +53,7 @@ class NativeTextReaderActivity : ComponentActivity() {
             ReaderSettingsStore(getSharedPreferences("reader_preferences", MODE_PRIVATE)))
     }
     private var style by mutableStateOf(ReaderSettings())
+    private val appearance get() = style.nativeAppearance()
     private val scriptConverter by lazy { ChineseDisplayConverter(assets) }
     private var chineseDisplay by mutableStateOf(ChineseDisplay.ORIGINAL)
 
@@ -83,18 +84,23 @@ class NativeTextReaderActivity : ComponentActivity() {
     private var offset by mutableIntStateOf(0)
     private var pageLabel by mutableStateOf("")
     private var jumpHistory by mutableStateOf(NativeJumpHistory())
+    private var preview by mutableStateOf<NativeReaderLocation?>(null)
     private var view: NativeTextView? = null
     private var session: ProgressSession? = null
+    private var resumeWriter: Job? = null
+    private var ignoredNarration: ProgressSession? = null
     private var observer: Job? = null
     private var sync: Job? = null
     private var prefetch: Job? = null
     private var narrationOffset by mutableIntStateOf(0)
     private var narrationChapter: String? = null
     private var followNarration by mutableStateOf(true)
-    private var narrationSeeking = false
+    private var narrationAttached = false
+    private var followJob: Job? = null
     private var narrating by mutableStateOf(false)
     private var excerpt by mutableStateOf<Pair<String, Int>?>(null)
     private var readerSearch = NativeSearchSession()
+    private var earlierQuery by mutableStateOf<Pair<NativeSearchTarget, NativeMentionQuery>?>(null)
     private var nativeSaved: JSONObject? = null
     private var pendingShow: Triple<NativeTextChapter, String, Int>? = null
     private data class PreparedChapter(
@@ -119,28 +125,39 @@ class NativeTextReaderActivity : ComponentActivity() {
         readerSearch = NativeSearchSession(savedInstanceState?.getInt("search_index") ?: 0, savedInstanceState?.getInt("search_pixels") ?: 0)
         readerSearch.executed = savedInstanceState?.getBoolean("search_executed") ?: false
         readerSearch.query.value = savedInstanceState?.getString("search_query").orEmpty()
-        readerSearch.includeFuture.value = savedInstanceState?.getBoolean("search_future") ?: false
+        readerSearch.includeFuture.value = false
+        readerSearch.confirmedOnly = savedInstanceState?.getBoolean("search_confirmed_only") == true
         jumpHistory = NativeJumpHistory.restore(savedInstanceState?.getString("jump_history"))
         nativeSaved = savedInstanceState?.getString("native_locator")?.let { runCatching { JSONObject(it) }.getOrNull() }
         lifecycleScope.launch {
             ReaderNarrationService.state.collectLatest { playing ->
+                if (playing.session == null || ReaderNarrationService.activeSession?.second?.let { it === ignoredNarration } == true) {
+                    narrationAttached = false
+                    narrating = false
+                    followJob?.cancel()
+                    view?.highlightSentence(null)
+                    return@collectLatest
+                }
                 val id = playing.assetId ?: return@collectLatest
-                val item = library.dao.asset(id) ?: return@collectLatest
-                val pub = novel.dao.publication(id)
-                if (id != asset?.id && (pub == null || pub.workId != publication?.workId || pub.scope != publication?.scope)) { narrating = false; return@collectLatest }
-                ReaderNarrationService.activeSession?.takeIf { it.first == asset?.id }?.let { session = it.second }
+                if (!sameNarrationBook(id)) {
+                    narrating = false
+                    narrationAttached = false
+                    view?.highlightSentence(null)
+                    return@collectLatest
+                }
+                narrationAttached = true
+                resumeWriter?.cancel()
+                session = ReaderNarrationService.activeSession?.takeIf { it.first == asset?.id }?.second
                 narrating = playing.playing
                 if (playing.error != null) message = playing.error
                 val locator = playing.locator?.let(::JSONObject) ?: return@collectLatest
                 narrationChapter = locator.optJSONObject("native_text")?.optString("chapter_id")
                 narrationOffset = chapter?.takeIf { it.ref.id == narrationChapter }?.restore(locator)
                     ?: locator.optJSONObject("native_text")?.optInt("offset") ?: 0
-                if (!followNarration || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return@collectLatest
-                if (chapter?.ref?.id != narrationChapter && !busy) open(item, locator)
-                if (chapter?.ref?.id == narrationChapter) {
-                    narrationSeeking = true; view?.seek(narrationOffset); narrationSeeking = false
-                    view?.highlightSentence(if (playing.playing) narrationOffset else null)
-                }
+                if (!playing.playing) view?.highlightSentence(null)
+                if (!canFollowSpeech() || narrationChapter == null) return@collectLatest
+                if (chapter?.ref?.id != narrationChapter) loadSpeechPosition(playing.session)
+                else view?.followSpeech(narrationOffset, playing.playing)
             }
         }
                 WindowCompat.setDecorFitsSystemWindows(window, false); applyWindow()
@@ -152,27 +169,48 @@ class NativeTextReaderActivity : ComponentActivity() {
                 val locator = nativeSaved ?: intent.getStringExtra("novelLocator")?.let(::JSONObject)
                     ?: pub?.let { novel.dao.state(NovelRepository.stateId(it.scope, it.workId))?.localPosition?.takeIf(String::isNotBlank)?.let(::JSONObject)?.let { p -> NovelPublicationMap(JSONObject(it.mappingJson)).locator(p) } }
                     ?: library.dao.progress(item.id)?.locatorJson?.let(::JSONObject)
-                open(item, locator)
+                open(item, locator, savePosition = savedInstanceState == null && item.format == "txt" &&
+                    intent.getBooleanExtra("continueRevisit", false))
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { acquiring = false; busy = false; fatal = e.message ?: "正文打开失败" }
         }
     }
-    private suspend fun open(item: LibraryAssetEntity, locator: JSONObject?, lastPage: Boolean = false, savePosition: Boolean = false) {
+    private suspend fun open(item: LibraryAssetEntity, locator: JSONObject?, lastPage: Boolean = false, savePosition: Boolean = false,
+        forceNewSession: Boolean = false) {
         val pub = novel.dao.publication(item.id)
         require(item.format == "txt" || pub != null) { "此阅读器支持 TXT 和 Novel 正文" }
         val content = source.chapter(item, pub, locator?.optString("href"),
             if (locator?.optJSONObject("native_text") == null) locator?.optJSONObject("locations")?.optDouble("progression", 0.0)?.takeIf { it.isFinite() } else null)
-        openPrepared(PreparedChapter(item, pub, content), locator, lastPage, savePosition)
+        openPrepared(PreparedChapter(item, pub, content), locator, lastPage, savePosition, forceNewSession)
     }
-    private suspend fun openPrepared(prepared: PreparedChapter, locator: JSONObject?, lastPage: Boolean = false, savePosition: Boolean = false) {
+    private suspend fun openPrepared(prepared: PreparedChapter, locator: JSONObject?, lastPage: Boolean = false, savePosition: Boolean = false,
+        forceNewSession: Boolean = false, following: Long? = null) {
         val (item, pub, raw) = prepared
         val display = storedChineseDisplay(readerBookSettingsKey(item.id, pub))
         val content = prepared.rendered?.takeIf { prepared.display == display } ?: scriptConverter.chapter(raw, display)
+        val target = if (following == null) locator else {
+            if (!canFollowSpeech() || ReaderNarrationService.activeSession?.first != item.id) return
+            ReaderNarrationService.state.value.locationFor(following, item.id, content.ref.id) ?: return
+        }
         chineseDisplay = display
-        val restored = if (lastPage) content.text.length else content.restore(locator)
+        val restored = if (lastPage) content.text.length else content.restore(target)
         val sameWork = pub != null && pub.scope == publication?.scope && pub.workId == publication?.workId
         if (pub != null && !sameWork) novel.beginReading(pub, locator ?: content.locator(restored))
-        val newSession = ReaderNarrationService.activeSession?.takeIf { it.first == item.id }?.second ?: when {
+        val voiceState = ReaderNarrationService.state.value
+        val voiceAsset = voiceState.assetId
+        val voiceWindow = if (voiceAsset != null && pub != null && voiceAsset != item.id && voiceState.session != null)
+            novel.dao.publication(voiceAsset) else null
+        val speech = ReaderNarrationService.activeSession?.takeIf { it.first == item.id && it.second !== ignoredNarration }
+        narrationAttached = !forceNewSession && voiceState.session != null && ReaderNarrationService.state.value.session == voiceState.session &&
+            (voiceAsset == item.id || pub != null && voiceWindow != null && pub.scope == voiceWindow.scope &&
+                pub.workId == voiceWindow.workId && pub.versionId == voiceWindow.versionId) &&
+            (ignoredNarration == null || ReaderNarrationService.activeSession?.second !== ignoredNarration)
+        resumeWriter?.cancel()
+        val newSession = when {
+            forceNewSession -> ProgressWriter.begin(library, item)
+            speech != null -> speech.second
+            // Browsing a different window must leave the narrator's writer in charge.
+            narrationAttached -> null
             sameWork && savePosition && asset?.id != item.id -> ProgressWriter.beginChapter(library, item)
             asset?.id != item.id || session == null -> ProgressWriter.begin(library, item)
             else -> session
@@ -181,7 +219,7 @@ class NativeTextReaderActivity : ComponentActivity() {
         store = bookStore; style = bookStyle
         asset = item; publication = pub; chapter = content; offset = restored; session = newSession
         if (!sameWork && !savePosition && content.rulesWarning.isNotBlank()) message = content.rulesWarning
-        if (!narrating && narrationChapter != content.ref.id) {
+        if (!narrationAttached && narrationChapter != content.ref.id) {
             val saved = getSharedPreferences("reader_narration", MODE_PRIVATE).getString(item.id, null)
                 ?.let { runCatching { JSONObject(it) }.getOrNull() }
             narrationOffset = if (saved?.optJSONObject("native_text")?.optString("chapter_id") == content.ref.id) content.restore(saved) else restored
@@ -196,7 +234,7 @@ class NativeTextReaderActivity : ComponentActivity() {
         saveAfterLayout = savePosition
         pendingShow = Triple(content, item.title, restored)
         acquiring = false
-        view?.let { it.isEnabled = false; it.show(content, item.title, restored, style); pendingShow = null }
+        view?.let { it.isEnabled = false; it.show(content, item.title, restored, appearance); pendingShow = null }
         prefetchFollowing(pub, content.ref.rowOffset)
         val hints = getSharedPreferences("reader_hints", MODE_PRIVATE)
         if (!hints.getBoolean("gestures", false)) {
@@ -260,9 +298,24 @@ class NativeTextReaderActivity : ComponentActivity() {
     private fun positionChanged(value: Int, user: Boolean) {
         offset = value
         pageLabel = view?.let { "${it.pageIndex + 1} / ${it.document?.pages?.size ?: 1} 页" }.orEmpty()
-        if (user && narrating && !narrationSeeking) followNarration = false
-        if (!user || busy || narrating) return
+        if (user && narrationAttached) detachSpeechPosition()
+        if (!user || busy || narrationAttached) return
         val content = chapter ?: return
+        if (session == null) {
+            val item = asset ?: return
+            if (resumeWriter?.isActive == true) return
+            resumeWriter = lifecycleScope.launch {
+                try {
+                    val next = ProgressWriter.begin(library, item)
+                    if (chapter === content && asset == item && !busy && !narrationAttached && session == null) {
+                        session = next
+                        positionChanged(offset, true)
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { message = "未能接管本机进度，请重新打开本书" }
+            }
+            return
+        }
         val locator = content.locator(value)
         val fraction = (content.ref.rowOffset + value.toDouble() / content.text.length.coerceAtLeast(1)) / content.total.coerceAtLeast(1)
         session?.let { ProgressWriter.save(library, it, "text", locator, fraction, publication == null && value >= content.text.length - 1 && content.ref.ordinal == content.total - 1) }
@@ -271,9 +324,12 @@ class NativeTextReaderActivity : ComponentActivity() {
         }
     }
     private fun invalidateSource() { prefetch?.cancel(); warmedChapters.clear(); source.invalidate() }
-    private fun navigate(flushProgress: Boolean = true, block: suspend () -> Unit) {
+    private fun navigate(flushProgress: Boolean = true, browsing: Boolean = false, block: suspend () -> Unit) {
         if (busy) return
-        stopAloud(); acquiring = true; busy = true; view?.isEnabled = false
+        resumeWriter?.cancel()
+        if (narrationAttached) detachSpeechPosition()
+        if (!browsing) stopAloud()
+        acquiring = true; busy = true; view?.isEnabled = false
         navigationJob = lifecycleScope.launch {
             try { if (flushProgress) ProgressWriter.flush(); block() }
             catch (e: CancellationException) { busy = false; view?.isEnabled = true; view?.boundaryResolved(); throw e }
@@ -291,7 +347,7 @@ class NativeTextReaderActivity : ComponentActivity() {
     private fun closePanel() { panel = null; menu = false; applyWindow() }
     private fun seekChapter(ratio: Float) {
         val origin = location()
-        stopAloud()
+        if (narrationAttached) detachSpeechPosition()
         view?.seek(((chapter?.text?.length ?: 0) * ratio).toInt())
         jumpHistory = jumpHistory.remember(origin, location())
     }
@@ -300,27 +356,45 @@ class NativeTextReaderActivity : ComponentActivity() {
             closePanel()
             return
         }
-        navigate(flushProgress = false) {
+        navigate(flushProgress = false, browsing = true) {
             val origin = location()
             loadChapter(ref, false)
             jumpHistory = jumpHistory.remember(origin, location())
             closePanel()
         }
     }
-    private fun jumpTo(target: NativeReaderLocation) = navigate {
-        val origin = location()
-        val prepared = novel.bookmarkTarget(target.assetId, target.locator)
-        open(prepared.asset, JSONObject(prepared.locator ?: target.locator), savePosition = true)
-        jumpHistory = jumpHistory.remember(origin, location())
-        closePanel()
+    private fun continuePreview(prepared: NovelRepository.Prepared) {
+        ignoredNarration = ReaderNarrationService.activeSession?.second
+        narrationAttached = false
+        followJob?.cancel()
+        narrating = false
+        followNarration = false
+        navigate {
+            val origin = location()
+            // continueRevisit already committed Novel progress and revoked the old writer.
+            // TXT uses the same one-shot post-layout save as an explicit chapter turn.
+            open(prepared.asset, JSONObject(requireNotNull(prepared.locator)),
+                savePosition = prepared.asset.format == "txt", forceNewSession = true)
+            jumpHistory = jumpHistory.remember(origin, location())
+            closePanel()
+        }
     }
-    private fun returnFromJump() = navigate {
-        val target = jumpHistory.locations.lastOrNull()
+    private fun returnFromJump(ahead: Boolean = false) = navigate(browsing = true) {
+        val origin = location()
+        val target = (if (ahead) jumpHistory.forward else jumpHistory.locations).lastOrNull()
         if (target == null) { busy = false; view?.isEnabled = true }
         else {
+            val pub = publication
+            if (pub == null) check(target.assetId == asset?.id) { "本机文件已经变化" }
+            else {
+                val previous = novel.dao.publication(target.assetId)
+                check(previous != null && previous.scope == pub.scope && previous.workId == pub.workId) {
+                    "跳转记录不属于当前账号或作品"
+                }
+            }
             val prepared = novel.bookmarkTarget(target.assetId, target.locator)
             open(prepared.asset, JSONObject(prepared.locator ?: target.locator), savePosition = true)
-            jumpHistory = NativeJumpHistory(jumpHistory.locations.dropLast(1))
+            jumpHistory = jumpHistory.moved(origin, ahead)
             closePanel()
         }
     }
@@ -349,7 +423,7 @@ class NativeTextReaderActivity : ComponentActivity() {
         }
     }
     private var saveAfterLayout = false
-    private fun boundary(direction: Int) = navigate(flushProgress = false) {
+    private fun boundary(direction: Int) = navigate(flushProgress = false, browsing = true) {
         val current = requireNotNull(chapter)
         val next = adjacent(current.ref.rowOffset, direction)
         if (next == null) {
@@ -358,7 +432,7 @@ class NativeTextReaderActivity : ComponentActivity() {
             view?.boundaryResolved(if (direction > 0) "已到本书末尾" else "已到本书开头")
         } else loadChapter(next, direction < 0)
     }
-    private fun skipChapter(direction: Int) = navigate(flushProgress = false) {
+    private fun skipChapter(direction: Int) = navigate(flushProgress = false, browsing = true) {
         val origin = location()
         val next = adjacent(requireNotNull(chapter).ref.rowOffset, direction)
         if (next == null) {
@@ -384,16 +458,16 @@ class NativeTextReaderActivity : ComponentActivity() {
         "chapters/${json.getString("id")}.xhtml", json.optBoolean("readable", true), json.novelRowOffset())
     private fun update(value: ReaderSettings) {
         if (value.leftHanded != style.leftHanded) message = if (value.leftHanded) "左手点击：左侧下一页，中央菜单，右侧上一页" else "常规点击：左侧上一页，中央菜单，右侧下一页"
-        style = value.normalized(); store.save(style); view?.configure(style); applyWindow() }
+        style = value.normalized(); store.save(style); view?.configure(appearance); applyWindow() }
     private fun applyWindow() {
         WindowInsetsControllerCompat(window, window.decorView).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            isAppearanceLightStatusBars = style.paper != ReaderPaper.NIGHT; isAppearanceLightNavigationBars = style.paper != ReaderPaper.NIGHT
+            isAppearanceLightStatusBars = appearance.paper != ReaderPaper.NIGHT; isAppearanceLightNavigationBars = appearance.paper != ReaderPaper.NIGHT
             // Keep the clock and battery visible without changing the viewport when opening menus.
             show(WindowInsetsCompat.Type.statusBars())
             if (style.fullScreen) hide(WindowInsetsCompat.Type.navigationBars()) else show(WindowInsetsCompat.Type.navigationBars())
         }
-        window.setBackgroundDrawable(ColorDrawable(style.paper.background))
+        window.setBackgroundDrawable(ColorDrawable(appearance.paper.background))
         @Suppress("DEPRECATION")
         window.statusBarColor = android.graphics.Color.TRANSPARENT
         @Suppress("DEPRECATION")
@@ -435,11 +509,31 @@ class NativeTextReaderActivity : ComponentActivity() {
             open(prepared.asset, prepared.locator?.let(::JSONObject))
         } else { novel.keepLocal(pub.scope, pub.workId); busy = false; view?.isEnabled = true }
     }
-    private fun switchSource(version: String, chapterId: String?) = navigate {
+    private fun switchSource(version: String, chapterId: String?, expectedHash: String? = null) = navigate(browsing = true) {
         val pub = requireNotNull(publication)
         val origin = location()
-        val prepared = novel.prepare(novel.connection(pub.scope), pub.workId, version, chapterId)
-        open(prepared.asset, prepared.locator?.let(::JSONObject), savePosition = true)
+        val connection = novel.connection(pub.scope)
+        val prepared = novel.prepare(connection, pub.workId, version, chapterId, deferProgress = true)
+        val next = requireNotNull(novel.dao.publication(prepared.asset.id))
+        require(next.scope == pub.scope && next.workId == pub.workId && next.versionId == version)
+        val locator = prepared.locator?.let(::JSONObject)
+        val content = source.chapter(prepared.asset, next, locator?.optString("href"))
+        require(chapterId == null || chapterId == content.ref.id)
+        check(expectedHash == null || content.rulesWarning.isBlank() && expectedHash == content.textHash) {
+            "本机正文与试读内容不一致，请先更新缓存，当前书源已保留"
+        }
+        currentCoroutineContext().ensureActive()
+        check(novel.connection(pub.scope) == connection && publication == pub) { "书源已变更，请重新选择" }
+        val voice = ReaderNarrationService.state.value
+        val speech = ReaderNarrationService.activeSession?.takeIf { narrationAttached && it.first == voice.assetId }
+        check(!narrationAttached || voice.session == null || speech != null) { "朗读正在换章，请稍后再切换书源" }
+        openPrepared(PreparedChapter(prepared.asset, next, content), locator, savePosition = true, forceNewSession = true)
+        if (speech != null && ReaderNarrationService.activeSession?.second === speech.second) {
+            ignoredNarration = speech.second
+            ReaderNarrationService.command(this, ReaderNarrationService.STOP)
+        }
+        narrationAttached = false
+        narrating = false
         jumpHistory = jumpHistory.remember(origin, location())
         closePanel()
     }
@@ -451,38 +545,99 @@ class NativeTextReaderActivity : ComponentActivity() {
         if (narrating && !fromHere) { stopAloud(); return }
         val current = chapter ?: return
         val item = asset ?: return
+        val ticket = ReaderNarrationService.requests.reserve()
+        val pub = publication
+        val start = current.locator(offset).toString()
         followNarration = true
         lifecycleScope.launch {
-            val saved = if (fromHere) null else getSharedPreferences("reader_narration", MODE_PRIVATE)
-                .getString("resume:" + narrationBookKey(item.id, publication), null)
+            val preferences = getSharedPreferences("reader_narration", MODE_PRIVATE)
+            val saved = if (fromHere) null else (preferences.getString("resume:" + narrationBookKey(item.id, pub), null)
+                ?: pub?.let { preferences.getString("resume:" + LibraryRepository.digest(it.scope + ":" + it.workId), null) })
                 ?.let { runCatching { JSONObject(it) }.getOrNull() }
-            val legacy = if (fromHere) null else getSharedPreferences("reader_narration", MODE_PRIVATE).getString(item.id, null)
+            val legacy = if (fromHere) null else preferences.getString(item.id, null)
             val resumed = saved?.optString("asset")?.let { library.dao.asset(it) }
             val resumedPub = resumed?.let { novel.dao.publication(it.id) }
-            val sameBook = resumed != null && narrationBookKey(resumed.id, resumedPub) == narrationBookKey(item.id, publication)
+            if (asset?.id != item.id || chapter !== current) return@launch
+            val sameBook = resumed != null && narrationBookKey(resumed.id, resumedPub) == narrationBookKey(item.id, pub)
             val target = if (sameBook) resumed!!.id else item.id
             val locator = if (sameBook) saved!!.optJSONObject("locator")?.toString() else null
             ReaderNarrationService.command(this@NativeTextReaderActivity, ReaderNarrationService.PLAY, target,
-                locator ?: legacy ?: current.locator(offset).toString())
+                locator ?: legacy ?: start, ticket) { putExtra("book_key", narrationBookKey(item.id, pub)) }
         }
     }
+    private suspend fun sameNarrationBook(id: String): Boolean {
+        if (id == asset?.id) return true
+        val pub = novel.dao.publication(id) ?: return false
+        return pub.scope == publication?.scope && pub.workId == publication?.workId && pub.versionId == publication?.versionId
+    }
+
+    private fun canFollowSpeech() = followNarration && !busy && !menu && panel == null && excerpt == null &&
+        lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) && view?.canFollowSpeech == true
+
+    private fun detachSpeechPosition() {
+        followNarration = false
+        followJob?.cancel()
+        view?.highlightSentence(null)
+    }
+
     private fun followSpeech() {
-        val playing = ReaderNarrationService.state.value
-        val id = playing.assetId ?: return
-        val locator = playing.locator?.let(::JSONObject) ?: return
+        val current = ReaderNarrationService.state.value.session ?: return
+        closePanel()
         followNarration = true
-        lifecycleScope.launch {
-            val item = library.dao.asset(id) ?: return@launch
-            open(item, locator)
-            closePanel()
+        followJob?.cancel()
+        view?.postOnAnimation {
+            if (followNarration && !busy && panel == null && excerpt == null && !menu) {
+                view?.gesturesEnabled = true
+                loadSpeechPosition(current)
+            }
+        }
+    }
+
+    private fun loadSpeechPosition(expected: Long) {
+        if (followJob?.isActive == true) return
+        followJob = lifecycleScope.launch {
+            try {
+                while (isActive && canFollowSpeech()) {
+                    val state = ReaderNarrationService.state.value.takeIf { it.session == expected } ?: return@launch
+                    val id = state.assetId ?: return@launch
+                    if (!sameNarrationBook(id)) return@launch
+                    val locator = state.locator?.let(::JSONObject) ?: return@launch
+                    val chapterId = locator.optJSONObject("native_text")?.optString("chapter_id") ?: return@launch
+                    val current = chapter
+                    if (id == asset?.id && current != null && current.ref.id == chapterId) {
+                        val latest = ReaderNarrationService.state.value.locationFor(expected, id, chapterId) ?: continue
+                        if (canFollowSpeech()) view?.followSpeech(current.restore(latest), state.playing)
+                        return@launch
+                    }
+                    val item = library.dao.asset(id) ?: return@launch
+                    val pub = novel.dao.publication(id)
+                    val content = source.chapter(item, pub, locator.optString("href"))
+                    if (content.ref.id != chapterId) return@launch
+                    openPrepared(PreparedChapter(item, pub, content), locator, following = expected)
+                    if (chapter?.ref?.id == chapterId || ReaderNarrationService.activeSession?.first != ReaderNarrationService.state.value.assetId) return@launch
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { message = "暂时无法回到朗读位置" }
         }
     }
 
     @Composable private fun Chrome() {
-        MaterialTheme(colorScheme = readerColorScheme(style.paper)) {
+        MaterialTheme(colorScheme = readerColorScheme(appearance.paper)) {
             val writerError by ProgressWriter.error.collectAsState()
             val snackbar = remember { SnackbarHostState() }
             val sourceState = remember(publication?.scope, publication?.workId) { NovelReaderSourceState() }
+            var wordOptions by remember(asset?.id, chapter) { mutableStateOf<NativeMentionQuery?>(null) }
+            wordOptions?.let { selected ->
+                val current = chapter
+                val id = asset?.id
+                if (id != null && current != null && selected.boundary.accepts(current)) {
+                    ReaderSelectionOptions(readerBookSettingsKey(id, publication), current, selected, novel, publication,
+                        close = { wordOptions = null }, refresh = {
+                            view?.refreshWords()
+                            if (readerSearch.confirmedOnly) readerSearch.edit(readerSearch.query.value, false)
+                        })
+                }
+            }
             fun showPanel(target: String) {
                 if (target == "书源") sourceState.selectedVersion = null
                 panel = target
@@ -519,9 +674,9 @@ class NativeTextReaderActivity : ComponentActivity() {
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { /* Cached rules remain available when offline or on an older service. */ }
             }
-            BoxWithConstraints(Modifier.fillMaxSize().background(Color(style.paper.background))
+            BoxWithConstraints(Modifier.fillMaxSize().background(Color(appearance.paper.background))
                 .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))) {
-                ReaderPaperBackground(style, Modifier.matchParentSize())
+                ReaderPaperBackground(appearance, Modifier.matchParentSize())
                 val density = LocalDensity.current
                 val paperTopInset = WindowInsets.statusBars.getTop(density)
                 val paperBottomInset = if (style.fullScreen) 0 else WindowInsets.navigationBars.getBottom(density)
@@ -529,12 +684,29 @@ class NativeTextReaderActivity : ComponentActivity() {
                 AndroidView(factory = { context -> NativeTextView(context).also { reader ->
                     view = reader
                     reader.onMenu = ::toggleMenu; reader.onBoundary = ::boundary; reader.onPosition = ::positionChanged
-                    reader.onSettings = ::update
+                    reader.onSettings = { gesture ->
+                        update(style.copy(fontSize = gesture.fontSize, brightness = gesture.brightness))
+                    }
                     reader.onReadFromSelection = { point ->
-                        chapter?.let { ReaderNarrationService.command(this@NativeTextReaderActivity, ReaderNarrationService.PLAY,
-                            asset?.id, it.locator(point).toString()) }
+                        followNarration = true
+                        asset?.let { item -> chapter?.let { current ->
+                            ReaderNarrationService.command(this@NativeTextReaderActivity, ReaderNarrationService.PLAY,
+                                item.id, current.locator(point).toString()) {
+                                putExtra("book_key", narrationBookKey(item.id, publication))
+                            }
+                        } }
                     }
                     reader.onExcerpt = { text, position -> excerpt = text to position }
+                    reader.onWordOptions = { selected -> if (!busy) wordOptions = selected }
+                    reader.onEarlierMentions = { selected, lookup ->
+                        val item = asset
+                        val current = chapter
+                        if (item != null && current != null && current.ref.id == selected.ref.id &&
+                            current.layoutHash == selected.layoutHash && lookup.boundary.accepts(current) && !busy) {
+                            earlierQuery = nativeSearchTarget(item, publication, lookup.boundary) to lookup
+                            showPanel("前面出现过吗")
+                        } else message = "章节已变化，请重新选择正文"
+                    }
                     reader.onBrightnessPreview = { brightness -> window.attributes = window.attributes.apply { screenBrightness = brightness ?: style.brightness } }
                     reader.onError = { fatal = it; busy = false }
                     reader.onReady = ready@{
@@ -552,9 +724,11 @@ class NativeTextReaderActivity : ComponentActivity() {
                         }
                         if (saveAfterLayout) { saveAfterLayout = false; positionChanged(reader.readingOffset, true) }
                     }
-                    pendingShow?.let { (content, title, restored) -> reader.show(content, title, restored, style); pendingShow = null }
+                    pendingShow?.let { (content, title, restored) -> reader.show(content, title, restored, appearance); pendingShow = null }
                 } }, update = {
-                    it.gesturesEnabled = !busy && !menu && panel == null && excerpt == null
+                    it.onWordOptions = { selected -> if (!busy) wordOptions = selected }
+                    it.wordScope = asset?.let { item -> readerBookSettingsKey(item.id, publication) }
+                    it.gesturesEnabled = !busy && !menu && panel == null && excerpt == null && wordOptions == null
                     it.setPaperInsets(paperTopInset, paperBottomInset)
                 }, modifier = Modifier.fillMaxSize().statusBarsPadding()
                     .then(if (style.fullScreen) Modifier else Modifier.navigationBarsPadding()))
@@ -583,6 +757,7 @@ class NativeTextReaderActivity : ComponentActivity() {
                             onPanel = ::showPanel,
                             conflict = if (state?.conflictJson?.isNotBlank() == true) ({
                                 FlowRow(Modifier.padding(horizontal = 12.dp)) {
+                                    TextButton(onClick = { showPanel("核对进度") }, enabled = !busy) { Text("核对原文") }
                                     TextButton(onClick = { resolve(false) }, enabled = !busy) { Text("保留本机进度") }
                                     TextButton(onClick = { resolve(true) }, enabled = !busy) { Text("使用云端进度") }
                                 }
@@ -592,7 +767,8 @@ class NativeTextReaderActivity : ComponentActivity() {
                         NativeReaderControls(chapter?.ref?.title.orEmpty(), pageLabel,
                             (offset.toFloat() / (chapter?.text?.length ?: 1).coerceAtLeast(1)).coerceIn(0f, 1f),
                             menu && !busy && chapter != null, narrating, jumpHistory.locations.isNotEmpty(),
-                            onReturn = ::returnFromJump, onSeek = ::seekChapter, onPrevious = { skipChapter(-1) }, onNext = { skipChapter(1) },
+                            onReturn = { returnFromJump() }, onForward = if (jumpHistory.forward.isEmpty()) null else ({ returnFromJump(true) }),
+                            onSeek = ::seekChapter, onPrevious = { skipChapter(-1) }, onNext = { skipChapter(1) },
                             onSpeak = { speak() }, onPanel = ::showPanel, compact = compactControls)
                     }
                 if (panel == null) SnackbarHost(snackbar, Modifier.align(if (menu) Alignment.Center else Alignment.BottomCenter)
@@ -612,10 +788,13 @@ class NativeTextReaderActivity : ComponentActivity() {
                             IconButton(onClick = { panel = null; applyWindow() }) { Icon(Icons.Rounded.Close, "关闭面板") }
                         }
                         when (panel) {
+                            "核对进度" -> state?.takeIf { it.conflictJson.isNotBlank() }?.let { snapshot ->
+                                NovelProgressComparison(novel, snapshot) { panel = null; applyWindow() }
+                            } ?: Text("进度已更新")
                             "听读" -> NarrationControls(onFromHere = { speak(true) }, onFollow = ::followSpeech, onContinue = { speak() })
                             "排版" -> Column(Modifier.weight(1f)) {
                                 Row {
-                                    TextButton(onClick = { store.followDefaults(); style = store.load(); view?.configure(style); applyWindow() }) { Text("跟随默认") }
+                                    TextButton(onClick = { store.followDefaults(); style = store.load(); view?.configure(appearance); applyWindow() }) { Text("跟随默认") }
                                     TextButton(onClick = { store.makeDefault(style) }) { Text("设为默认排版") }
                                 }
                                 FlowRow {
@@ -638,10 +817,20 @@ class NativeTextReaderActivity : ComponentActivity() {
                                     TextButton(onClick = { panel = "目录" }) { Text("目录") }
                                     TextButton(onClick = { panel = "书签" }) { Text("书签与摘录") }
                                 }
-                                NativeReaderContentsPanel(item, publication, content, source, novel, !busy, ::openChapter)
+                                NativeReaderContentsPanel(item, publication, content, source, novel, !busy, ::openChapter) { point ->
+                                    if (chapter === content && !busy) {
+                                        val origin = location()
+                                        view?.seek(point)
+                                        jumpHistory = jumpHistory.remember(origin, location())
+                                        closePanel()
+                                    }
+                                }
                             } }
                             "书源" -> publication?.let { pub -> chapter?.let { content ->
-                                NovelReaderSourcesPanel(novel, pub, asset?.title.orEmpty(), content.ref.title, !busy, sourceState, content.ref.id, content.ref.rowOffset, ::switchSource)
+                                NovelReaderSourcesPanel(novel, pub, asset?.title.orEmpty(), content.ref.title, !busy, sourceState,
+                                    content.ref.id, content.ref.rowOffset,
+                                    onVerifiedOpen = { version, chapterId, hash -> switchSource(version, chapterId, hash) },
+                                    onOpen = { version, chapterId -> switchSource(version, chapterId) })
                             } }
                             "替换" -> NovelTextRulesPanel(novel, publication?.scope,
                                 sample = view?.selectedText?.takeIf(String::isNotBlank) ?: chapter?.let { it.originalText ?: it.text }.orEmpty(),
@@ -650,8 +839,22 @@ class NativeTextReaderActivity : ComponentActivity() {
                                     invalidateSource(); panel = null
                                     navigate { asset?.let { open(it, locator) } }
                                 })
+                            "前面出现过吗" -> earlierQuery?.let { (origin, lookup) ->
+                                val item = asset
+                                val current = chapter
+                                if (item == null || current == null || current.ref.id != lookup.boundary.chapterId ||
+                                    !lookup.boundary.accepts(current) || nativeSearchTarget(item, publication, lookup.boundary) != origin) {
+                                    Text("章节已变化，请重新选择正文")
+                                } else NativeMentionsPanel(item, publication, source, lookup, !busy) { hit ->
+                                    preview = NativeReaderLocation(hit.assetId, hit.locator)
+                                }
+                            }
                             "搜索" -> asset?.let { item ->
-                                NativeReaderSearchPanel(item, publication, source, !busy, chapter?.let { it.ref.ordinal to offset }, session = readerSearch) { hit -> jumpTo(NativeReaderLocation(hit.assetId, hit.locator)) }
+                                chapter?.let { current ->
+                                    NativeReaderSearchPanel(item, publication, source, !busy, current.searchBoundary(offset), session = readerSearch) { hit ->
+                                        preview = NativeReaderLocation(hit.assetId, hit.locator)
+                                    }
+                                }
                             }
                             "书签" -> asset?.let {
                                 TextButton(onClick = { panel = "目录" }) { Text("返回目录") }
@@ -663,7 +866,7 @@ class NativeTextReaderActivity : ComponentActivity() {
                                 }
                                 val marks by library.dao.annotationsForAssets(bookmarkAssets).collectAsState(emptyList())
                                 NativeReaderBookmarks(marks, !busy, onOpen = { mark ->
-                                    jumpTo(NativeReaderLocation(mark.assetId, mark.locatorJson))
+                                    preview = NativeReaderLocation(mark.assetId, mark.locatorJson)
                                 }, onDelete = { mark -> lifecycleScope.launch {
                                     deleteReaderBookmark(library, mark, snackbar)
                                 } })
@@ -687,6 +890,10 @@ class NativeTextReaderActivity : ComponentActivity() {
             }
             val failed = unavailableChapter
             val pub = publication
+            preview?.let { location ->
+                CachedRevisitDialog(novel, location.assetId, location.locator, pub?.scope, pub?.workId, pub?.versionId,
+                    onDismiss = { preview = null }, onContinued = ::continuePreview, canContinue = !busy)
+            }
             if (failed != null && pub != null) NovelChapterRecoveryDialog(
                 failed, pub.versionId,
                 load = { novel.live(novel.connection(pub.scope), listOf("chapters", failed.id, "alternatives")) },
@@ -704,7 +911,13 @@ class NativeTextReaderActivity : ComponentActivity() {
                 },
             )
             excerpt?.let { (text, position) -> AlertDialog(onDismissRequest = { excerpt = null }, title = { Text("摘录") }, text = { androidx.compose.foundation.text.selection.SelectionContainer { Text(if (text.length > 1000) "最多保存 1000 字，请返回缩短选区。\n\n$text" else text) } },
-                confirmButton = { TextButton(enabled = !savingMark && text.length <= 1000, onClick = { chapter?.let { mark(it.locator(position).put("selection_end", it.canonicalOffset(position + text.length, end = true)), text) } }) { Text("保存摘录") } },
+                confirmButton = { TextButton(enabled = !savingMark && text.length <= 1000, onClick = {
+                    chapter?.let { current ->
+                        val selected = current.mentionQuery(position, position + text.length) ?: return@let
+                        mark(current.locator(position).put("selection_end", selected.endExclusive)
+                            .put("original_quote", selected.original), text)
+                    }
+                }) { Text("保存摘录") } },
                 dismissButton = { TextButton(onClick = { (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("正文", text)); message = "已复制正文"; excerpt = null }) { Text("复制") } }) }
         }
     }
@@ -713,14 +926,42 @@ class NativeTextReaderActivity : ComponentActivity() {
         outState.putInt("search_index", readerSearch.list.firstVisibleItemIndex)
         outState.putInt("search_pixels", readerSearch.list.firstVisibleItemScrollOffset)
         outState.putBoolean("search_executed", readerSearch.executed)
-        outState.putString("search_query", readerSearch.query.value); outState.putBoolean("search_future", readerSearch.includeFuture.value); outState.putString("jump_history", jumpHistory.toJson()); chapter?.let { outState.putString("native_locator", it.locator(offset).toString()) }; asset?.let { outState.putString("active_asset", it.id) }; super.onSaveInstanceState(outState) }
+        outState.putBoolean("search_confirmed_only", readerSearch.confirmedOnly)
+        outState.putString("search_query", readerSearch.query.value); outState.putString("jump_history", jumpHistory.toJson()); chapter?.let { outState.putString("native_locator", it.locator(offset).toString()) }; asset?.let { outState.putString("active_asset", it.id) }; super.onSaveInstanceState(outState) }
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (style.volumeToTurn && !menu && panel == null && excerpt == null && !narrating && keyCode in setOf(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN)) { if (event.repeatCount == 0) view?.turn(if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) 1 else -1); return true }
         return super.onKeyDown(keyCode, event)
     }
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean = if (style.volumeToTurn && !menu && panel == null && excerpt == null && !narrating && keyCode in setOf(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN)) true else super.onKeyUp(keyCode, event)
-    override fun onStart() { super.onStart(); chapter?.let { prefetchFollowing(publication, it.ref.rowOffset) } }
-    override fun onStop() { prefetch?.cancel(); warmedChapters.clear(); view?.pause(); if (publication != null) lifecycleScope.launch { ProgressWriter.flush(); NovelRepository.schedule(this@NativeTextReaderActivity) }; super.onStop() }
+    private var foregroundCheck: Job? = null
+    private var checkAgain = false
+    private var foregroundGeneration = 0L
+    override fun onStart() {
+        super.onStart()
+        chapter?.let { prefetchFollowing(publication, it.ref.rowOffset) }
+        if (publication == null || preview != null) return
+        if (foregroundCheck?.isActive == true) { checkAgain = true; return }
+        foregroundCheck = lifecycleScope.launch {
+            do {
+                checkAgain = false
+                val generation = foregroundGeneration
+                val pub = publication ?: break
+                try {
+                    novel.checkForeground(pub) { foregroundGeneration == generation && publication == pub && preview == null }
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) { /* Offline reading remains available. */ }
+            } while (checkAgain)
+        }
+    }
+    override fun onStop() {
+        foregroundGeneration++
+        checkAgain = false
+        prefetch?.cancel()
+        warmedChapters.clear()
+        view?.pause()
+        if (publication != null) lifecycleScope.launch { ProgressWriter.flush(); NovelRepository.schedule(this@NativeTextReaderActivity) }
+        super.onStop()
+    }
     override fun onDestroy() { view?.dispose(); view = null; super.onDestroy() }
 
 }

@@ -5,6 +5,17 @@ import java.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import org.w3c.dom.Element
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+internal class NovelFileChanged : java.io.IOException("书目文件已变化，请刷新书目后重新下载")
+
+internal fun HttpUrl.novelFileRevision(): String? {
+    if (!encodedPath.endsWith("/file") || !encodedPath.contains("/api/v1/opds/assets/")) return null
+    val values = queryParameterValues("revision")
+    if (values.isEmpty()) return null
+    return values.singleOrNull()?.takeIf { it.matches(Regex("[a-f0-9]{64}")) } ?: throw NovelFileChanged()
+}
 
 data class CatalogEntry(val id: String, val title: String, val author: String = "", val format: String = "", val navigation: String? = null,
     val acquisition: String? = null, val cover: String? = null, val locator: String = id)
@@ -43,11 +54,17 @@ object OpdsCatalog {
             val nav = links.firstOrNull { it.getAttribute("type").contains("atom+xml") || it.getAttribute("type").contains("opds+json") }
             if (download == null && nav == null) return@mapNotNull null
             val id = entry.value("id").ifBlank { (download ?: nav)!!.getAttribute("href") }
+            val file = download?.let { resolve(it.base(entryBase), it.getAttribute("href")) }
+            file?.toHttpUrlOrNull()?.novelFileRevision()?.let { revision ->
+                val digests = entry.children("identifier").map { it.textContent.trim() }
+                    .filter { it.startsWith("urn:sha256:") }.distinct()
+                if (digests.isNotEmpty() && digests.singleOrNull() != "urn:sha256:$revision") throw NovelFileChanged()
+            }
             val cover = links.firstOrNull { it.getAttribute("rel") in setOf("http://opds-spec.org/image", "http://opds-spec.org/image/thumbnail") }
             CatalogEntry(id, entry.value("title"), entry.children("author").joinToString("、") { it.value("name") },
                 download?.let { format(it.getAttribute("type"), it.getAttribute("href")) }.orEmpty(),
                 if (download == null) nav?.let { resolve(it.base(entryBase), it.getAttribute("href")) } else null,
-                download?.let { resolve(it.base(entryBase), it.getAttribute("href")) }, cover?.let { resolve(it.base(entryBase), it.getAttribute("href")) }, locator(url, id))
+                file, cover?.let { resolve(it.base(entryBase), it.getAttribute("href")) }, locator(url, id))
         }, root.children("link").firstOrNull { it.getAttribute("rel") == "next" }?.let { resolve(it.base(base), it.getAttribute("href")) })
     }
     private fun parseJson(root: JSONObject, url: String): CatalogPage {

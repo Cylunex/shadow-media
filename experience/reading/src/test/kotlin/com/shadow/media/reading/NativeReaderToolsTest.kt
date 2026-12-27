@@ -37,8 +37,155 @@ class NativeReaderToolsTest {
         assertEquals(text.indexOf("龙门"), content.restore(JSONObject(forward[1].locator)))
         assertTrue(forward[0].preview.contains("龍門ＡＢＣ"))
         val backward = searchNativeText(entries, "龍門ＡＢＣ", before = 0 to text.indexOf("再現")).last().hits
-        assertEquals(forward.map { it.locator }.reversed(), backward.map { it.locator })
+        assertEquals(forward.map { content.restore(JSONObject(it.locator)) }.reversed(),
+            backward.map { content.restore(JSONObject(it.locator)) })
+        assertTrue(backward.none { "再現" in it.locator || "再現" in it.preview })
         assertEquals(text, content.text)
+    }
+
+    @Test fun expandingAndShorteningDisplayWordsUseCanonicalHalfOpenBoundaries() = runBlocking {
+        val text = "😀甲乙𠀀心谜底"
+        val projection = ChineseDictionary(mapOf("甲" to "第一句话", "乙𠀀" to "中")).project(text)
+        val rendered = chapter(0, text).copy(text = projection.rendered, projection = projection)
+        val entry = NativeSearchEntry("a", rendered.ref) { rendered }
+        suspend fun find(query: String, displayOffset: Int): List<NativeSearchHit> {
+            val current = rendered.searchBoundary(displayOffset)
+            return searchNativeText(listOf(entry), query, before = current.position, current = current).last().hits
+        }
+        assertTrue(find("😀", 0).isEmpty())
+        assertTrue(find("😀", 1).isEmpty())
+        assertTrue(find("甲", rendered.text.indexOf("一")).isEmpty())
+        assertTrue(find("甲乙", rendered.text.indexOf("中")).isEmpty())
+        val cutoff = rendered.text.indexOf("心")
+        assertTrue(find("𠀀心", cutoff).isEmpty())
+        val hit = find("乙𠀀", cutoff).single()
+        assertEquals("😀甲乙𠀀", hit.preview)
+        assertFalse(hit.locator.contains("心"))
+        val locator = JSONObject(hit.locator)
+        assertEquals("乙𠀀", locator.getJSONObject("text").getString("after"))
+        assertEquals(text.indexOf("乙"), locator.getJSONObject("native_text").getInt("offset"))
+        assertEquals(text.indexOf("心"), locator.getInt("selection_end"))
+        assertEquals(text.indexOf("心"), locator.getInt("search_before"))
+        assertEquals(rendered.text.indexOf("中"), rendered.restore(locator))
+    }
+
+    @Test fun searchRejectsStaleOrAmbiguousCopiesOfTheCurrentChapter() = runBlocking {
+        val content = chapter(0, "甲乙后文")
+        val boundary = content.searchBoundary(2)
+        val entries = listOf(
+            content.copy(text = "甲乙已替换"),
+            content.copy(version = "other"),
+            content.copy(ref = content.ref.copy(id = "sibling")),
+            content.copy(rulesRevision = content.rulesRevision + 1),
+        ).map { row -> NativeSearchEntry("a", row.ref) { row } }
+        val result = searchNativeText(entries, "甲", before = boundary.position, current = boundary).last()
+        assertTrue(result.hits.isEmpty())
+        assertEquals(entries.size, result.skipped)
+    }
+
+    @Test fun restoringAndRebindingSearchNeverWidensTheReadRangeOrReusesOldPreviews() = runBlocking {
+        val content = chapter(0, "星光未读")
+        val entry = NativeSearchEntry("a", content.ref) { content }
+        val target = NativeSearchTarget("one", "work", "a", "revision", null, content.searchBoundary(2))
+        val state = NativeSearchSession()
+        state.query.value = "星光"
+        state.executed = true
+        state.includeFuture.value = true
+        state.bind(target)
+        assertFalse(state.includeFuture.value)
+        assertTrue(state.executed)
+        suspend fun run() {
+            state.search(this@runBlocking) { listOf(entry) }
+            withTimeout(5000) { while (state.searching) delay(1) }
+        }
+        run()
+        state.preview = requireNotNull(state.result).hits.single()
+        assertEquals("星光", state.preview?.preview)
+        state.bind(target.copy(boundary = content.searchBoundary(0)))
+        assertNull(state.preview)
+        assertNull(state.result)
+        run()
+        assertTrue(requireNotNull(state.result).hits.isEmpty())
+        state.edit("未读", true)
+        run()
+        assertEquals(1, requireNotNull(state.result).hits.size)
+        state.bind(target.copy(scope = "two"))
+        assertFalse(state.includeFuture.value)
+        assertTrue(state.query.value.isEmpty())
+        assertNull(state.result)
+    }
+
+    @Test fun changingTheQueryCancelsAPendingLoadAndDropsItsPreview() = runBlocking {
+        val content = chapter(0, "星光")
+        val state = NativeSearchSession()
+        state.bind(NativeSearchTarget("one", "work", "a", "revision", null, content.searchBoundary(2)))
+        state.edit("星", false)
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        state.search(this) {
+            listOf(NativeSearchEntry("a", content.ref) {
+                started.complete(Unit)
+                try { awaitCancellation() } finally { cancelled.complete(Unit) }
+            })
+        }
+        withTimeout(5000) { started.await() }
+        state.edit("光", false)
+        withTimeout(5000) { cancelled.await() }
+        assertFalse(state.searching)
+        assertNull(state.result)
+        assertNull(state.preview)
+    }
+
+    @Test fun overlappingMatchesAreReversedWithoutChangingTheirCountOrSplittingSurrogates() = runBlocking {
+        for (word in listOf("哈", "😀")) {
+            val content = chapter(0, word.repeat(5))
+            val entry = NativeSearchEntry("a", content.ref) { content }
+            suspend fun offsets(before: Pair<Int, Int>?) =
+                searchNativeText(listOf(entry), word.repeat(2), before = before).last().hits.map {
+                    JSONObject(it.locator).getJSONObject("native_text").getInt("offset")
+                }
+            val expected = (0..3).map { it * word.length }
+            assertEquals(expected, offsets(null))
+            assertEquals(expected.reversed(), offsets(0 to content.text.length))
+        }
+    }
+
+    @Test fun backwardSelectionAndLongestAliasUseTheSameCanonicalHalfOpenOffsets() = runBlocking {
+        val text = "甲𠀀长风。\n小风来。谜底"
+        val content = chapter(0, text)
+        val selected = requireNotNull(content.mentionQuery(9, 3))
+        assertEquals(3, selected.boundary.position.second)
+        assertEquals(9, selected.endExclusive)
+        assertEquals("长风。\n小风", selected.original)
+        assertNull(content.mentionQuery(2, 5))
+        val entry = NativeSearchEntry("a", content.ref) { content }
+        val previous = searchNativeText(listOf(entry), "长风", before = 0 to 11,
+            aliases = listOf("小风", "长风。", "谜底")).last()
+        assertEquals(listOf(7 to 9, 3 to 6), previous.hits.map {
+            val locator = JSONObject(it.locator)
+            locator.getJSONObject("native_text").getInt("offset") to locator.getInt("selection_end")
+        })
+        assertTrue(previous.hits.none { "谜底" in it.locator || "谜底" in it.preview })
+    }
+
+    @Test fun selectionLooksBackAtThreeDistinctLocalContextsWithoutReadingTheNextChapter() = runBlocking {
+        val current = chapter(4, "这里有长风。长风之后是谜底")
+        val query = requireNotNull(current.mentionQuery(8, 6))
+        val loaded = mutableListOf<Int>()
+        val entries = (0..5).map { number ->
+            val content = when (number) {
+                4 -> current
+                3, 2 -> chapter(number, "同样的长风")
+                else -> chapter(number, "第 $number 次长风")
+            }
+            NativeSearchEntry("local", content.ref) { loaded += number; content }
+        }
+        val result = earlierMentions(entries, query, false).last()
+        assertEquals(listOf(4, 3, 2, 1), loaded)
+        assertEquals(4, result.scanned)
+        assertEquals(listOf("这里有长风。", "同样的长风", "第 1 次长风"), result.hits.map { it.preview })
+        assertTrue(result.hits.none { "谜底" in it.locator })
+        assertEquals(listOf("这里有长风。"), earlierMentions(entries, query, true).last().hits.map { it.preview })
     }
 
     @Test fun searchStopsLoadingChaptersAtTheResultLimitAndKeepsExactUnicodeAnchors() = runBlocking {

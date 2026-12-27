@@ -71,7 +71,7 @@ internal fun NovelDownloadPanel(repository: NovelRepository, connection: Catalog
                     message = "完整目录已缓存，可离线查找章节"
                 } }) { Text(if (directory == null) "缓存完整目录" else "刷新目录缓存") }
             }
-            Text("下载保存在本机，离开阅读页后继续；卷标题自动跳过。", style = MaterialTheme.typography.bodySmall)
+            Text("下载保存在本机，离开阅读页后继续。自动跳过不可读项。", style = MaterialTheme.typography.bodySmall)
             directory?.let { Text("已缓存 ${it.optInt("total")} 节目录", style = MaterialTheme.typography.labelSmall) }
             task?.let { value -> NovelDownloadProgress(value, !busy, online,
                 onPause = { execute { repository.downloads.pause(value) } },

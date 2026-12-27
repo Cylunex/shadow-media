@@ -91,6 +91,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -146,19 +147,12 @@ internal fun LegacyMediaRoot(
     onWarehouseBack: () -> Unit = viewModel::back,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val rootContext = androidx.compose.ui.platform.LocalContext.current
-    LaunchedEffect(state.screen) {
-        (rootContext.findActivity() as? MainActivity)?.setPlaybackActive(
-            state.screen == Screen.PLAYER || state.screen == Screen.EXTERNAL_PLAYER
-        )
-    }
     val mdcPageState = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     LaunchedEffect(state.selectedExternalSource?.id) {
         if (state.selectedExternalSource == null) mdcPageState.removeState("external-items")
     }
     val imageLoader = rememberEmbyImageLoader(state.session, container.clientIdentity)
     val videoControls = remember { VideoControlState() }
-    DisposableEffect(Unit) { onDispose { (rootContext.findActivity() as? MainActivity)?.setPlaybackActive(false) } }
     CompositionLocalProvider(LocalEmbyImageLoader provides imageLoader, LocalVideoControlState provides videoControls) {
         ShadowBackdrop(Modifier.fillMaxSize()) {
             AnimatedContent(
@@ -237,7 +231,8 @@ private fun ExternalPlayerScreen(
         ExternalPlaybackRuntime(context.applicationContext,
             entry.copy(startPositionMs = decoderResume?.positionMs ?: entry.startPositionMs), container.networkStorageRepository,
             startPlayWhenReady = (decoderResume?.playing ?: entry.playWhenReady) && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED),
-            onTerminalError = { position, playing -> if (!cached) viewModel.externalPlaybackFailed(entry.id, position, playing) })
+            telemetrySink = container.playbackTelemetry,
+            onTerminalError = { position, playing -> if (!cached) viewModel.externalPlaybackFailed(entry, position, playing) })
             .also {
                 it.player.setPlaybackSpeed(decoderResume?.speed ?: 1f)
                 if (onEnded != null && state.feedMode) it.player.repeatMode = androidx.media3.common.Player.REPEAT_MODE_ONE
@@ -249,14 +244,26 @@ private fun ExternalPlayerScreen(
     val inPip = (context.findActivity() as? MainActivity)?.inPictureInPicture == true
     ObserveVideoStart(container, state, runtime.player)
     var ended by remember(runtime) { mutableStateOf(false) }
+    var history by remember(runtime) { mutableStateOf(container.videoHistory.begin(entry.historyKey)) }
+    var presented by remember(runtime) { mutableStateOf(false) }
     LaunchedEffect(runtime, ended) {
-        if (ended && runtime.player.playWhenReady && !videoControls.sleepExpired &&
+        if (ended && presented && container.videoHistory.owns(history) &&
+            runtime.player.playWhenReady && !videoControls.sleepExpired &&
             lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) onEnded?.invoke()
     }
     val playbackError by runtime.error.collectAsStateWithLifecycle()
+    LaunchedEffect(runtime, playbackError) {
+        if (!cached && !presented && playbackError != null && !runtime.player.playWhenReady)
+            viewModel.pausedCandidateFailed(entry)
+    }
     val recovery by runtime.recovery.collectAsStateWithLifecycle()
     fun currentExternalPosition() = container.castPlayback.returnedPosition(entry.castKey)
         ?: runtime.player.currentPosition.coerceAtLeast(0L)
+    fun checkpoint(terminal: Boolean = false) {
+        if (!presented) return
+        container.recordExternalHistory(history, entry, runtime.player.currentPosition.coerceAtLeast(0L),
+            runtime.player.duration.takeIf { it > 0 }, ended = terminal)
+    }
     fun resumeFromCast() {
         val player = runtime.player
         if (!player.playWhenReady || player.playbackState != androidx.media3.common.Player.STATE_READY) return
@@ -267,22 +274,31 @@ private fun ExternalPlayerScreen(
     LaunchedEffect(runtime) {
         while (true) {
             kotlinx.coroutines.delay(5000)
-            entry.queueEntryId?.let { container.videoQueue.position(it, currentExternalPosition()) }
-            container.recordExternalHistory(entry, runtime.player.currentPosition.coerceAtLeast(0L), runtime.player.duration.takeIf { it > 0 })
+            if (presented && !history.ended && container.videoHistory.owns(history))
+                entry.queueEntryId?.let { container.videoQueue.position(it, currentExternalPosition()) }
+            checkpoint()
         }
     }
     DisposableEffect(runtime) {
         val listener = object : androidx.media3.common.Player.Listener {
-            private val started = android.os.SystemClock.elapsedRealtime()
-            private var healthy = false
+            private val clock = com.shadow.media.playback.PlaybackAttemptClock(android.os.SystemClock::elapsedRealtime, runtime.player.playWhenReady)
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying && history.ended && container.videoHistory.owns(history))
+                    history = container.videoHistory.begin(history.key)
+            }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 ended = playbackState == androidx.media3.common.Player.STATE_ENDED
+                if (ended) checkpoint(terminal = true)
                 if (playbackState == androidx.media3.common.Player.STATE_READY) resumeFromCast()
             }
             override fun onRenderedFirstFrame() {
-                if (!cached && !healthy) { healthy = true; viewModel.externalPlaybackHealthy(entry, android.os.SystemClock.elapsedRealtime() - started) }
+                if (clock.frame()) {
+                    presented = true
+                    if (!cached) viewModel.externalPlaybackHealthy(entry, requireNotNull(clock.firstFrameMs))
+                }
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                clock.active(playWhenReady)
                 if (playWhenReady) resumeFromCast()
             }
         }
@@ -304,7 +320,7 @@ private fun ExternalPlayerScreen(
                     runtime.setForeground(false)
                     resumeAfterBackground = runtime.player.playWhenReady
                     runtime.player.pause()
-                    container.recordExternalHistory(entry, runtime.player.currentPosition.coerceAtLeast(0L), runtime.player.duration.takeIf { it > 0 })
+                    checkpoint()
                 }
                 Lifecycle.Event.ON_START -> {
                     runtime.setForeground(true)
@@ -321,35 +337,26 @@ private fun ExternalPlayerScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            container.recordExternalHistory(
-                entry,
-                runtime.player.currentPosition.coerceAtLeast(0L),
-                runtime.player.duration.takeIf { it > 0 },
-            )
+            checkpoint()
             container.castPlayback.returnPositions.localPlayer(entry.castKey, attached = false)
             runtime.close()
         }
     }
 
+    val remoteSeek = rememberRemoteSeek(runtime, videoControls)
     Box(
         Modifier.fillMaxSize().background(Color.Black)
             .focusRequester(focusRequester)
+            .onFocusChanged { if (!it.isFocused) remoteSeek.cancel() }
             .onPreviewKeyEvent { event ->
-                if (videoControls.locked) return@onPreviewKeyEvent false
+                if (videoControls.locked || videoControls.panelOpen) return@onPreviewKeyEvent false
+                if (event.key == Key.DirectionLeft || event.key == Key.DirectionRight) {
+                    val player = runtime.player
+                    return@onPreviewKeyEvent remoteSeek.handle(event, player.currentPosition,
+                        if (player.isCurrentMediaItemSeekable) player.duration else 0L, player::seekTo)
+                }
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when (event.key) {
-                    Key.DirectionLeft -> {
-                        if (runtime.player.isCurrentMediaItemSeekable) {
-                            runtime.player.seekTo((runtime.player.currentPosition - TV_SEEK_STEP_MS).coerceAtLeast(0))
-                        }
-                        true
-                    }
-                    Key.DirectionRight -> {
-                        if (runtime.player.isCurrentMediaItemSeekable) {
-                            runtime.player.seekTo(runtime.player.currentPosition + TV_SEEK_STEP_MS)
-                        }
-                        true
-                    }
                     Key.Enter, Key.NumPadEnter, Key.Spacebar, Key.MediaPlayPause -> {
                         if (runtime.player.isPlaying) runtime.player.pause() else runtime.player.play()
                         true
@@ -361,6 +368,7 @@ private fun ExternalPlayerScreen(
     ) {
         Player(player = runtime.player, modifier = Modifier.fillMaxSize(), showControls = !videoControls.locked && !inPip)
         VideoSubtitles(runtime.player)
+        remoteSeek.target?.let { Text(formatDuration(it), Modifier.align(Alignment.Center).background(Color.Black).padding(12.dp), color = Color.White) }
         if (!inPip && !videoControls.locked) Row(
             modifier = Modifier.align(Alignment.TopCenter)
                 .fillMaxWidth()
@@ -375,7 +383,7 @@ private fun ExternalPlayerScreen(
             Column(Modifier.weight(1f)) {
                 Text(entry.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    if (cached) "离线副本" else "外部源 · 无 Emby 凭据",
+                    if (cached) "离线副本" else entry.lineDescription ?: "外部源 · 无 Emby 凭据",
                     color = Color.White.copy(alpha = 0.7f),
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -732,6 +740,15 @@ private fun FeedScreen(state: MainUiState, viewModel: MainViewModel, container: 
     }
 
     val videoControls = LocalVideoControlState.current
+    ObserveSeriesTrackPreferences(state)
+    var confirmation by remember(state.session, state.currentIndex, state.selectedSeries?.id) {
+        mutableStateOf<kotlinx.coroutines.CompletableDeferred<Boolean>?>(null)
+    }
+    confirmation?.let { decision ->
+        AlertDialog(onDismissRequest = { decision.complete(false) }, title = { Text("继续播放下一集？") },
+            confirmButton = { TextButton(onClick = { decision.complete(true) }) { Text("继续播放") } },
+            dismissButton = { TextButton(onClick = { decision.complete(false) }) { Text("停在这里") } })
+    }
     VerticalPager(
         state = pagerState,
         userScrollEnabled = !videoControls.locked,
@@ -739,7 +756,7 @@ private fun FeedScreen(state: MainUiState, viewModel: MainViewModel, container: 
         beyondViewportPageCount = 1,
         modifier = Modifier.fillMaxSize().background(Color.Black).onPreviewKeyEvent { event ->
             if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-            if (videoControls.locked) return@onPreviewKeyEvent false
+            if (videoControls.locked || videoControls.panelOpen || confirmation != null) return@onPreviewKeyEvent false
             val target = when (event.key) {
                 Key.DirectionDown, Key.PageDown -> (pagerState.currentPage + 1).coerceAtMost(state.items.lastIndex)
                 Key.DirectionUp, Key.PageUp -> (pagerState.currentPage - 1).coerceAtLeast(0)
@@ -755,9 +772,18 @@ private fun FeedScreen(state: MainUiState, viewModel: MainViewModel, container: 
         }
         val cached = state.cachedPlaybackEntry?.takeIf { page == state.currentIndex && it.id == item.id }
         val advance: suspend () -> Unit = advance@{
+            val settings = container.videoPreferences.settings.value
+            if (!settings.autoplayEpisodes || !state.detailQueue || state.nextDetailIndex(plan, page, cached) == null) return@advance
+            if (settings.confirmAutoplay) {
+                val decision = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                confirmation = decision
+                try { if (!decision.await()) return@advance }
+                finally { if (confirmation === decision) confirmation = null }
+            }
             val next = nextPlayableEpisode(plan, page, cached, com.shadow.media.model.NetworkPolicy.offlineOnly,
                 { viewModel.state.value }, { viewModel.offlineVideo(it) != null }) ?: return@advance
-            if (!pagerState.isScrollInProgress && pagerState.settledPage == page && !videoControls.sleepExpired &&
+            if (container.videoPreferences.settings.value.autoplayEpisodes && !pagerState.isScrollInProgress &&
+                pagerState.settledPage == page && !videoControls.sleepExpired &&
                 lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) pagerState.scrollToPage(next)
         }
         FeedPage(
@@ -775,7 +801,10 @@ private fun FeedScreen(state: MainUiState, viewModel: MainViewModel, container: 
             onRetry = viewModel::retryPlayback,
             onRetryCurrent = viewModel::retryPlayback,
             onResolutionPause = viewModel::toggleResolutionPause,
-            onTerminalError = viewModel::recoverPlayback,
+            onTerminalError = { position, message ->
+                if (plan != null && viewModel.state.value.playbackPlan === plan &&
+                    viewModel.state.value.screen == Screen.PLAYER) viewModel.recoverPlayback(position, message)
+            },
             onRetryFeed = viewModel::loadMoreFeed,
             onEnded = advance,
             cachedPlayer = if (cached == null) null else {
@@ -995,6 +1024,11 @@ private fun ActivePlayer(
         ).also { it.player.setPlaybackSpeed(decoderResume?.speed ?: 1f) }
     }
     ObserveVideoStart(container, state, runtime.player)
+    ObserveFeedPlayer(feedPreload, plan, runtime.player)
+    var history by remember(runtime) {
+        mutableStateOf(container.videoHistory.begin(com.shadow.media.model.MediaKey(session.providerId, item.id)))
+    }
+    ObserveFollowingCompletion(session.providerId, item, runtime.player) { runtime.presented && container.videoHistory.owns(history) }
     val castKey = remember(session.providerId, item.id) { CastKey(session.providerId, item.id) }
     fun currentEmbyPosition() = container.castPlayback.returnedPosition(castKey) ?: runtime.currentPositionMs
     fun resumeFromCast() {
@@ -1004,9 +1038,16 @@ private fun ActivePlayer(
     }
     val syncOwner = container.deviceHandoff.accountId
     LaunchedEffect(runtime, syncOwner) {
-        if (syncOwner != null) lifecycleOwner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            var saved: Long? = null
             while (true) {
-                container.deviceHandoff.observe(session.providerId, item.id, item.name, currentEmbyPosition())
+                if (runtime.presented && !history.ended && container.videoHistory.owns(history)) {
+                    val position = currentEmbyPosition()
+                    if (runtime.player.isPlaying && saved != position) {
+                        container.recordEmbyHistory(history, session, item, position, runtime.durationMs)
+                        saved = position
+                    } else if (syncOwner != null) container.deviceHandoff.observe(session.providerId, item.id, item.name, position)
+                }
                 delay(3000)
             }
         }
@@ -1019,16 +1060,22 @@ private fun ActivePlayer(
     var showDiagnostics by remember(runtime) { mutableStateOf(false) }
     var ended by remember(runtime) { mutableStateOf(false) }
     LaunchedEffect(runtime, ended) {
-        if (ended && runtime.player.playWhenReady && !videoControls.sleepExpired &&
+        if (ended && runtime.presented && container.videoHistory.owns(history) &&
+            runtime.player.playWhenReady && !videoControls.sleepExpired &&
             lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-            container.recordEmbyHistory(session, item, runtime.currentPositionMs, runtime.durationMs)
             onEnded()
         }
     }
     DisposableEffect(runtime) {
         val listener = object : androidx.media3.common.Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying && history.ended && container.videoHistory.owns(history))
+                    history = container.videoHistory.begin(history.key)
+            }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 ended = playbackState == androidx.media3.common.Player.STATE_ENDED
+                if (ended && runtime.presented) container.recordEmbyHistory(history, session, item,
+                    runtime.currentPositionMs, runtime.durationMs, ended = true)
                 if (playbackState == androidx.media3.common.Player.STATE_READY) resumeFromCast()
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -1071,27 +1118,24 @@ private fun ActivePlayer(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            container.recordEmbyHistory(session, item, runtime.currentPositionMs, runtime.durationMs)
+            if (runtime.presented) container.recordEmbyHistory(history, session, item, runtime.currentPositionMs, runtime.durationMs)
             container.castPlayback.returnPositions.localPlayer(castKey, attached = false)
             runtime.close()
         }
     }
 
+    val remoteSeek = rememberRemoteSeek(runtime, videoControls)
     Box(
         Modifier.fillMaxSize()
             .focusRequester(focusRequester)
+            .onFocusChanged { if (!it.isFocused) remoteSeek.cancel() }
             .onPreviewKeyEvent { event ->
-                if (videoControls.locked) return@onPreviewKeyEvent false
+                if (videoControls.locked || videoControls.panelOpen) return@onPreviewKeyEvent false
+                if (event.key == Key.DirectionLeft || event.key == Key.DirectionRight)
+                    return@onPreviewKeyEvent remoteSeek.handle(event, runtime.currentPositionMs,
+                        if (runtime.isSeekSupported) runtime.durationMs else 0L, runtime::seekTo)
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when (event.key) {
-                    Key.DirectionLeft -> {
-                        runtime.seekTo(runtime.currentPositionMs - TV_SEEK_STEP_MS)
-                        true
-                    }
-                    Key.DirectionRight -> {
-                        runtime.seekTo(runtime.currentPositionMs + TV_SEEK_STEP_MS)
-                        true
-                    }
                     Key.Enter, Key.NumPadEnter, Key.Spacebar, Key.MediaPlayPause -> {
                         if (runtime.player.isPlaying) runtime.player.pause() else runtime.player.play()
                         true
@@ -1103,6 +1147,7 @@ private fun ActivePlayer(
     ) {
         Player(player = runtime.player, modifier = Modifier.fillMaxSize())
         VideoSubtitles(runtime.player)
+        remoteSeek.target?.let { Text(formatDuration(it), Modifier.align(Alignment.Center).background(Color.Black).padding(12.dp), color = Color.White) }
 
         if (!inPip && !videoControls.locked) FilledTonalButton(
             onClick = { showDiagnostics = !showDiagnostics },
@@ -1230,7 +1275,6 @@ private fun PlaybackControls(
     var isPlaying by remember(player) { mutableStateOf(false) }
     var canSeek by remember(player) { mutableStateOf(false) }
     var isScrubbing by remember(player) { mutableStateOf(false) }
-    val activeSegment = segments.firstOrNull { positionMs in it.startMs until it.endMs }
 
     LaunchedEffect(player) {
         while (isActive) {
@@ -1239,6 +1283,7 @@ private fun PlaybackControls(
             if (!isScrubbing) positionMs = runtime.currentPositionMs
             isPlaying = player.isPlaying
             canSeek = runtime.isSeekSupported && duration > 0
+            if (!canSeek) isScrubbing = false
             delay(250L)
         }
     }
@@ -1259,20 +1304,22 @@ private fun PlaybackControls(
             overflow = TextOverflow.Ellipsis,
         )
         Text(item.episodeLabel(), color = Color.White.copy(alpha = 0.68f), maxLines = 1)
-        Slider(
-            value = positionMs.coerceIn(0L, durationMs.coerceAtLeast(0L)).toFloat(),
-            onValueChange = {
-                isScrubbing = true
-                positionMs = it.toLong()
-            },
-            onValueChangeFinished = {
-                if (canSeek) runtime.seekTo(positionMs)
-                isScrubbing = false
-            },
-            valueRange = 0f..durationMs.coerceAtLeast(1L).toFloat(),
-            enabled = canSeek,
-            modifier = Modifier.fillMaxWidth(),
-        )
+        androidx.compose.runtime.key(player, item.id) {
+            Slider(
+                value = positionMs.coerceIn(0L, durationMs.coerceAtLeast(0L)).toFloat(),
+                onValueChange = {
+                    isScrubbing = true
+                    positionMs = it.toLong()
+                },
+                onValueChangeFinished = {
+                    if (isScrubbing && canSeek && runtime.isSeekSupported && runtime.durationMs > 0) runtime.seekTo(positionMs)
+                    isScrubbing = false
+                },
+                valueRange = 0f..durationMs.coerceAtLeast(1L).toFloat(),
+                enabled = canSeek,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -1316,13 +1363,7 @@ private fun PlaybackControls(
                 Spacer(Modifier.size(6.dp))
                 Text("保存时刻")
             }
-            if (activeSegment != null && canSeek) {
-                TextButton(onClick = { runtime.seekTo(activeSegment.endMs) }) {
-                    Icon(Icons.Rounded.SkipNext, null)
-                    Spacer(Modifier.size(6.dp))
-                    Text(activeSegment.type.skipLabel())
-                }
-            } else {
+            SegmentSkipControls(runtime, segments, positionMs, durationMs, isPlaying, isScrubbing, canSeek, runtime::seekTo) {
                 TextButton(
                     onClick = { onSaveSegment(SegmentType.INTRO, 0L, positionMs) },
                     enabled = positionMs >= 5_000,

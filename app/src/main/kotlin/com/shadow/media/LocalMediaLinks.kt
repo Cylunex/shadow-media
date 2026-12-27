@@ -14,7 +14,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.shadow.media.database.ShadowMediaDatabase
 import com.shadow.media.library.novelScope
-import com.shadow.media.reading.ReaderActivity
+import com.shadow.media.reading.CachedRevisitDialog
 
 internal sealed interface LocalMediaLink {
     data class Commute(val minutes: Int) : LocalMediaLink
@@ -60,8 +60,15 @@ internal fun shareSaved(context: Context, kind: String, id: String, title: Strin
                     .collectAsStateWithLifecycle(null)
                 note?.let { mark ->
                     Text(mark.note)
-                    Button(onClick = { context.startActivity(Intent(context, ReaderActivity::class.java)
-                        .putExtra("assetId", mark.assetId).putExtra("novelLocator", mark.locatorJson)) }) { Text("回到原文") }
+                    val publication by produceState<com.shadow.media.database.NovelPublicationEntity?>(null, mark.assetId) {
+                        value = container.novel.dao.publication(mark.assetId)?.takeIf { it.scope in scopes }
+                    }
+                    var preview by remember(mark) { mutableStateOf(false) }
+                    Button(enabled = publication != null, onClick = { preview = true }) { Text("只读查看原文") }
+                    if (preview) publication?.let { pub ->
+                        CachedRevisitDialog(container.novel, mark.assetId, mark.locatorJson, pub.scope, pub.workId,
+                            pub.versionId, onDismiss = { preview = false })
+                    }
                 } ?: Text("此摘录在当前手机或已连接的书库中不可用。")
             }
         } else {

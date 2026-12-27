@@ -119,7 +119,8 @@ class ReaderActivity : FragmentActivity() {
                 val item = requireNotNull(id?.let { library.dao.asset(it) }) { "图书已移除" }
                 if (item.format == "txt" || item.providerId.startsWith("novel:")) {
                     startActivity(android.content.Intent(this@ReaderActivity, NativeTextReaderActivity::class.java)
-                        .putExtra("assetId", item.id).putExtra("novelLocator", intent.getStringExtra("novelLocator")))
+                        .putExtra("assetId", item.id).putExtra("novelLocator", intent.getStringExtra("novelLocator"))
+                        .putExtra("continueRevisit", intent.getBooleanExtra("continueRevisit", false)))
                     finish()
                     return@launch
                 }
@@ -261,7 +262,7 @@ class ReaderActivity : FragmentActivity() {
                     return@collectLatest
                 }
                 if (previewOrigin != null || !moved) return@collectLatest
-                if (ReaderNarrationService.state.value.let { it.playing && it.assetId == asset?.id }) return@collectLatest
+                if (ReaderNarrationService.state.value.let { it.session != null && it.assetId == asset?.id }) return@collectLatest
                 progressSession?.let { ProgressWriter.save(library, it, "text", current.toJSON(), current.locations.totalProgression,
                     completed = novelPublication == null && (current.locations.totalProgression ?: 0.0) >= 0.999) }
                 if (novelPublication != null) { delay(1200); ProgressWriter.flush(); NovelRepository.schedule(this@ReaderActivity) }

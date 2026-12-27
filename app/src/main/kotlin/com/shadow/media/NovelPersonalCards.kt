@@ -170,9 +170,12 @@ internal fun NovelUpdateCard(
         if (count > 0) Text("新增 $count 章", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
         row.novelId("last_chapter_title")?.let { Text("读至 $it", maxLines = 1, overflow = TextOverflow.Ellipsis) }
         row.novelId("latest_chapter_title")?.let { Text("最新 $it", maxLines = 1, overflow = TextOverflow.Ellipsis) }
-        val time = novelActivityTime(row.optDouble("attempted_at"))
-        Text(listOf(status, time).filter(String::isNotEmpty).joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+        Text(status, style = MaterialTheme.typography.bodySmall,
             color = if (state in setOf("disabled", "failed", "truncated")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+        val schedule = listOf("queued_at" to "进入队列", "attempted_at" to "最近尝试",
+            "succeeded_at" to "最近成功", "released_at" to "发现更新", "next_due" to "下次预计")
+            .mapNotNull { (name, label) -> novelActivityTime(row.optDouble(name)).takeIf(String::isNotBlank)?.let { "$label $it" } }
+        if (schedule.isNotEmpty()) Text(schedule.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             firstNovelRelease(row)?.let { (version, chapter) ->
                 FilledTonalButton(enabled = enabled, onClick = { onRead(work, version, chapter) }) { Text("读首个新章") }

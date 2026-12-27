@@ -119,7 +119,9 @@ private enum class SearchAction { SEARCH, MORE, RETRY }
                 if (choices.isNotEmpty()) {
                     item { TextButton(onClick = { choices = emptyList() }) { Text("返回匹配影片") } }
                     items(choices, key = { it.key.stableId }) { episode ->
-                        TextButton(onClick = { onClose(); vm.playUnifiedItem(episode) }) { Text(episode.title + " · " + episode.subtitle.orEmpty()) }
+                        TextButton(onClick = { vm.playUnifiedItem(episode, onQueueFailure = { error = "解析失败，请重试或换线" }) }) {
+                            Text(episode.title + " · " + episode.subtitle.orEmpty())
+                        }
                     }
                 } else items(ordered, key = { it.item.key.stableId }) { row ->
                     TextButton(enabled = !resolving, onClick = { scope.launch {
@@ -127,9 +129,11 @@ private enum class SearchAction { SEARCH, MORE, RETRY }
                         resolving = true
                         try {
                             val provider = requireNotNull(vm.artworkProvider(row.item.key.providerId)) { "影视仓连接已移除" }
-                            val episodes = MdcTvBoxProvider(provider).detail(row.item.key).children
-                            if (episodes.size == 1) { onClose(); vm.playUnifiedItem(episodes.single()) }
-                            else if (episodes.isNotEmpty()) choices = episodes else error = "该站点未提供分集"
+                            val detail = MdcTvBoxProvider(provider).detail(row.item.key)
+                            choices = detail.children
+                            if (choices.size == 1 && detail.canSelectTvBoxEpisode) {
+                                vm.playUnifiedItem(choices.single(), onQueueFailure = { error = "解析失败，请重试或换线" })
+                            } else if (choices.isEmpty()) error = "该站点未提供分集"
                         } catch (e: CancellationException) { throw e } catch (e: Exception) { error = e.message }
                         finally { resolving = false }
                     } }) { Column {

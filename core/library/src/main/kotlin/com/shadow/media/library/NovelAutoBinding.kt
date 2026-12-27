@@ -15,7 +15,7 @@ fun sameNovelIdentity(work: JSONObject, source: JSONObject): Boolean {
     val author = authorKey(work.optString("author"))
     val unknown = setOf("", "null", "未知", "未知作者", "作者未知", "作者待补全", "暂无", "佚名", "unknown", "anonymous", "无", "无作者", "待定", "待补全", "unknown author", "anon", "n/a", "none")
     return !work.optBoolean("author_unknown") && title.any(Char::isLetterOrDigit) && title !in unknown && author.any(Char::isLetterOrDigit) && author !in unknown &&
-        title == normalized(source.optString("name")) && author == authorKey(source.optString("author"))
+        title == normalized(source.optString("name")) && author == authorKey(novelSourceAuthor(source).orEmpty())
 }
 
 fun novelSourceIdentity(row: JSONObject): String = com.shadow.media.model.scopedContentId(row.optString("provider_id"), row.optString("bookUrl"))

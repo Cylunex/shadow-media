@@ -42,6 +42,7 @@ data class MediaItem(
     val music: MusicMetadata? = null,
     val isFolder: Boolean = false,
     val nextUp: Boolean = false,
+    val premiereDate: String? = null,
 )
 
 enum class MediaSort(val wireName: String) {
@@ -156,6 +157,10 @@ data class ExternalMediaEntry(
     val mimeType: String? = null,
     val playbackItemId: String? = null,
     val failedPlaybackItems: Set<String> = emptySet(),
+    /** A legacy server may silently fall back. Never credit an unconfirmed line. */
+    val lineConfirmed: Boolean = false,
+    val lineDescription: String? = null,
+    val linePlaylistId: String? = null,
 )
 
 data class LiveChannel(
@@ -307,6 +312,11 @@ data class UnifiedMediaItem(
     val externalIds: Map<String, String> = emptyMap(),
     val music: MusicMetadata? = null,
     val ratingMax: Double? = null,
+    val season: Int? = null,
+    val episodeNumber: Int? = null,
+    val playlistId: String? = null,
+    // Older providers may omit completeness. Unknown is distinct from a confirmed last page.
+    val episodesComplete: Boolean? = null,
 )
 
 data class UnifiedMediaPage(

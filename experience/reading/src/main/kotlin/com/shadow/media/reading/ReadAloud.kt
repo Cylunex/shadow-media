@@ -33,10 +33,17 @@ internal class ReadAloud(private val context: Context, private val onInterrupted
         set(value) { field = value.coerceIn(.5f, 3f) }
     var stopAt: Long? = null
     var voiceName: String? = null
+    var dialogueVoice: String? = null
+    var previewOnly = false
     private var language: Locale? = null
     val availableVoices get() = engine.voices.orEmpty().filter { voice ->
         voice.isInstalledOffline() && language?.let { sameSpeechLanguage(voice.locale, it) } != false
     }.sortedBy { it.name }
+
+    suspend fun offlineVoices(): List<Pair<String, String>> {
+        check(withTimeoutOrNull(15_000) { initialized.await() } != null) { "系统语音初始化超时" }
+        return availableVoices.map { it.name to it.locale.displayName }
+    }
 
     private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
         .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
@@ -47,28 +54,48 @@ internal class ReadAloud(private val context: Context, private val onInterrupted
         while (currentCoroutineContext().isActive && iterator.hasNext()) {
             val element = iterator.next() as? Content.TextElement ?: continue
             if (element.text.isBlank()) continue
-            for (chunk in element.text.chunked(2500)) speak(chunk) { onLocation(element.locator) }
+            for (chunk in SpeechSentences(element.text).chunks(0, 2500)) {
+                speak(element.text.substring(chunk)) { started ->
+                    check(started) { "朗读引擎未确认出声，已保留原位置" }
+                    onLocation(element.locator)
+                }
+            }
         }
     }
 
-    suspend fun readText(text: String, offset: Int, onRange: ((Int) -> Unit)? = null, onLocation: (Int) -> Unit) = narrate(
-        if (text.any { it.code in 0x3400..0x9fff }) {
+    suspend fun readText(sentences: SpeechSentences, offset: Int, onRange: ((Int) -> Unit)? = null,
+        onSpeaking: (Boolean) -> Unit = {}, voiceAt: List<Pair<IntRange, String>> = emptyList(),
+        onCompleted: (IntRange) -> Unit = {},
+        onLocation: (Int) -> Unit) = narrate(
+        if (sentences.text.any { it.code in 0x3400..0x9fff }) {
             Locale.getDefault().takeIf { sameSpeechLanguage(it, Locale.CHINESE) } ?: Locale.SIMPLIFIED_CHINESE
         } else Locale.getDefault()
     ) {
-        var start = safeTextOffset(text, offset)
-        while (start < text.length) {
+        val text = sentences.text
+        val fallback = engine.voice
+        for ((chunk, assigned) in sentences.voicedChunks(offset, voiceAt, dialogueVoice != null)) {
             currentCoroutineContext().ensureActive()
             if (stopAt?.let { android.os.SystemClock.elapsedRealtime() >= it } == true) throw CancellationException("定时停止")
             engine.setSpeechRate(speed)
-            availableVoices.firstOrNull { it.name == voiceName }?.let { engine.voice = it }
-            val maximum = (start + 1000).coerceAtMost(text.length)
-            val sentence = text.indexOfAny(charArrayOf('。', '！', '？', '\n', '.', '!', '?'), start)
-            val end = safeTextOffset(text, if (sentence in start until maximum) sentence + 1 else maximum)
-            speak(text.substring(start, end), onRange?.let { callback ->
-                { point -> callback(safeTextOffset(text, start + point)) }
-            }) { started -> onLocation(if (started) start else end) }
-            start = end
+            val voices = availableVoices
+            val selected = if (assigned == "") dialogueVoice else assigned
+            (voices.firstOrNull { it.name == selected } ?: voices.firstOrNull { it.name == voiceName } ?: fallback)
+                ?.let { if (engine.setVoice(it) != TextToSpeech.SUCCESS && fallback != null) engine.setVoice(fallback) }
+            var audibleStart = false
+            try {
+                speak(text.substring(chunk), onRange?.let { callback ->
+                    { point -> callback(safeTextOffset(text, chunk.first + point)) }
+                }) { started ->
+                    audibleStart = started
+                    if (started) {
+                        onSpeaking(true)
+                        onLocation(chunk.first)
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                check(audibleStart) { "朗读引擎未确认出声，已保留原位置" }
+                onCompleted(chunk)
+            } finally { onSpeaking(false) }
         }
     }
 
@@ -76,15 +103,20 @@ internal class ReadAloud(private val context: Context, private val onInterrupted
         this.language = language
         speaking = currentCoroutineContext()[Job]
         try {
-            initialized.await()
+            check(withTimeoutOrNull(15_000) { initialized.await() } != null) { "系统朗读引擎启动超时，请检查离线语音" }
             currentCoroutineContext().ensureActive()
             val voices = availableVoices
             val preferred = voices.firstOrNull { it.locale.language == language.language && it.locale.country == language.country }
+            if (previewOnly && voiceName != null) check(voices.any { it.name == voiceName }) {
+                "所选音色不可用于此语言或尚未安装，请刷新离线音色"
+            }
             val candidates = sequenceOf(voices.firstOrNull { it.name == voiceName }, preferred)
                 .filterNotNull().plus(voices).distinctBy { it.name }
             check(candidates.any { engine.setVoice(it) == TextToSpeech.SUCCESS } || selectEngineOfflineVoice(language)) {
                 "请先在系统文字转语音设置中安装当前语言的离线语音"
             }
+            if (previewOnly) check(com.shadow.media.model.PlaybackCoordinator.process.idle &&
+                !ReaderNarrationService.state.value.playing && !audio.isMusicActive) { "请先暂停正在播放的音频" }
             check(audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) { "其他应用正在占用音频" }
             audible.claim()
             block()

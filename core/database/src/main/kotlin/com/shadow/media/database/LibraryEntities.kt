@@ -192,8 +192,17 @@ interface LibraryDao {
     @Upsert suspend fun putProgressSession(session: ProgressSessionEntity)
     @Query("DELETE FROM progress_sessions WHERE assetId = :id")
     suspend fun removeProgressSession(id: String)
+    @Query("DELETE FROM progress_sessions WHERE assetId IN (SELECT assetId FROM novel_publications WHERE scope = :scope AND workId = :work)")
+    suspend fun removeNovelProgressSessions(scope: String, work: String)
+    @Query("""DELETE FROM progress_sessions WHERE assetId IN (
+        SELECT sibling.assetId FROM novel_publications origin JOIN novel_publications sibling
+        ON origin.scope = sibling.scope AND origin.workId = sibling.workId WHERE origin.assetId = :assetId
+    )""")
+    suspend fun revokeWorkWriters(assetId: String)
     @Transaction suspend fun beginProgressSession(session: ProgressSessionEntity): Boolean {
-        if (asset(session.assetId)?.revision != session.resourceRevision) return false
+        val item = asset(session.assetId) ?: return false
+        if (item.revision != session.resourceRevision) return false
+        if (item.providerId.startsWith("novel:")) revokeWorkWriters(item.id)
         putProgressSession(session)
         return true
     }

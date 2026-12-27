@@ -55,7 +55,8 @@ internal class NovelReaderSourceCatalog {
 @Composable
 internal fun ColumnScope.NovelReaderSourcesPanel(repository: NovelRepository, publication: NovelPublicationEntity,
     title: String, currentTitle: String, enabled: Boolean, state: NovelReaderSourceState,
-    currentChapterId: String? = null, currentRowOffset: Int? = null, onOpen: (String, String?) -> Unit) {
+    currentChapterId: String? = null, currentRowOffset: Int? = null,
+    onVerifiedOpen: ((String, String, String) -> Unit)? = null, onOpen: (String, String?) -> Unit) {
     val coroutine = rememberCoroutineScope()
     val newHolder = rememberSaveableStateHolder()
     val contentsHolder = state.contentsHolder ?: newHolder.also { state.contentsHolder = it }
@@ -113,6 +114,7 @@ internal fun ColumnScope.NovelReaderSourcesPanel(repository: NovelRepository, pu
     fun update(job: JSONObject) {
         state.jobState = job.optString("state")
         job.optJSONObject("result")?.let {
+            if (state.searchOptions?.previewOnly == true && it.has("items")) require(it.optBoolean("preview_only")) { "请重新搜索试读来源" }
             if (it.novelObjects("items").isNotEmpty() || state.jobState == "succeeded") state.previousResult = null
             state.result = mergeNovelSourceRetry(state.searchBase, it).also { merged ->
                 state.searchCandidates?.let { candidates ->
@@ -142,9 +144,10 @@ internal fun ColumnScope.NovelReaderSourcesPanel(repository: NovelRepository, pu
         val requestedFilter = state.filter
         val scopeLabel = novelReaderScopeLabel(requestedFilter, state.scopeCatalog)
         val features = repository.sourceSearch.features(connection)
-        val options = if (fresh) NovelSearchOptions(groups = requestedFilter.groups,
-            mode = "auto".takeIf { features.searchModes }, workId = publication.workId.takeIf { features.autoBind })
-            else state.searchOptions ?: NovelSearchOptions(mode = "auto".takeIf { features.searchModes }, workId = publication.workId.takeIf { features.autoBind })
+        val defaults = NovelSearchOptions(precise = true, groups = requestedFilter.groups,
+            mode = "auto".takeIf { features.searchModes }, previewOnly = features.previewSearch)
+        val options = if (fresh) defaults else (state.searchOptions ?: defaults).copy(
+            previewOnly = features.previewSearch, workId = null)
         // Resolve tags through the same selection API as the source browser. Never treat an empty scope as all sources.
         val candidates = if (fresh) repository.sourceSearch.scope(connection, requestedFilter) else state.searchCandidates
         val completed = state.result?.novelObjects("sources").orEmpty().mapNotNull { it.novelId("provider_id") }.toSet()
@@ -191,32 +194,8 @@ internal fun ColumnScope.NovelReaderSourcesPanel(repository: NovelRepository, pu
         catch (e: Exception) { error = e.message ?: "无法读取在线书源" }
         if (online && state.searchRunning) resumeSearch()
     }
-    LaunchedEffect(c?.id, work?.optString("id"), work?.optString("title"), work?.optString("author")) {
-        val connection = c ?: return@LaunchedEffect
-        val target = work ?: return@LaunchedEffect
-        val attempted = state.autoReceipts.keys.toMutableSet()
-        var previousJob: String? = null
-        var previousRetry = state.autoRetry
-        snapshotFlow { Triple(state.result, state.jobId, state.autoRetry) }.collect { (result, job, retry) ->
-            if (previousJob != job || previousRetry != retry) {
-                attempted.clear(); attempted.addAll(state.autoReceipts.keys)
-                state.autoFailures = emptyMap(); previousJob = job; previousRetry = retry
-            }
-            val rows = result?.novelObjects("items").orEmpty()
-            if (rows.isNotEmpty() && !LibraryResources.offlineOnly) {
-                try {
-                    val before = state.autoReceipts.size
-                    repository.sourceSearch.autoBindMatches(connection, target, rows, repository.sourceSearch.features(connection), attempted,
-                        onBound = { key, receipt -> state.autoReceipts = state.autoReceipts + (key to receipt); state.autoFailures = state.autoFailures - key },
-                        onFailure = { key, message -> state.autoReceipts = state.autoReceipts - key; state.autoFailures = state.autoFailures + (key to message) })
-                    if (state.autoReceipts.size != before) load()
-                } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { state.autoFailures = state.autoFailures + ("service" to (e.message ?: "自动关联失败")) }
-            }
-        }
-    }
     DisposableEffect(state) { onDispose { action?.cancel(); searchGeneration++; searchAction?.cancel() } }
-    LaunchedEffect(state.selectedVersion, currentTitle, locateRetry) {
+    LaunchedEffect(state.selectedVersion, publication, currentChapterId, currentTitle, locateRetry, c) {
         recommendation = null; locateError = null; locating = false
         val version = state.selectedVersion ?: return@LaunchedEffect
         if (version == publication.versionId || currentTitle.isBlank()) return@LaunchedEffect
@@ -244,6 +223,8 @@ internal fun ColumnScope.NovelReaderSourcesPanel(repository: NovelRepository, pu
             color = if (error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
     }
     state.selectedVersion?.let { version ->
+        var comparison by remember(version, currentChapterId) { mutableStateOf<NovelRevisit?>(null) }
+        comparison?.let { ComparisonDialog(repository, it) { comparison = null } }
         TextButton(onClick = { state.selectedVersion = null }) { Text("返回书源列表") }
         Text(versions.firstOrNull { it.getString("id") == version }?.optString("label") ?: "所选来源", style = MaterialTheme.typography.titleSmall)
         Row {
@@ -269,6 +250,27 @@ internal fun ColumnScope.NovelReaderSourcesPanel(repository: NovelRepository, pu
         Text("也可从目录选择章节。换源后可返回原位置。", style = MaterialTheme.typography.bodySmall)
         val position = recommendation?.optJSONObject("position")
         val locatedId = if (version == publication.versionId) currentChapterId else position?.novelId("chapter_id")
+        if (version != publication.versionId && locatedId != null && position != null && position.novelId("version_id") == version &&
+            recommendation?.optString("quality") != "needs_selection") {
+            var remote by remember(c, version, locatedId) { mutableStateOf(false) }
+            if (remote && online) key(c, version, locatedId) {
+                CachedChapterComparison(repository, publication.scope, version, locatedId, { remote = false }) { hash ->
+                    if (enabled && state.selectedVersion == version) {
+                        remote = false
+                        if (onVerifiedOpen != null) onVerifiedOpen(version, locatedId, hash) else onOpen(version, locatedId)
+                    }
+                }
+            }
+            TextButton(enabled = enabled && !busy, onClick = { execute {
+                val target = repository.compareCached(publication.scope, publication.workId, position)
+                currentCoroutineContext().ensureActive()
+                if (state.selectedVersion == version) {
+                    comparison = target
+                    if (target == null) notice = "对应章节尚未下载，当前来源未改变"
+                }
+            } }) { Text("核对已下载的对应章节") }
+            if (online) TextButton(enabled = enabled && !busy, onClick = { remote = true }) { Text("只读试看服务端已缓存的对应章节") }
+        }
         val locatedOffset = if (version == publication.versionId) currentRowOffset else
             recommendation?.optInt("chapter_offset", -1)?.takeIf { locatedId != null && it >= 0 }
         contentsHolder.SaveableStateProvider(version) {
@@ -294,6 +296,20 @@ internal fun ColumnScope.NovelReaderSourcesPanel(repository: NovelRepository, pu
         TextButton(onClick = { coroutine.launch { list.scrollToItem(0) } }) { Text("回到顶部") }
     }
     val visibleResult = state.previousResult ?: state.result
+    var trial by remember(c, publication, currentChapterId, state.jobId) { mutableStateOf<JSONObject?>(null) }
+    trial?.let { row ->
+        if (c != null && online) key(c, publication, currentChapterId, novelResultKey(row)) {
+            ReaderSourceTrial(repository, c, publication, row, currentTitle, close = { trial = null },
+                onReceipt = { state.receipt = it }, onReady = { version, id, hash ->
+                    trial = null
+                    state.receipt = null
+                    if (id != null && hash != null && onVerifiedOpen != null) onVerifiedOpen(version, id, hash)
+                    else state.selectedVersion = version
+                    coroutine.launch { try { load() } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { notice = "目录已关联，来源列表待刷新" } }
+                })
+        }
+    }
     LazyColumn(Modifier.weight(1f), state = list, verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 16.dp)) {
         item(key = "versions-header") {
             Text("已关联来源 · ${versions.size}", style = MaterialTheme.typography.titleMedium)
@@ -316,17 +332,12 @@ internal fun ColumnScope.NovelReaderSourcesPanel(repository: NovelRepository, pu
         item(key = "search-controls") {
             HorizontalDivider()
             Text("搜索其他书源", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 12.dp))
-            Text("书名和作者一致的来源自动关联，选择后再切换阅读。", style = MaterialTheme.typography.bodySmall)
+            Text("搜索和试读不会关联书源。核对目标章节后可手动关联。", style = MaterialTheme.typography.bodySmall)
             FilterChip(state.matchingOnly, { state.matchingOnly = !state.matchingOnly }, label = { Text("只看同名同作者") })
             Text("标签和分组决定搜索范围；同名同作者只筛选结果，不扩大关联条件。", style = MaterialTheme.typography.bodySmall)
             if (state.submitted.isNotBlank()) Text("当前结果：${state.submitted} · ${state.submittedScope.ifBlank { "原搜索范围" }}；修改范围后重新搜索生效。", style = MaterialTheme.typography.labelSmall)
             if (state.previousResult != null) Text(if (searching || state.searchRunning) "等待本次搜索结果，暂显上次结果。" else "本次暂无新结果，保留上次结果。", style = MaterialTheme.typography.bodySmall)
             if (searching) Text("正在搜索，可直接选择已找到的来源。", style = MaterialTheme.typography.bodySmall)
-            if (state.autoReceipts.isNotEmpty()) Text("已自动关联 ${state.autoReceipts.size} 个来源", style = MaterialTheme.typography.labelSmall)
-            if (state.autoFailures.isNotEmpty()) TextButton(enabled = online && !busy && !searching, onClick = {
-                val ids = state.result?.novelObjects("sources").orEmpty().filter(::novelSourceNeedsRetry).mapNotNull { it.novelId("provider_id") }.distinct()
-                if (state.result?.novelObjects("items")?.any { it.has("auto_bind") } == true && ids.isNotEmpty()) searchSources(ids) else state.autoRetry++
-            }) { Text("${state.autoFailures.size} 个来源未关联，重试") }
             OutlinedTextField(state.query, { state.query = it.take(200) }, singleLine = true, label = { Text("书名或作者") }, modifier = Modifier.fillMaxWidth(), enabled = !busy && !searching)
             Row {
                 TextButton(enabled = online && enabled && !busy && !searching && state.query.isNotBlank(), onClick = { searchSources() }) { Text("搜索可用书源") }
@@ -358,18 +369,12 @@ internal fun ColumnScope.NovelReaderSourcesPanel(repository: NovelRepository, pu
         }
         items(novelWorkSourceResults(work, visibleResult?.novelObjects("items").orEmpty().filter(::readableNovelSource), state.matchingOnly)
             .distinctBy(::novelSourceIdentity), key = { "result:" + novelSourceIdentity(it) }) { row ->
-            OutlinedButton(enabled = enabled && online && !busy, onClick = { execute {
-                val connection = requireNotNull(c)
-                val receipt = state.autoReceipts[novelSourceIdentity(row)]?.takeIf { it.novelId("job_id") != null || it.novelId("version_id") != null } ?: repository.sourceSearch.collect(connection, row, publication.workId, features = repository.sourceSearch.features(connection))
-                state.receipt = receipt
-                val version = repository.sourceSearch.collectionVersion(connection, receipt)
-                load(); state.receipt = null; state.selectedVersion = version
-            } }, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(enabled = enabled && online && !busy && state.previousResult == null,
+                onClick = { trial = row }, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth()) {
                     Text(row.optString("name"), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(listOf(row.optString("author"), row.optString("provider_name")).filter(String::isNotBlank).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
-                    Text(if (novelSourceIdentity(row) in state.autoReceipts) "已自动关联 · 选择章节" else "关联并选择章节", style = MaterialTheme.typography.labelSmall)
-                    state.autoFailures[novelSourceIdentity(row)]?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                    Text(listOfNotNull(novelSourceAuthor(row), row.optString("provider_name")).filter(String::isNotBlank).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+                    Text("试读并核对章节", style = MaterialTheme.typography.labelSmall)
                 }
             }
         }

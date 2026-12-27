@@ -66,6 +66,8 @@ class ResourceDownloader(private val client: OkHttpClient = OkHttpClient.Builder
                 } }
             } else {
                 val initial = requireNotNull(candidate.url.toHttpUrlOrNull()) { "只支持 HTTP(S) 资源" }
+                val revision = initial.novelFileRevision()
+                val digest = revision?.let { java.security.MessageDigest.getInstance("SHA-256") }
                 val origin = candidate.credentialOrigin?.toHttpUrlOrNull() ?: initial
                 val scoped = client.newBuilder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS)
                     .addNetworkInterceptor { chain ->
@@ -81,6 +83,7 @@ class ResourceDownloader(private val client: OkHttpClient = OkHttpClient.Builder
                 val cancellation = launch { try { awaitCancellation() } finally { call.cancel() } }
                 try {
                     call.execute().use { response ->
+                        if (revision != null && response.code == 409) throw NovelFileChanged()
                         require(response.isSuccessful) { "资源请求失败 HTTP ${response.code}" }
                         require(response.code != 206) { "来源仅返回了部分文件，请重新下载" }
                         val body = requireNotNull(response.body)
@@ -88,9 +91,16 @@ class ResourceDownloader(private val client: OkHttpClient = OkHttpClient.Builder
                         require(total == null || total <= maxBytes) { "文件超过允许大小" }
                         body.byteStream().use { input -> destination.outputStream().use { output ->
                             val buffer = ByteArray(64 * 1024)
-                            while (true) { val n = input.read(buffer); if (n < 0) break; write(buffer, n, output, total) }
+                            while (true) {
+                                val n = input.read(buffer)
+                                if (n < 0) break
+                                digest?.update(buffer, 0, n)
+                                write(buffer, n, output, total)
+                            }
                         } }
                         require(total == null || total == written) { "资源下载不完整" }
+                        if (digest != null && digest.digest().joinToString("") { "%02x".format(it) } != revision)
+                            throw NovelFileChanged()
                     }
                 } finally { cancellation.cancel() }
             }

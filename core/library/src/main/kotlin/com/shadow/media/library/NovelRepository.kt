@@ -20,6 +20,7 @@ class NovelRepository(private val context: Context, private val library: Library
     val store = CatalogConnectionStore(context, "novel_connections", "shadow_novel_connections_v1")
     val oidc = NovelOidcTokens(context, store)
     private val api = api ?: NovelApi(bearer = oidc)
+    val evidence = NovelEvidence(this, this.api)
     val sourceSearch = NovelSourceSearch(this.api)
     val tools = NovelLibraryTools(this.api)
     private val rulesStore = context.getSharedPreferences("novel_text_rules", Context.MODE_PRIVATE)
@@ -40,6 +41,8 @@ class NovelRepository(private val context: Context, private val library: Library
         return result
     }
     suspend fun live(c: CatalogConnection, path: List<String>, query: List<Pair<String, String>> = emptyList()) = this.api.json(c, path, query)
+    suspend fun liveToc(c: CatalogConnection, work: String, body: JSONObject) =
+        api.json(c, listOf("works", work, "toc-preview"), method = "POST", body = body)
     private val connections = connectionLoader ?: store::load
     fun availableConnections(): List<CatalogConnection> = connections()
     private val covers = object : android.util.LruCache<String, ByteArray>(8 * 1024 * 1024) {
@@ -59,6 +62,7 @@ class NovelRepository(private val context: Context, private val library: Library
     val cacheJobs = NovelCacheJobs(this.api)
     fun connection(scope: String) = connections().singleOrNull { novelScope(it) == scope } ?: error("Novel 连接已移除，离线内容与进度仍保留")
     suspend fun discover(c: CatalogConnection): JSONObject = api.json(c, listOf("integration")).also {
+        it.put("capabilities", it.novelCapabilities())
         require(it.optString("schema") == "shadow.novel.integration/v1" && it.optInt("api_version") == 1) { "此服务不支持 Novel 原生接入 v1" }
         require(it.optJSONObject("capabilities")?.optBoolean("epub_windows") == true && it.optJSONObject("capabilities")?.optBoolean("progress_sync") == true) { "此 Novel 服务尚未提供原生阅读包与进度同步能力" }
     }
@@ -91,6 +95,7 @@ class NovelRepository(private val context: Context, private val library: Library
     data class DownloadedVersion(
         val asset: LibraryAssetEntity, val workId: String, val versionId: String,
         val chapters: Set<String>, val currentChapter: String?, val bytes: Long,
+        val unavailablePackages: Int = 0,
     )
 
     /** Read each window once. Keep the per-work locator out of the window query to avoid duplicating large anchors. */
@@ -105,7 +110,7 @@ class NovelRepository(private val context: Context, private val library: Library
             var bytes = 0L
             val windows = rows.mapNotNull window@{ row ->
                 ensureActive()
-                val file = runCatching { library.localFile(row.asset) }.getOrNull() ?: return@window null
+                val file = runCatching { library.localFile(row.asset) }.getOrNull()?.takeIf { it.isFile } ?: return@window null
                 val mapping = runCatching { NovelPublicationMap(JSONObject(row.mappingJson)) }.getOrNull() ?: return@window null
                 bytes += file.length()
                 mapping.chapters.mapTo(chapters) { it.getString("id") }
@@ -113,8 +118,8 @@ class NovelRepository(private val context: Context, private val library: Library
             }
             val selected = windows.minWithOrNull(compareByDescending<Pair<NovelOfflineWindow, Int>> { it.first.asset.id == preferred }
                 .thenByDescending { it.first.lastRead ?: 0L }.thenBy { it.second }.thenBy { it.first.asset.id })
-                ?: return@mapNotNull null
-            DownloadedVersion(selected.first.asset, work, version, chapters, position?.novelId("chapter_id"), bytes)
+            DownloadedVersion(selected?.first?.asset ?: rows.first().asset, work, version, chapters,
+                position?.novelId("chapter_id"), bytes, rows.size - windows.size)
         }.sortedByDescending { it.asset.addedAt }
     }
 
@@ -296,7 +301,8 @@ class NovelRepository(private val context: Context, private val library: Library
         val locator = mapping.locator(position) ?: return null
         return Prepared(asset, locator.toString())
     }
-    suspend fun prepare(c: CatalogConnection, workId: String, versionId: String? = null, chapterId: String? = null, useRemote: Boolean = false): Prepared = readingLock.withLock {
+    suspend fun prepare(c: CatalogConnection, workId: String, versionId: String? = null, chapterId: String? = null, useRemote: Boolean = false,
+        deferProgress: Boolean = false): Prepared = readingLock.withLock {
         ProgressWriter.flush()
         val scope = novelScope(c)
         val state = dao.state(stateId(scope, workId))
@@ -345,6 +351,7 @@ class NovelRepository(private val context: Context, private val library: Library
             val window = cache.window(c, workId, selectedVersion, offset, 1, chosen)
             Prepared(window.asset, window.mapping.locator(position)?.toString())
         }
+        if (deferProgress) return@withLock prepared
         val initialPosition = JSONObject(position.toString()).put("asset_id", prepared.asset.id)
         database.withTransaction {
             val latest = dao.state(stateId(scope, workId))
@@ -359,7 +366,8 @@ class NovelRepository(private val context: Context, private val library: Library
     }
 
     /** Only an explicit choice to continue here turns the preview into a local progress mutation. */
-    suspend fun continueRevisit(target: NovelRevisit, locator: JSONObject): Prepared = readingLock.withLock {
+    suspend fun continueRevisit(target: NovelRevisit, locator: JSONObject, listen: Boolean = false): Prepared = readingLock.withLock {
+        check(!target.comparison) { "请返回原页面确认要保留的位置" }
         ProgressWriter.flush()
         val pub = target.publication
         val asset = target.prepared.asset
@@ -367,6 +375,24 @@ class NovelRepository(private val context: Context, private val library: Library
         val mapping = NovelPublicationMap(JSONObject(pub.mappingJson))
         val position = requireNotNull(mapping.position(locator))
         require(position.getString("chapter_id") == target.chapterId)
+        val currentRules = textRules(pub.scope).optInt("revision")
+        check(locator.optJSONObject("native_text")?.optInt("rules_revision", currentRules) == currentRules) {
+            "正文规则刚刚变化，请重新打开"
+        }
+        if (target.rulesRevision == null && !LibraryResources.offlineOnly) {
+            val c = connection(pub.scope)
+            val remote = withTimeoutOrNull(5000L) { api.json(c, listOf("me", "progress", pub.workId)) }
+            check(remote != null && remote.optLong("revision", 0) == target.revision &&
+                connection(pub.scope).retainsAccountOf(c)) { "无法确认原进度，或另一设备已更新进度，请重新打开" }
+        }
+        target.rulesRevision?.let { revision ->
+            val prior = JSONObject(requireNotNull(target.prepared.locator)).getJSONObject("native_text")
+            val anchor = requireNotNull(position.getJSONObject("anchor").optJSONObject("text_v1"))
+            check(anchor.getString("text_hash") == prior.getString("text_hash") &&
+                cache.valid(pub, verify = true) && textRules(pub.scope).optInt("revision") == revision) {
+                "原文或替换规则已变化，请重新打开"
+            }
+        }
         database.withTransaction {
             val current = dao.state(id)
             check(current == target.initial) { "阅读进度刚刚变化，请重新打开这条记录" }
@@ -376,7 +402,10 @@ class NovelRepository(private val context: Context, private val library: Library
             }
             if (current == null) dao.putState(NovelReadingStateEntity(id, pub.scope, pub.workId,
                 UUID.randomUUID().toString(), revision = target.revision))
-            library.dao.removeProgressSession(asset.id)
+            // Preserve the reviewed revision. The service records the first audible position itself.
+            if (listen) return@withTransaction
+            // Progress belongs to the work, while writers are keyed by immutable EPUB windows.
+            library.dao.removeNovelProgressSessions(pub.scope, pub.workId)
             val row = requireNotNull(mapping.chapter(target.chapterId)).novelRowOffset()
             library.dao.putProgress(ContentProgressEntity(asset.id, locatorType = "text", locatorJson = locator.toString(),
                 progression = (row + position.getDouble("ratio")) / mapping.json.getInt("total").coerceAtLeast(1),
@@ -397,6 +426,41 @@ class NovelRepository(private val context: Context, private val library: Library
         val position = locator?.let(mapping::position)?.put("asset_id", publication.assetId)?.toString().orEmpty()
         database.withTransaction {
             if (dao.state(id) == null) dao.putState(NovelReadingStateEntity(id, publication.scope, publication.workId, UUID.randomUUID().toString(), revision = revision, localPosition = position))
+        }
+    }
+
+    /** Only a clean snapshot can adopt an unchanged remote position without a user decision. */
+    suspend fun checkForeground(pub: NovelPublicationEntity, stillCurrent: () -> Boolean) {
+        if (LibraryResources.offlineOnly || !stillCurrent()) return
+        val c = connections().singleOrNull { novelScope(it) == pub.scope } ?: return
+        ProgressWriter.flush()
+        val initial = dao.state(stateId(pub.scope, pub.workId)) ?: return
+        if (initial.conflictJson.isNotBlank() || initial.localPosition.isBlank()) return
+        if (initial.pending) { schedule(context); return }
+        val local = JSONObject(initial.localPosition)
+        if (local.optString("version_id") != pub.versionId || !stillCurrent()) return
+        val remote = kotlinx.coroutines.withTimeoutOrNull(5000L) {
+            api.json(c, listOf("me", "progress", pub.workId))
+        } ?: return
+        val revision = remote.optLong("revision")
+        if (revision <= initial.revision || remote.optString("work_id", pub.workId) != pub.workId ||
+            remote.optString("version_id").isBlank() || remote.optString("chapter_id").isBlank() ||
+            remote.optDouble("ratio") !in 0.0..1.0 || !stillCurrent()) return
+        val here = local.optJSONObject("anchor")?.optJSONObject("text_v1")
+        val there = remote.optJSONObject("anchor")?.optJSONObject("text_v1")
+        val same = listOf("version_id", "chapter_id").all { local.optString(it) == remote.optString(it) } &&
+            if (here != null && there != null) {
+                here.optString("text_hash").isNotBlank() && here.optString("text_hash") == there.optString("text_hash") &&
+                    here.optInt("offset", -1) >= 0 && here.optInt("offset") == there.optInt("offset", -1)
+            } else here == null && there == null && local.optDouble("ratio") == remote.optDouble("ratio") &&
+                local.optJSONObject("anchor")?.toString() == remote.optJSONObject("anchor")?.toString()
+        ProgressWriter.flush()
+        database.withTransaction {
+            if (dao.state(initial.id) != initial || dao.publication(pub.assetId) != pub || !stillCurrent() ||
+                LibraryResources.offlineOnly || connections().none { it.id == c.id && it.retainsAccountOf(c) }) return@withTransaction
+            dao.putState(if (same) initial.copy(revision = revision) else initial.copy(
+                conflictJson = JSONObject().put("code", "progress_conflict").put("current", remote).toString(),
+                message = "另一设备已有进度，等待选择"))
         }
     }
 
@@ -422,12 +486,14 @@ class NovelRepository(private val context: Context, private val library: Library
                 if (connections().none { it.id == c.id && it.retainsAccountOf(c) }) break
                 try {
                     val response = api.json(c, listOf("me", "progress", state.workId), method = "PUT", body = JSONObject(state.requestJson))
+                    if (connections().none { it.id == c.id && it.retainsAccountOf(c) }) break
                     database.withTransaction {
                         val current = dao.state(state.id) ?: return@withTransaction
                         if (current.requestJson == state.requestJson) dao.putState(current.acknowledged(response.getLong("revision")))
                     }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
+                    if (connections().none { it.id == c.id && it.retainsAccountOf(c) }) break
                     database.withTransaction {
                         val current = dao.state(state.id) ?: return@withTransaction
                         if (current.requestJson != state.requestJson) return@withTransaction
@@ -454,7 +520,9 @@ class NovelRepository(private val context: Context, private val library: Library
             val conflict = JSONObject(state.conflictJson)
             require(conflict.optString("code") == "progress_conflict") { "此同步错误需要重新连接或选择有效版本" }
             val remote = conflict.optJSONObject("current")
-            dao.putState(state.copy(revision = remote?.optLong("revision") ?: 0, requestJson = "", requestSequence = 0, conflictJson = "", message = ""))
+            dao.putState(state.copy(revision = remote?.optLong("revision") ?: 0,
+                localSequence = if (state.pending) state.localSequence else state.localSequence + 1,
+                requestJson = "", requestSequence = 0, conflictJson = "", message = ""))
         }
         schedule(context)
     }

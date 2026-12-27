@@ -67,6 +67,13 @@ private fun MdcCatalogState.Browse(
     var includeInSearch by remember { mutableStateOf(false) }
     var allowHttp by remember { mutableStateOf(false) }
     val connection = connections.singleOrNull { it.id == selected }
+    val revision by viewModel.mdcRevision.collectAsState()
+    LaunchedEffect(revision, connection) {
+        if (connection != null && viewModel.artworkProvider("mdc:" + connection.id)?.connection != connection) {
+            connections = viewModel.knownMdcConnections().connections
+            selected = null
+        }
+    }
     val provider = remember(connection) { connection?.let(viewModel::mdcProvider) }
     val shared = connection?.takeIf { it.isSharedMdc() }
     val spaceKey = shared?.let { "playlist_space:${it.id}:${it.username}" }
@@ -105,7 +112,9 @@ private fun MdcCatalogState.Browse(
     }
     val supportsQueue = "queue_v1" in features.orEmpty()
     if (showQueue && supportsQueue && provider != null) {
-        MdcQueueScreen(provider, workId, onBack = { showQueue = false })
+        MdcQueueScreen(provider, workId, onBack = { showQueue = false }) { entry, success, elapsed ->
+            viewModel.queueLineResult(provider, entry, success, elapsed)
+        }
         return
     }
     if (showTvBox && tvbox != null) {

@@ -82,6 +82,35 @@ class NovelIntakeContractTest {
         assertEquals("fixed-version", body.getString("version_id")); assertEquals("https://example.com/second?part=2", body.getString("chapter_url"))
         assertEquals(3, s.requestCount)
     }
+
+    @Test fun chapterSampleUsesOnlyTheChosenReadableUrlAndNeverCollectsOrWritesProgress() = server { s, api, c ->
+        val url = "https://example.com/chapter/two?part=2"
+        val directory = JSONObject("""{"toc":{"items":[{"title":"同名","chapter_url":"one"},{"title":"同名","chapter_url":"$url"},{"title":"卷头","chapter_url":"volume","readable":false}]}}""")
+        for (bad in listOf("missing", "volume")) {
+            assertTrue(runCatching { api.previewChapter(c, row(), directory, bad) }.isFailure)
+        }
+        assertEquals(0, s.requestCount)
+        fun result(selected: String, body: String) = JSONObject(directory.toString())
+            .put("sample", JSONObject().put("chapter_url", selected).put("text", body).put("truncated", true))
+        for (invalid in listOf(result("one", "同名另一章"), result(url, "  "), result(url, "正文").put("sample_error", "错误"),
+            result(url, "正文").put("provider_id", "different"), result(url, "正文").put("toc", JSONObject()))) {
+            s.enqueue(MockResponse().setBody(invalid.toString()))
+            assertTrue(runCatching { api.previewChapter(c, row(), directory, url) }.isFailure)
+        }
+        s.enqueue(MockResponse().setBody(result(url, "这一章").toString()))
+        val preview = api.previewChapter(c, row(), directory, url).getJSONObject("sample")
+        assertEquals("这一章", preview.getString("text"))
+        assertTrue(preview.getBoolean("truncated"))
+        assertEquals(6, s.requestCount)
+        repeat(6) {
+            val request = s.takeRequest()
+            assertEquals("/novel/api/v1/source-previews", request.path)
+            val body = JSONObject(request.body.readUtf8())
+            assertEquals(url, body.getString("chapter_url"))
+            assertTrue(body.getBoolean("include_toc") && body.getBoolean("include_body"))
+            assertFalse(body.has("work_id"))
+        }
+    }
     @Test fun missingChapterAndMismatchedIdentityCannotFallBackToTitleOrOrdinal() = server { s, api, c ->
         val receipt = JSONObject("""{"work_id":"work","binding_id":"binding"}""")
         s.enqueue(MockResponse().setResponseCode(404).setBody("""{"detail":{"message":"章节不在版本中"}}"""))

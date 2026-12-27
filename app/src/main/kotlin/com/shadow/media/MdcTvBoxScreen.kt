@@ -36,8 +36,12 @@ import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.unit.dp
 import com.shadow.media.model.UnifiedMediaPage
+import com.shadow.media.ui.isTelevision
+import com.shadow.media.ui.shadowTvFocus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 
@@ -136,6 +140,13 @@ internal fun MdcTvBoxScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var reload by remember { mutableStateOf(0) }
     val pages = remember(provider, site, category, query, warehouse, everywhere, reload) { TvBoxPages() }
+    val television = isTelevision()
+    val focus = remember(pages) { FocusRequester() }
+    var lastCard by rememberSaveable(provider.descriptor.id, site, category, query, warehouse, everywhere) { mutableStateOf<String?>(null) }
+    var savedDepth by rememberSaveable { mutableStateOf(0) }
+    var savedOffset by rememberSaveable { mutableStateOf(0) }
+    // Capture only on re-entry. Appending results must not steal focus after the user moves.
+    var restore by remember(pages) { mutableStateOf(lastCard) }
     var request by remember(pages) { mutableStateOf<String?>("1") }
     var partial by remember(pages) { mutableStateOf<UnifiedMediaPage?>(null) }
     var pageError by remember(pages) { mutableStateOf<String?>(null) }
@@ -182,7 +193,7 @@ internal fun MdcTvBoxScreen(
         catch (e: Exception) { error = e.message }
     }
 
-    LaunchedEffect(pages) { scroll.scrollToItem(0) }
+    LaunchedEffect(pages) { if (restore == null) scroll.scrollToItem(0) }
     LaunchedEffect(pages, request, visibleSites, sitesLoading) {
         val token = request ?: return@LaunchedEffect
         if (site.isEmpty() || sitesLoading || visibleSites.none { it.id == site }) return@LaunchedEffect
@@ -200,8 +211,28 @@ internal fun MdcTvBoxScreen(
         catch (e: Exception) { pageError = e.message ?: "影片加载失败"; request = null }
     }
     val next = pages.next
-    LaunchedEffect(pages, next, request, pageError) {
-        if (next == null || request != null || pageError != null || !pages.allowAutoLoad) return@LaunchedEffect
+    LaunchedEffect(pages, next, request, pageError, restore) {
+        val id = restore
+        if (request != null || pageError != null) return@LaunchedEffect
+        if (id != null) {
+            val index = pages.items.indexOfFirst { it.key.stableId == id }
+            if (index >= 0) {
+                // Selector, optional error, search controls and any per-page retry rows precede the cards.
+                val headers = 2 + (if (error != null) 1 else 0) + pages.failed.size
+                scroll.scrollToItem(headers + index, -savedOffset)
+                if (television) {
+                    snapshotFlow { scroll.layoutInfo.visibleItemsInfo.any { it.key == id } }.first { it }
+                    focus.requestFocus()
+                }
+            } else if (pages.allowAutoLoad && next != null && pages.depth < savedDepth) {
+                request = next
+                return@LaunchedEffect
+            }
+            restore = null
+            lastCard = null
+            return@LaunchedEffect
+        }
+        if (next == null || !pages.allowAutoLoad) return@LaunchedEffect
         snapshotFlow { scroll.layoutInfo.visibleItemsInfo.any { it.key == "warehouse-footer" } }.first { it }
         request = next
     }
@@ -252,7 +283,14 @@ internal fun MdcTvBoxScreen(
             } }
             if (!loading && pageError == null && pages.isEmptyResult && pages.next == null) item(span = { GridItemSpan(maxLineSpan) }) { Text("没有找到影片") }
             items((pages.items + partial?.items.orEmpty()).distinctBy { it.key }, key = { it.key.stableId }) { item ->
-                androidx.compose.material3.Card(onClick = { viewModel.openUnifiedItem(item) }, modifier = Modifier.fillMaxWidth()) {
+                val id = item.key.stableId
+                val target = if (id == restore) Modifier.focusRequester(focus) else Modifier
+                androidx.compose.material3.Card(onClick = {
+                    lastCard = id
+                    savedDepth = pages.depth + if (request == null) 0 else 1
+                    savedOffset = scroll.layoutInfo.visibleItemsInfo.firstOrNull { it.key == id }?.offset?.y ?: 0
+                    viewModel.openUnifiedItem(item)
+                }, modifier = target.fillMaxWidth().shadowTvFocus()) {
                     Column(Modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (loader != null) MdcArtwork(item.posterUrl, item.title, loader, Modifier.fillMaxWidth().aspectRatio(.68f))
                         Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 2,
@@ -284,6 +322,7 @@ internal class TvBoxPages {
     private var results by mutableStateOf<Map<String, UnifiedMediaPage>>(emptyMap())
     var lastRequested = "1"
     val lastPage get() = results.keys.lastOrNull()
+    val depth get() = results.size
     val next get() = cursors.next ?: results.values.lastOrNull()?.nextPageToken?.takeUnless(results::containsKey)
     val items by androidx.compose.runtime.derivedStateOf { results.values.flatMap { it.items }.distinctBy { it.key } }
     val failed by androidx.compose.runtime.derivedStateOf { results.filterValues { it.failedSources.isNotEmpty() }.mapValues { it.value.failedSources } }
@@ -303,10 +342,16 @@ internal class TvBoxPages {
 @Composable
 internal fun ChoiceMenu(label: String, choices: List<MdcTvBoxChoice>, select: (String) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
-    TextButton(onClick = { expanded = true }) { Text(label) }
-    DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+    val trigger = remember { FocusRequester() }
+    val tv = isTelevision()
+    fun close() {
+        expanded = false
+        if (tv) trigger.requestFocus()
+    }
+    TextButton(onClick = { expanded = true }, modifier = Modifier.focusRequester(trigger)) { Text(label) }
+    DropdownMenu(expanded, onDismissRequest = { close() }) {
         choices.forEach { choice ->
-            DropdownMenuItem(text = { Text(choice.name) }, onClick = { expanded = false; select(choice.id) })
+            DropdownMenuItem(text = { Text(choice.name) }, onClick = { close(); select(choice.id) })
         }
     }
 }

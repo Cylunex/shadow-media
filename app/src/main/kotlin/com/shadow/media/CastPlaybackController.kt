@@ -42,31 +42,52 @@ internal fun CastPlaybackState.pollPosition(value: DlnaPosition, offset: Long): 
 /** Return seeks belong to a single occurrence, even when the same video is queued twice. */
 internal data class CastKey(val sourceId: String, val itemId: String, val queueEntryId: String? = null)
 
+/** Captured before device setup so callbacks cannot acquire a later player's history session. */
+internal class CastHistoryTarget(val owns: () -> Boolean, val record: (CastProgress) -> Unit)
+
 internal class CastReturnPositions {
-    private val saved = java.util.concurrent.ConcurrentHashMap<CastKey, CastProgress>()
+    private class Saved(val progress: CastProgress, val owns: () -> Boolean)
+    private val saved = java.util.concurrent.ConcurrentHashMap<CastKey, Saved>()
     private var active: CastKey? = null
+    private var history: CastHistoryTarget? = null
     private var localAttached = false
 
-    fun start(key: CastKey) {
+    fun start(key: CastKey, target: CastHistoryTarget? = null) {
         active = key
+        history = target
         localAttached = true
+        saved.remove(key)
     }
 
     fun save(key: CastKey, state: CastPlaybackState) {
-        if (active == key) saved[key] = CastProgress(state.positionMs, state.durationMs.takeIf { it > 0 })
+        val owns = history?.owns ?: { true }
+        if (active == key && owns()) {
+            saved[key] = Saved(CastProgress(state.positionMs, state.durationMs.takeIf { it > 0 }), owns)
+        }
     }
 
-    fun get(key: CastKey) = saved[key]
+    fun get(key: CastKey) = saved[key]?.takeIf { it.owns() }?.progress
+
+    fun checkpoint(key: CastKey) {
+        if (active != key) return
+        val target = history ?: return
+        get(key)?.let(target.record)
+    }
 
     fun take(key: CastKey): Long? {
         // Invalidate before the asynchronous stop so its final callback cannot re-arm the seek.
-        if (active == key) active = null
-        return saved.remove(key)?.positionMs
+        if (active == key) {
+            active = null
+            history = null
+        }
+        return saved.remove(key)?.takeIf { it.owns() }?.progress?.positionMs
     }
 
     fun finish(key: CastKey) {
         if (active != key) return
+        checkpoint(key)
         active = null
+        history = null
         // A paused local player still needs a single return seek after "stop casting".
         if (!localAttached) saved.remove(key)
     }
@@ -79,8 +100,8 @@ internal class CastReturnPositions {
 internal val ExternalMediaEntry.castKey get() = CastKey(sourceId, id, queueEntryId)
 
 /** Single owner across pages. URLs, credentials and device control addresses are never persisted. */
-class CastPlaybackController(private val context: Context, private val repository: NetworkStorageRepository,
-    private val record: (ExternalMediaEntry, Long, Long?) -> Unit) {
+class CastPlaybackController internal constructor(private val context: Context, private val repository: NetworkStorageRepository,
+    private val captureHistory: (ExternalMediaEntry) -> CastHistoryTarget) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val commands = Mutex()
     private val client = DlnaClient()
@@ -101,7 +122,9 @@ class CastPlaybackController(private val context: Context, private val repositor
         if (entry?.castKey == key) stop()
         return position
     }
-    private fun savePosition() { entry?.let { returnPositions.save(it.castKey, state.value) } }
+    private fun savePosition() {
+        if (reportStarted) entry?.let { returnPositions.save(it.castKey, state.value) }
+    }
     private var report: (suspend (PlaybackEvent, Long, Boolean) -> Unit)? = null
     private data class Report(val send: suspend (PlaybackEvent, Long, Boolean) -> Unit, val event: PlaybackEvent, val position: Long, val paused: Boolean)
     private val reports = Channel<Report>(Channel.UNLIMITED)
@@ -111,6 +134,7 @@ class CastPlaybackController(private val context: Context, private val repositor
     fun start(target: DlnaDevice, media: ExternalMediaEntry, player: Player, positionMs: Long, mimeType: String = castMimeType(media.url), onProgress: (suspend (PlaybackEvent, Long, Boolean) -> Unit)? = null, offsetMs: Long = 0) {
         transition?.cancel(); polling?.cancel()
         val request = ++generation
+        val history = captureHistory(media)
         player.pause()
         owner.claim()
         mutableState.value = state.value.copy(connecting = true, error = null)
@@ -121,12 +145,12 @@ class CastPlaybackController(private val context: Context, private val repositor
                 if (request != generation) return@withLock
                 mutableState.value = CastPlaybackState(target.name, media.title, connecting = true, positionMs = positionMs)
                 device = target; entry = media; report = onProgress; positionOffsetMs = offsetMs; reportStarted = false
-                returnPositions.start(media.castKey)
-                savePosition()
+                returnPositions.start(media.castKey, history)
                 try {
                     val address = withContext(Dispatchers.IO) { InetAddress.getAllByName(target.controlUrl.toHttpUrl().host).first() }
                     val local = withContext(Dispatchers.IO) { DatagramSocket().use { socket -> socket.connect(address, 9); socket.localAddress } }
-                    proxy = withContext(Dispatchers.IO) { MediaCastProxy(context, media, local, address, repository, mimeType) }
+                    // Assign while the mutex is held, even if cancellation wins the dispatch back to Main.
+                    withContext(Dispatchers.IO) { proxy = MediaCastProxy(context, media, local, address, repository, mimeType) }
                     client.setMedia(target, requireNotNull(proxy).url, media.title, mimeType)
                     ensureActive()
                     if (positionMs > offsetMs && !mimeType.contains("mpegurl")) client.seek(target, positionMs - offsetMs)
@@ -135,13 +159,15 @@ class CastPlaybackController(private val context: Context, private val repositor
                     ensureActive()
                     mutableState.value = state.value.copy(connecting = false, connected = true, playing = true)
                     reportStarted = true
+                    savePosition()
                     report(PlaybackEvent.STARTED)
                     poll(request)
                 } catch (e: CancellationException) {
-                    withContext(NonCancellable) { dispose(sendStop = true) }
+                    withContext(NonCancellable) { dispose(sendStop = true, releaseOwner = request == generation) }
                     throw e
                 } catch (_: Exception) {
-                    dispose(sendStop = true)
+                    dispose(sendStop = true, releaseOwner = request == generation)
+                    if (request != generation) return@withLock
                     mutableState.value = state.value.copy(connecting = false, connected = false, playing = false,
                         error = "设备无法播放，请检查设备连接及格式支持；本机保持暂停，可手动继续")
                     context.stopService(Intent(context, CastPlaybackService::class.java))
@@ -162,6 +188,7 @@ class CastPlaybackController(private val context: Context, private val repositor
                     try {
                         val value = client.position(target)
                         ensureActive()
+                        if (request != generation) return@launch
                         val ownedUri = proxy?.url
                         if (value.trackUri.isNotBlank() && value.trackUri != ownedUri) {
                             dispose(sendStop = false)
@@ -169,12 +196,20 @@ class CastPlaybackController(private val context: Context, private val repositor
                             context.stopService(Intent(context, CastPlaybackService::class.java)); return@launch
                         }
                         failures = 0
+                        if (proxy?.transferInterrupted == true &&
+                            (value.transport == "STOPPED" || value.transport == "NO_MEDIA_PRESENT")) {
+                            dispose(sendStop = false)
+                            mutableState.value = state.value.copy(connected = false, playing = false,
+                                error = "投屏传输中断，已保留最后播放位置")
+                            context.stopService(Intent(context, CastPlaybackService::class.java))
+                            return@launch
+                        }
                         mutableState.value = state.value.pollPosition(value, positionOffsetMs)
                         savePosition()
                         val now = android.os.SystemClock.elapsedRealtime()
                         if (now - lastReport >= 10_000) {
                             lastReport = now
-                            entry?.let { record(it, state.value.positionMs, state.value.durationMs.takeIf { duration -> duration > 0 }) }
+                            entry?.let { returnPositions.checkpoint(it.castKey) }
                             report(PlaybackEvent.TIME_UPDATE)
                         }
                         if (value.transport == "STOPPED" || value.transport == "NO_MEDIA_PRESENT") {
@@ -209,15 +244,22 @@ class CastPlaybackController(private val context: Context, private val repositor
                 }
             }
             catch (e: CancellationException) { throw e }
-            catch (_: Exception) { mutableState.value = state.value.copy(error = "设备没有响应，请重试或停止投屏") }
+            catch (_: Exception) { if (request == generation) mutableState.value = state.value.copy(error = "设备没有响应，请重试或停止投屏") }
         } }
     }
     fun play() { owner.claim(); command({ client.play(it) }) { it.copy(playing = true) } }
     fun pause() = command({ client.pause(it); owner.abandon() }) { it.copy(playing = false) }
     fun seek(positionMs: Long) = command({ client.seek(it, (positionMs - positionOffsetMs).coerceAtLeast(0)) }) { it.copy(positionMs = positionMs.coerceAtLeast(0)) }
     fun stop() {
-        ++generation; transition?.cancel(); polling?.cancel()
-        scope.launch { commands.withLock { dispose(sendStop = true); mutableState.value = CastPlaybackState(); context.stopService(Intent(context, CastPlaybackService::class.java)) } }
+        val request = ++generation
+        transition?.cancel(); polling?.cancel()
+        scope.launch { commands.withLock {
+            if (generation != request) return@withLock
+            dispose(sendStop = true)
+            if (generation != request) return@withLock
+            mutableState.value = CastPlaybackState()
+            context.stopService(Intent(context, CastPlaybackService::class.java))
+        } }
     }
     fun serviceDestroyed(expectedGeneration: Long) {
         if (expectedGeneration == generation && (device != null || proxy != null)) stop()
@@ -230,10 +272,7 @@ class CastPlaybackController(private val context: Context, private val repositor
         reportStarted = false
         report = null
         val previous = entry; entry = null
-        previous?.let {
-            returnPositions.finish(it.castKey)
-            record(it, state.value.positionMs, state.value.durationMs.takeIf { d -> d > 0 })
-        }
+        previous?.let { returnPositions.finish(it.castKey) }
         proxy?.close(); proxy = null; if (releaseOwner) owner.abandon()
         if (sendStop && target != null) try { client.stop(target) } catch (e: CancellationException) { throw e } catch (_: Exception) { }
     }

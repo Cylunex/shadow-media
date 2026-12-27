@@ -32,9 +32,51 @@ internal suspend fun <T> Semaphore.requestSite(block: suspend () -> T): T? = wit
     }
 }
 
-internal data class ResolvedEpisode(val key: MediaKey, val candidate: PlaybackCandidate, val failed: Set<String>)
+internal data class ResolvedEpisode(
+    val key: MediaKey,
+    val candidate: PlaybackCandidate,
+    val failed: Set<String>,
+    val requested: MediaKey,
+    val confirmed: Boolean,
+    val line: String?,
+    val fallbackReason: String?,
+    val attemptId: String?,
+    val playlistId: String? = null,
+) {
+    fun description(preference: String?) = when {
+        !confirmed -> "线路未确认"
+        key != requested -> "已切至 ${line ?: "备用线路"} · 原线路不可用"
+        else -> line ?: preference ?: "已确认线路"
+    }
+}
 internal data class MdcTvBoxChoice(val id: String, val name: String)
 internal data class MdcTvBoxGroup(val id: String, val name: String, val sites: List<String>)
+
+internal data class TvBoxSelection(val key: MediaKey, val confirmed: Boolean, val playlist: String?)
+
+/** Native /watch and /resolve use episode IDs, unlike the aggregate queue's site IDs. */
+internal fun decodeTvBoxSelection(
+    key: MediaKey, body: JSONObject, locked: Boolean, playlist: String? = null,
+): TvBoxSelection {
+    val episode = key.itemId.substringAfterLast(':')
+    val chosen = body.optJSONObject("chosen")
+    require(body.isNull("chosen") || chosen != null)
+    fun JSONObject.idField(field: String): String? {
+        if (isNull(field)) return null
+        val value = opt(field) as? String
+        require(value != null && value != "null" && Regex("[a-zA-Z0-9_-]+").matches(value)) { "影视仓返回了无效分集" }
+        return value
+    }
+    val reported = body.idField("actual_source_id")
+    val actual = chosen?.let { requireNotNull(it.idField("id")) } ?: reported
+    require(body.idField("requested_episode_id")?.let { it == episode } != false)
+    require(reported == null || reported == actual)
+    check(!locked || actual == null || actual == episode) { "原线路不可用，请重新选择" }
+    val list = chosen?.idField("playlist_id") ?: chosen?.idField("playlistId")
+    if (actual == null || actual == episode) require(playlist == null || list == null || playlist == list) { "播放列表已变更" }
+    val selected = if (actual == null) key else key.copy(itemId = key.itemId.substringBeforeLast(':') + ":" + actual)
+    return TvBoxSelection(selected, reported != null, list ?: playlist?.takeIf { selected == key })
+}
 
 internal class MdcTvBoxProvider(val mdc: MdcMediaProvider) : MediaProvider {
     override val descriptor = ProviderDescriptor(
@@ -119,17 +161,30 @@ internal class MdcTvBoxProvider(val mdc: MdcMediaProvider) : MediaProvider {
     override suspend fun detail(key: MediaKey): MediaDetail {
         val target = target(key)
         val body = mdc.api(target.path)
-        val parent = card(body)
         val episodes = body.getJSONArray("episodes")
+        val unsafe = (0 until episodes.length()).any {
+            val row = episodes.getJSONObject(it)
+            row.optBoolean("truncated_line") || row.optBoolean("truncatedLine") ||
+                row.optBoolean("ambiguous_line") || row.optBoolean("ambiguousLine")
+        }
+        val parent = card(body).copy(episodesComplete = if (unsafe) false else body.episodesComplete())
+        val requestedSeries = if (target.episode == null) key.itemId else key.itemId.substringBeforeLast(':')
+        require(parent.key.itemId == requestedSeries) { "影视仓返回了其他作品" }
         val children = (0 until episodes.length()).map { index ->
             val episode = episodes.getJSONObject(index)
             UnifiedMediaItem(
                 MediaKey(descriptor.id, "${parent.key.itemId}:${episode.getString("id")}"),
                 "${parent.title} · ${episode.getString("title")}",
                 "Episode",
-                subtitle = episode.optString("line"),
+                subtitle = (episode.opt("line") as? String).orEmpty().trim(),
+                season = episode.optString("season").toIntOrNull()?.takeIf { it >= 0 },
+                episodeNumber = sequenceOf("number", "episode_number", "episodeNumber")
+                    .firstNotNullOfOrNull { episode.optString(it).toIntOrNull()?.takeIf { n -> n >= 0 } },
+                playlistId = ((episode.opt("playlist_id") as? String) ?: (episode.opt("playlistId") as? String))
+                    ?.takeIf { it.isNotBlank() },
             )
         }
+        require(children.distinctBy { it.key }.size == children.size) { "影视仓返回了重复的分集标识" }
         if (target.episode != null) return MediaDetail(
             requireNotNull(children.firstOrNull { it.key == key }) { "分集或线路已变更" },
         )
@@ -138,50 +193,98 @@ internal class MdcTvBoxProvider(val mdc: MdcMediaProvider) : MediaProvider {
 
     suspend fun alternateEpisodes(key: MediaKey): List<MediaKey> {
         val parent = MediaKey(descriptor.id, key.itemId.substringBeforeLast(':'))
-        val children = detail(parent).children
-        val current = children.firstOrNull { it.key == key } ?: return emptyList()
-        val lines = children.filter { it.title == current.title && !it.subtitle.isNullOrBlank() }.groupBy { it.subtitle }
-        if (lines[current.subtitle]?.size != 1) return emptyList()
-        return lines.values.mapNotNull { it.singleOrNull()?.key }.filter { it != key }
+        return tvBoxAlternates(detail(parent), key).map { it.key }
+    }
+
+    private fun JSONObject.episodesComplete(): Boolean? {
+        fun JSONObject.complete(): Boolean? {
+            if (optBoolean("truncated") || optBoolean("has_more") || optBoolean("hasMore") ||
+                listOf("next", "next_page", "next_cursor", "nextCursor").any { !isNull(it) && optString(it).isNotBlank() }
+            ) return false
+            return listOf("episodes_complete", "episodesComplete", "complete", "isComplete")
+                .filterNot { isNull(it) }.takeIf { it.isNotEmpty() }?.all { optBoolean(it) }
+                ?: true.takeIf { opt("truncated") == false }
+        }
+        val overall = complete()
+        val playlists = optJSONArray("playlists") ?: return overall
+        val statuses = (0 until playlists.length()).map { playlists.optJSONObject(it)?.complete() }
+        return when {
+            overall == false || false in statuses -> false
+            overall == true || statuses.isNotEmpty() && statuses.all { it == true } -> true
+            else -> null
+        }
     }
 
     suspend fun resolveEpisode(request: UnifiedPlaybackRequest, failedItems: Set<String>, switchLines: Boolean,
-        retryCurrent: Boolean = false): ResolvedEpisode {
+        retryCurrent: Boolean = false, playlistId: String? = null): ResolvedEpisode {
         val failed = failedItems.toMutableSet()
         var lastError: Exception? = null
-        suspend fun tryLine(key: MediaKey): ResolvedEpisode? = try {
-            val candidate = resolve(request.copy(key = key)).first()
-            ResolvedEpisode(key, candidate, failed.toSet())
+        suspend fun tryLine(key: MediaKey, playlist: String? = playlistId): ResolvedEpisode? = try {
+            val resolved = resolveLine(key, locked = !switchLines || failed.isNotEmpty(), playlist = playlist)
+            check(resolved.key.itemId !in failed || retryCurrent && resolved.key == request.key && key == request.key) {
+                "服务端返回了已失败的线路"
+            }
+            if (resolved.key != key) failed += key.itemId
+            resolved.copy(requested = request.key, failed = failed.toSet())
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { failed += key.itemId; lastError = e; null }
 
         if (request.key.itemId !in failed) tryLine(request.key)?.let { return it }
         if (switchLines) {
-            val alternatives = try { alternateEpisodes(request.key) }
+            val alternatives = try {
+                val parent = request.key.copy(itemId = request.key.itemId.substringBeforeLast(':'))
+                tvBoxAlternates(detail(parent), request.key)
+            }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { lastError = e; emptyList() }
-            alternatives.filter { it.itemId !in failed }.forEach { tryLine(it)?.let { line -> return line } }
+            alternatives.filter { it.key.itemId !in failed }.forEach { tryLine(it.key, it.playlistId)?.let { line -> return line } }
         }
         if (retryCurrent) tryLine(request.key)?.let { return it }
         throw lastError ?: IllegalStateException("本集可用线路已尝试完毕")
     }
 
-    override suspend fun resolve(request: UnifiedPlaybackRequest): List<PlaybackCandidate> {
-        val target = target(request.key)
+    override suspend fun resolve(request: UnifiedPlaybackRequest): List<PlaybackCandidate> =
+        listOf(resolveLine(request.key, locked = false).candidate)
+
+    private suspend fun resolveLine(key: MediaKey, locked: Boolean, playlist: String? = null): ResolvedEpisode {
+        val target = target(key)
         val episode = requireNotNull(target.episode) { "请先选择分集" }
         val selection = JSONObject().put("episode_id", episode)
-        if ("tvbox_stream" in features()) {
-            val stream = mdc.api(target.path + "/watch", body = selection)
-            return listOf(mdc.tvboxStream(stream.getString("url"), stream.getString("mime_type")))
+        val features = features()
+        if ("tvbox_playback_policy_v1" in features) {
+            playlist?.takeIf { Regex("[a-f0-9]{32}").matches(it) }?.let { selection.put("playlist_id", it) }
+            if (locked) selection.put("policy", "locked")
         }
-        val body = mdc.api(target.path + "/resolve", body = selection)
+        val proxy = "tvbox_stream" in features
+        val body = mdc.api(target.path + if (proxy) "/watch" else "/resolve", body = selection)
+        val chosen = body.optJSONObject("chosen")
+        val actual = decodeTvBoxSelection(key, body, locked, playlist)
+        if (actual.key != key) {
+            val parent = key.copy(itemId = key.itemId.substringBeforeLast(':'))
+            val details = detail(parent)
+            val source = details.children.singleOrNull { it.key == key }
+            require(source != null && (playlist == null || source.playlistId == playlist)) { "原分集已变化，请重新选择" }
+            val alternative = tvBoxAlternates(details, key).singleOrNull { it.key == actual.key }
+            require(alternative != null && (actual.playlist == null || alternative.playlistId == actual.playlist) &&
+                (chosen == null || chosen.isNull("season") || chosen.optInt("season", -1) == alternative.season) &&
+                (chosen == null || chosen.isNull("number") || chosen.optInt("number", -1) == alternative.episodeNumber)) {
+                "备用线路无法核实为同一集，请重新选集"
+            }
+        }
+        val candidate = if (proxy) mdc.tvboxStream(body.getString("url"), body.getString("mime_type")) else directStream(body)
+        return ResolvedEpisode(actual.key, candidate, emptySet(), key, actual.confirmed,
+            (chosen?.opt("line") as? String)?.takeIf(String::isNotBlank),
+            body.opt("fallback_reason") as? String, body.opt("attempt_id") as? String, actual.playlist)
+    }
+
+    private fun directStream(body: JSONObject): PlaybackCandidate {
         val url = body.getString("url").toHttpUrl()
         require(url.username.isEmpty() && url.password.isEmpty()) { "播放地址格式无效" }
         val values = body.getJSONObject("headers")
         val headers = listOf("Referer", "Origin", "User-Agent").filter(values::has).associateWith(values::getString)
-        return listOf(PlaybackCandidate(
+        return PlaybackCandidate(
             url.toString(), PlayMethod.DIRECT_PLAY, headers, mimeType = body.getString("mime_type"),
-        ))
+        )
     }
 
     private fun target(key: MediaKey): Target {

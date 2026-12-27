@@ -62,7 +62,7 @@ class MdcTvBoxProviderTest {
             assertEquals("接着看 第二集", selected.action)
             assertTrue(selected.episodes.first().played)
             val duplicateFirst = episode("another-first", "第一集", "A")
-            assertEquals(second, tvBoxEpisodeGuide(series, listOf(first, duplicateFirst, second), rows, "A").target)
+            assertEquals(duplicateFirst, tvBoxEpisodeGuide(series, listOf(first, duplicateFirst, second), rows, "A").target)
             assertEquals("B", guide("已移除的线路").line)
             saved(second.key, 800, done = true)
             assertEquals("重播 第二集", guide().action)
@@ -215,6 +215,47 @@ class MdcTvBoxProviderTest {
             assertEquals("one:film:backup", provider.alternateEpisodes(key).singleOrNull()?.itemId)
             server.enqueue(MockResponse().setBody(episodes(""",{"id":"duplicate","title":"第二集","line":"B"}""")))
             assertTrue(provider.alternateEpisodes(key).isEmpty())
+        }
+    }
+
+    @Test fun recoveryUsesTheSeasonAndNumberAndRefusesPartialOrAmbiguousPlaylists() = runTest {
+        MockWebServer().use { server ->
+            val provider = MdcTvBoxProvider(MdcMediaProvider(CatalogConnection(name = "MDC", kind = CatalogKind.OPDS,
+                url = server.url("/").toString(), allowHttp = true), OkHttpClient()))
+            val series = MediaKey(provider.descriptor.id, "site:show")
+            val key = series.copy(itemId = "site:show:a")
+            fun enqueue(metadata: String = """"episodesComplete":true,""", extra: String = "") {
+                server.enqueue(MockResponse().setBody("""{
+                    "site_id":"site","id":"show","title":"Show",$metadata
+                    "episodes":[
+                        {"id":"a","title":"第1集","line":"主线","season":2,"number":1,"playlist_id":"one"},
+                        {"id":"b","title":"第1集","line":"备用","season":1,"episodeNumber":1,"playlistId":"two"},
+                        {"id":"c","title":"S02E01","line":"备用","season":2,"episodeNumber":1,"playlistId":"two"},
+                        {"id":"d","title":"第1集","line":"特辑","season":0,"episode_number":1},
+                        {"id":"e","title":"第1集","line":"其他","season":null,"number":1},
+                        {"id":"f","title":"第1集","line":"无编号"}$extra
+                    ]}"""))
+            }
+            enqueue(""""episodes_complete":true,"next_page":null,""")
+            val detail = provider.detail(series)
+            assertEquals(true, detail.item.episodesComplete)
+            assertEquals(listOf(2, 1, 2, 0, null, null), detail.children.map { it.season })
+            assertEquals(listOf(1, 1, 1, 1, 1, null), detail.children.map { it.episodeNumber })
+            assertEquals(listOf("one", "two", "two"), detail.children.take(3).map { it.playlistId })
+            enqueue()
+            assertEquals(listOf("site:show:c"), provider.alternateEpisodes(key).map { it.itemId })
+            enqueue(extra = """,{"id":"g","title":"正片","line":"备用","season":2,"number":1,"playlist_id":"two"}""")
+            assertTrue(provider.alternateEpisodes(key).isEmpty())
+            enqueue(extra = """,{"id":"g","title":"重复","line":"主线","season":2,"number":1,"playlist_id":"one"}""")
+            assertTrue(provider.alternateEpisodes(key).isEmpty())
+            for (metadata in listOf(
+                "", """"episodes_complete":false,""", """"episodesComplete":false,""", """"next_page":2,""",
+                """"episodes_complete":true,"episodesComplete":false,""", """"nextCursor":"opaque",""",
+                """"playlists":[{"id":"one","complete":true},{"id":"other","next":"opaque"}],""",
+            )) {
+                enqueue(metadata)
+                assertTrue(metadata, provider.alternateEpisodes(key).isEmpty())
+            }
         }
     }
 
