@@ -12,6 +12,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 class ProgressSession internal constructor(internal val record: ProgressSessionEntity) {
     private val sequence = AtomicLong()
+    // Only the ordered writer reads or updates this flag.
+    internal var registrationFailed = false
     internal fun snapshot(): ProgressSessionEntity = record.copy(sequence = sequence.incrementAndGet())
 }
 
@@ -37,10 +39,25 @@ object ProgressWriter {
         return ProgressSession(record)
     }
 
+    /** Serialize window handoff between the previous page and the new chapter's first save. */
+    fun beginChapter(library: LibraryRepository, asset: LibraryAssetEntity): ProgressSession {
+        val record = ProgressSessionEntity(asset.id, asset.revision, UUID.randomUUID().toString())
+        val session = ProgressSession(record)
+        check(writes.trySend {
+            session.registrationFailed = true
+            check(library.dao.beginProgressSession(record)) { "资源版本已变化，请重新打开" }
+            session.registrationFailed = false
+        }.isSuccess)
+        return session
+    }
+
     fun save(library: LibraryRepository, session: ProgressSession, type: String, locator: JSONObject, fraction: Double?, completed: Boolean = false) {
         val snapshot = locator.toString()
         val version = session.snapshot()
-        check(writes.trySend { library.saveProgress(version, type, JSONObject(snapshot), fraction, completed) }.isSuccess)
+        check(writes.trySend {
+            check(!session.registrationFailed)
+            library.saveProgress(version, type, JSONObject(snapshot), fraction, completed)
+        }.isSuccess)
     }
 
     /** A resume/reset must observe every earlier snapshot, not just the last periodic DB write. */

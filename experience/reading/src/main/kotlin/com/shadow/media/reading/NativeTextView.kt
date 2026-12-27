@@ -175,14 +175,52 @@ internal class NativeTextView(context: Context) : View(context) {
     private fun layoutCacheKey(content: NativeTextChapter, w: Int, h: Int, style: ReaderSettings) =
         "${content.version}:${content.ref.id}:${content.layoutHash}:${content.ref.title}:${content.total}:$w:$h:${layoutKey(style)}"
 
-    /** Warm only adjacent text layouts, never page bitmaps or reading progress. Called on Main. */
-    suspend fun prepareChapter(content: NativeTextChapter) {
+    private data class NextPage(
+        val layout: NativeTextLayout, val style: ReaderSettings, val title: String,
+        val top: Int, val bottom: Int, val bitmap: Bitmap,
+    )
+    private var nextPage: NextPage? = null
+    private var renderNext: Job? = null
+
+    /** Only the next chapter gets one prepared bitmap. No position is reported until the turn commits. */
+    suspend fun prepareChapter(content: NativeTextChapter, forward: Boolean = false, title: String = bookTitle) {
+        val origin = chapter ?: return
         val w = width; val h = height; val style = settings
         if (w <= 0 || h <= 0) return
         val key = layoutCacheKey(content, w, h, style)
-        layouts.get(key) {
+        val layout = layouts.get(key) {
             NativeTextLayout.paginate(content, w, h, style, resources.displayMetrics.density,
                 resources.displayMetrics.scaledDensity, fonts.typeface(style))
+        }
+        if (!forward || chapter !== origin || style != settings || w.toLong() * h > 3_145_728L ||
+            context.getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == true ||
+            nextPage?.layout === layout || renderNext?.isActive == true) return
+        val top = paperTopInset
+        val bottom = paperBottomInset
+        val app = context.applicationContext
+        renderNext = scope.launch {
+            var buffer: Bitmap? = null
+            try {
+                val bitmap = withContext(Dispatchers.Default) {
+                    // TextPaint is mutable. Share the immutable page geometry, never the drawing state.
+                    val renderer = NativeTextLayout(content, w, h, style, layout.density, layout.scaledDensity,
+                        layout.pages, layout.fontTypeface)
+                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+                        buffer = it
+                        renderer.draw(Canvas(it), 0, title, ReaderPaperTexture.bitmap(app), style, top.toFloat(), bottom.toFloat())
+                        it.prepareToDraw()
+                    }
+                }
+                if (chapter === origin && settings == style && paperTopInset == top && paperBottomInset == bottom &&
+                    w == width && h == height) {
+                    nextPage?.bitmap?.recycle()
+                    nextPage = NextPage(layout, style, title, top, bottom, bitmap)
+                    buffer = null
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: OutOfMemoryError) { /* Fall back to normal drawing under memory pressure. */ }
+            catch (_: Exception) { /* Optional preview. */ }
+            finally { buffer?.recycle() }
         }
     }
     private var chapter: NativeTextChapter? = null
@@ -310,8 +348,14 @@ internal class NativeTextView(context: Context) : View(context) {
                     NativeTextLayout.paginate(content, w, h, style, resources.displayMetrics.density, resources.displayMetrics.scaledDensity, fonts.typeface(style))
                 }
                 paperTexture = ReaderPaperTexture.bitmap(context.applicationContext)
+                val prepared = nextPage?.takeIf {
+                    it.layout === result && it.style == settings && it.title == bookTitle &&
+                        it.top == paperTopInset && it.bottom == paperBottomInset && readingOffset == 0
+                }
+                if (prepared != null) nextPage = null
                 cancelTurn(); clearBitmaps(); document = result
                 pageIndex = result.pageAt(readingOffset)
+                if (prepared != null) bitmaps[0] = prepared.bitmap
                 if (settings.pageMode == ReaderPageMode.SCROLL && readingOffset > 0) {
                     val line = result.pages[pageIndex].lines.lastOrNull { it.start <= readingOffset }
                     scrollOffset = if (pageIndex == result.pages.lastIndex) 0f else ((line?.baseline ?: result.topInset) - result.topInset).coerceIn(0f, scrollStride - 1f)
@@ -339,7 +383,7 @@ internal class NativeTextView(context: Context) : View(context) {
         val doc = document ?: return
         if (!isEnabled || boundaryPending || layoutJob?.isActive == true || animation != null) return
         scroller.abortAnimation()
-        if (pageIndex + direction !in doc.pages.indices) { requestBoundary(direction); return }
+        if (pageIndex + direction !in doc.pages.indices && (!canPreviewNext(direction))) { requestBoundary(direction); return }
         if (settings.pageMode == ReaderPageMode.NONE || settings.pageMode == ReaderPageMode.SCROLL) { cancelTurn(); changePage(pageIndex + direction); return }
         turnDirection = direction; animateTurn(true)
     }
@@ -348,7 +392,8 @@ internal class NativeTextView(context: Context) : View(context) {
         animation?.cancel()
         val direction = turnDirection
         animation = ValueAnimator.ofFloat(start, if (complete) 1f else 0f).apply {
-            duration = (240 * abs((if (complete) 1f else 0f) - start)).toLong().coerceAtLeast(60)
+            val fullDuration = if (settings.pageMode == ReaderPageMode.SCROLL) 160 else 240
+            duration = (fullDuration * abs((if (complete) 1f else 0f) - start)).toLong().coerceAtLeast(60)
             addUpdateListener { turnProgress = it.animatedValue as Float; invalidate() }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 private var cancelled = false
@@ -380,7 +425,7 @@ internal class NativeTextView(context: Context) : View(context) {
     private fun requestBoundary(direction: Int) {
         if (boundaryPending) return
         pause(); boundaryPending = true
-        if (settings.haptics) performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+        notice = null; removeCallbacks(clearNotice)
         onBoundary(direction)
     }
     fun showNotice(message: String) {
@@ -415,7 +460,16 @@ internal class NativeTextView(context: Context) : View(context) {
             document!!.draw(Canvas(it), page, bookTitle, paperTexture, settings, paperTopInset.toFloat(), paperBottomInset.toFloat())
         }
     }
-    private fun clearBitmaps() { bitmaps.values.forEach { it.recycle() }; bitmaps.clear() }
+    private fun clearBitmaps() {
+        renderNext?.cancel()
+        renderNext = null
+        nextPage?.bitmap?.recycle()
+        nextPage = null
+        bitmaps.values.forEach { it.recycle() }
+        bitmaps.clear()
+    }
+    private fun canPreviewNext(direction: Int) = direction == 1 && nextPage != null &&
+        settings.pageMode != ReaderPageMode.NONE && settings.pageMode != ReaderPageMode.SCROLL
     private fun pruneBitmaps() { bitmaps.keys.filter { abs(it - pageIndex) > 1 }.forEach { bitmaps.remove(it)?.recycle() } }
     override fun onDraw(canvas: Canvas) {
         // AndroidView can receive a canvas whose clip extends into the Compose inset area.
@@ -429,17 +483,27 @@ internal class NativeTextView(context: Context) : View(context) {
             drawReaderPaper(canvas, width.toFloat(), height.toFloat(), settings, paperTexture, paperTopInset.toFloat(), paperBottomInset.toFloat())
             val viewportWidth = width.toFloat(); val viewportHeight = height.toFloat()
             canvas.withClip(0f, doc.topInset, viewportWidth, viewportHeight - doc.topInset) {
-                val pull = (-overScroll * .22f).coerceIn(-viewportHeight * .08f, viewportHeight * .08f)
+                val preview = nextPage?.takeIf { pageIndex == doc.pages.lastIndex && (overScroll > 0f || turnDirection == 1) }
+                val pull = if (preview != null) -maxOf(overScroll, turnProgress * scrollStride).coerceAtMost(scrollStride)
+                    else (-overScroll * .22f).coerceIn(-viewportHeight * .08f, viewportHeight * .08f)
                 for (index in (pageIndex - 1)..(pageIndex + 1)) if (index in doc.pages.indices) {
                     val y = (index - pageIndex) * scrollStride - scrollOffset + pull
+                    if (y >= scrollStride || y <= -scrollStride) continue
                     withClip(0f, doc.topInset + y, viewportWidth, viewportHeight - doc.topInset + y) {
                         drawBitmap(bitmap(index), 0f, y, null)
                     }
                 }
+                if (preview != null && pull < 0f) {
+                    val y = scrollStride + pull
+                    withClip(0f, doc.topInset + y, viewportWidth, viewportHeight - doc.topInset) {
+                        drawBitmap(preview.bitmap, 0f, y, null)
+                    }
+                }
             }
             doc.drawFurniture(canvas, pageIndex, bookTitle, settings)
-        } else if (turnProgress > 0 && pageIndex + turnDirection in doc.pages.indices) {
-            val adjacent = bitmap(pageIndex + turnDirection)
+        } else if (turnProgress > 0 && (pageIndex + turnDirection in doc.pages.indices || canPreviewNext(turnDirection))) {
+            val adjacent = if (pageIndex + turnDirection in doc.pages.indices) bitmap(pageIndex + turnDirection)
+                else requireNotNull(nextPage).bitmap
             when (settings.pageMode) {
                 ReaderPageMode.CURL -> curl.draw(canvas, current, adjacent, turnProgress, turnDirection > 0, settings.paper.background)
                 ReaderPageMode.SLIDE -> {
@@ -526,13 +590,12 @@ internal class NativeTextView(context: Context) : View(context) {
                     if (!dragging && direction != 0) dragging = true
                     if (dragging) {
                         if (direction != 0) turnDirection = direction
-                        if (pageIndex + turnDirection in document!!.pages.indices) {
+                        if (pageIndex + turnDirection in document!!.pages.indices || canPreviewNext(turnDirection)) {
                             edgeDragX = 0f
                             turnProgress = (-turnDirection * dx / width).coerceIn(0f, .999f)
                         } else {
                             turnProgress = 0f
                             edgeDragX = (dx * .22f).coerceIn(-width * .08f, width * .08f)
-                            showNotice(if (turnDirection > 0) "松手进入下一章" else "松手进入上一章")
                         }
                         invalidate()
                     }
@@ -544,13 +607,15 @@ internal class NativeTextView(context: Context) : View(context) {
                     brightnessDrag = false
                 } else if (dragging && !multiTouch && !longPress && !scaling) {
                     if (settings.pageMode == ReaderPageMode.SCROLL) {
-                        if (overScroll != 0f) rebound()
+                        if (overScroll > slop * 2 && nextPage != null) finishScrollIntoNext(overScroll)
+                        else if (overScroll != 0f) rebound()
                     } else {
                         velocity?.computeCurrentVelocity(1000)
                         val commit = readerCommitSwipe(event.x - downX, velocity?.xVelocity ?: 0f, width, slop.toFloat(),
                             ViewConfiguration.get(context).scaledMinimumFlingVelocity.toFloat(), turnDirection)
                         if (pageIndex + turnDirection !in document!!.pages.indices) {
-                            if (commit) requestBoundary(turnDirection) else rebound()
+                            if (turnProgress > 0f && canPreviewNext(turnDirection)) animateTurn(commit)
+                            else if (commit) requestBoundary(turnDirection) else rebound()
                         } else if (settings.pageMode == ReaderPageMode.NONE) {
                             val target = pageIndex + turnDirection; stopMotion(); if (commit) changePage(target)
                         } else animateTurn(commit)
@@ -563,6 +628,13 @@ internal class NativeTextView(context: Context) : View(context) {
         }
         return true
     }
+    private fun finishScrollIntoNext(distance: Float) {
+        scroller.abortAnimation()
+        overScroll = 0f
+        turnDirection = 1
+        turnProgress = (distance / scrollStride).coerceIn(0f, 1f)
+        animateTurn(true)
+    }
     private fun scrollByPixels(delta: Float, fromTouch: Boolean = false) {
         val doc = document ?: return
         scrollOffset += delta + overScroll
@@ -572,11 +644,13 @@ internal class NativeTextView(context: Context) : View(context) {
         if (pageIndex == 0 && scrollOffset < 0 || pageIndex == doc.pages.lastIndex && scrollOffset > 0) {
             val distance = scrollOffset
             scrollOffset = 0f
-            if (!fromTouch || abs(distance) > slop * 2) {
+            if (distance > 0f && nextPage != null) {
+                if (fromTouch) overScroll = distance.coerceAtMost(scrollStride)
+                else finishScrollIntoNext(distance)
+            } else if (!fromTouch || abs(distance) > slop * 2) {
                 requestBoundary(if (distance > 0) 1 else -1)
             } else {
                 overScroll = distance
-                showNotice(if (overScroll > 0) "继续上拉进入下一章" else "继续下拉进入上一章")
             }
             invalidate(); return
         }

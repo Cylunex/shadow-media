@@ -88,7 +88,6 @@ class NativeTextReaderActivity : ComponentActivity() {
     private var observer: Job? = null
     private var sync: Job? = null
     private var prefetch: Job? = null
-    private var cacheStatus by mutableStateOf<String?>(null)
     private var narrationOffset by mutableIntStateOf(0)
     private var narrationChapter: String? = null
     private var followNarration by mutableStateOf(true)
@@ -98,7 +97,10 @@ class NativeTextReaderActivity : ComponentActivity() {
     private var readerSearch = NativeSearchSession()
     private var nativeSaved: JSONObject? = null
     private var pendingShow: Triple<NativeTextChapter, String, Int>? = null
-    private data class PreparedChapter(val asset: LibraryAssetEntity, val publication: NovelPublicationEntity?, val content: NativeTextChapter)
+    private data class PreparedChapter(
+        val asset: LibraryAssetEntity, val publication: NovelPublicationEntity?, val content: NativeTextChapter,
+        val display: ChineseDisplay? = null, val rendered: NativeTextChapter? = null,
+    )
     // Only the two verified neighbours; reuse their text and package metadata on a warm turn.
     private val warmedChapters = mutableMapOf<Int, PreparedChapter>()
 
@@ -165,16 +167,20 @@ class NativeTextReaderActivity : ComponentActivity() {
     private suspend fun openPrepared(prepared: PreparedChapter, locator: JSONObject?, lastPage: Boolean = false, savePosition: Boolean = false) {
         val (item, pub, raw) = prepared
         val display = storedChineseDisplay(readerBookSettingsKey(item.id, pub))
-        val content = scriptConverter.chapter(raw, display)
+        val content = prepared.rendered?.takeIf { prepared.display == display } ?: scriptConverter.chapter(raw, display)
         chineseDisplay = display
         val restored = if (lastPage) content.text.length else content.restore(locator)
         val sameWork = pub != null && pub.scope == publication?.scope && pub.workId == publication?.workId
         if (pub != null && !sameWork) novel.beginReading(pub, locator ?: content.locator(restored))
-        val newSession = ReaderNarrationService.activeSession?.takeIf { it.first == item.id }?.second ?: if (asset?.id != item.id || session == null) ProgressWriter.begin(library, item) else session
+        val newSession = ReaderNarrationService.activeSession?.takeIf { it.first == item.id }?.second ?: when {
+            sameWork && savePosition && asset?.id != item.id -> ProgressWriter.beginChapter(library, item)
+            asset?.id != item.id || session == null -> ProgressWriter.begin(library, item)
+            else -> session
+        }
         val (bookStore, bookStyle) = settingsBinding.bind(readerBookSettingsKey(item.id, pub), style)
         store = bookStore; style = bookStyle
         asset = item; publication = pub; chapter = content; offset = restored; session = newSession
-        if (content.rulesWarning.isNotBlank()) message = content.rulesWarning
+        if (!sameWork && !savePosition && content.rulesWarning.isNotBlank()) message = content.rulesWarning
         if (!narrating && narrationChapter != content.ref.id) {
             val saved = getSharedPreferences("reader_narration", MODE_PRIVATE).getString(item.id, null)
                 ?.let { runCatching { JSONObject(it) }.getOrNull() }
@@ -185,6 +191,8 @@ class NativeTextReaderActivity : ComponentActivity() {
             observer?.cancel()
             observer = lifecycleScope.launch { novel.observe(pub.scope, pub.workId).collectLatest { state = it } }
         } else if (pub == null) { observer?.cancel(); state = null }
+        prefetch?.cancel()
+        warmedChapters.clear()
         saveAfterLayout = savePosition
         pendingShow = Triple(content, item.title, restored)
         acquiring = false
@@ -197,57 +205,58 @@ class NativeTextReaderActivity : ComponentActivity() {
         }
     }
     private fun prefetchFollowing(pub: NovelPublicationEntity?, ordinal: Int) {
-        prefetch?.cancel(); warmedChapters.clear(); cacheStatus = null
+        prefetch?.cancel()
         prefetch = lifecycleScope.launch {
             warmAdjacent(pub, ordinal)
             if (pub == null || LibraryResources.offlineOnly) return@launch
             repeat(3) { attempt ->
                 try {
-                    novel.cache.prefetch(novel.connection(pub.scope), pub, ordinal) { warmAdjacent(pub, ordinal) }
-                    cacheStatus = "后续章节已提前缓存"; return@launch
+                    withContext(Dispatchers.IO) {
+                        novel.cache.prefetch(novel.connection(pub.scope), pub, ordinal) {
+                            withContext(Dispatchers.Main.immediate) { warmAdjacent(pub, ordinal) }
+                        }
+                    }
+                    return@launch
                 } catch (e: CancellationException) { throw e }
-                catch (_: Exception) {
-                    cacheStatus = "后续章节暂未缓存"
-                    if (attempt < 2) delay(5_000L * (attempt + 1))
-                }
+                catch (_: Exception) { if (attempt < 2) delay(5_000L * (attempt + 1)) }
             }
         }
     }
+
     private suspend fun warmAdjacent(pub: NovelPublicationEntity?, ordinal: Int) {
-        try {
-            val item = asset ?: return
-            if (pub == null) {
-                val local = source.local(item)
-                for (direction in listOf(1, -1)) local.getOrNull(ordinal + direction)?.let { raw ->
-                    val warmed = warmedChapters[direction]?.takeIf { it.content.ref.id == raw.ref.id }
-                    if (warmed != null) view?.prepareChapter(scriptConverter.chapter(warmed.content, chineseDisplay))
-                    else {
-                        val content = source.chapter(item, null, raw.ref.href)
-                        warmedChapters[direction] = PreparedChapter(item, null, content)
-                        view?.prepareChapter(scriptConverter.chapter(content, chineseDisplay))
+        val item = asset ?: return
+        val origin = chapter ?: return
+        val display = chineseDisplay
+        for (direction in listOf(1, -1)) {
+            try {
+                val cached = warmedChapters[direction]?.takeIf { it.display == display }
+                val prepared = cached ?: withContext(Dispatchers.IO) {
+                    val neighbour = if (pub == null) {
+                        val ref = source.local(item).getOrNull(ordinal + direction)?.ref ?: return@withContext null
+                        PreparedChapter(item, null, source.chapter(item, null, ref.href))
+                    } else {
+                        val mapping = NovelPublicationMap(JSONObject(pub.mappingJson))
+                        val row = mapping.chapters.firstOrNull { it.novelRowOffset() == ordinal + direction }
+                            ?: novel.cache.adjacent(pub.scope, pub.workId, pub.versionId, ordinal, direction)?.chapter
+                            ?: novel.cache.cachedChapterAt(pub, ordinal + direction)
+                            ?: return@withContext null
+                        val id = row.getString("id")
+                        val target = if (mapping.chapter(id) != null) item else
+                            novel.cachedChapter(pub.scope, pub.workId, pub.versionId, id)?.asset ?: return@withContext null
+                        val window = if (target.id == item.id) pub else novel.dao.publication(target.id) ?: return@withContext null
+                        PreparedChapter(target, window, source.chapter(target, window, "chapters/" + id + ".xhtml").also { require(it.ref.id == id) })
                     }
-                }
-            } else {
-                val mapping = NovelPublicationMap(JSONObject(pub.mappingJson))
-                for (direction in listOf(1, -1)) {
-                    val row = mapping.chapters.firstOrNull { it.novelRowOffset() == ordinal + direction }
-                        ?: novel.cache.adjacent(pub.scope, pub.workId, pub.versionId, ordinal, direction)?.chapter
-                        ?: novel.cache.cachedChapterAt(pub, ordinal + direction)
-                        ?: continue
-                    val id = row.getString("id")
-                    val warmed = warmedChapters[direction]?.takeIf { it.content.ref.id == id }
-                    if (warmed != null) { view?.prepareChapter(scriptConverter.chapter(warmed.content, chineseDisplay)); continue }
-                    val prepared = if (mapping.chapter(id) != null) NovelRepository.Prepared(item, null)
-                        else novel.cachedChapter(pub.scope, pub.workId, pub.versionId, id) ?: continue
-                    val window = novel.dao.publication(prepared.asset.id) ?: continue
-                    val content = source.chapter(prepared.asset, window, "chapters/$id.xhtml")
-                    warmedChapters[direction] = PreparedChapter(prepared.asset, window, content)
-                    view?.prepareChapter(scriptConverter.chapter(content, chineseDisplay))
-                }
-            }
-        } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { /* Optional warmup never interrupts foreground reading. */ }
+                    neighbour.copy(display = display, rendered = scriptConverter.chapter(neighbour.content, display))
+                } ?: continue
+                currentCoroutineContext().ensureActive()
+                if (origin !== chapter || display != chineseDisplay) return
+                warmedChapters[direction] = prepared
+                view?.prepareChapter(requireNotNull(prepared.rendered), direction == 1, prepared.asset.title)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* One missing neighbour must not prevent the other from warming. */ }
+        }
     }
+
     private fun positionChanged(value: Int, user: Boolean) {
         offset = value
         pageLabel = view?.let { "${it.pageIndex + 1} / ${it.document?.pages?.size ?: 1} 页" }.orEmpty()
@@ -267,7 +276,7 @@ class NativeTextReaderActivity : ComponentActivity() {
         stopAloud(); acquiring = true; busy = true; view?.isEnabled = false
         navigationJob = lifecycleScope.launch {
             try { if (flushProgress) ProgressWriter.flush(); block() }
-            catch (e: CancellationException) { busy = false; view?.isEnabled = true; view?.boundaryResolved("已取消章节加载"); throw e }
+            catch (e: CancellationException) { busy = false; view?.isEnabled = true; view?.boundaryResolved(); throw e }
             catch (e: Exception) {
                 busy = false
                 view?.isEnabled = true
@@ -324,7 +333,9 @@ class NativeTextReaderActivity : ComponentActivity() {
         val pub = publication
         if (pub == null) open(currentAsset, JSONObject().put("href", ref.href), end, savePosition = true)
         else {
-            val inPackage = NovelPublicationMap(JSONObject(pub.mappingJson)).chapter(ref.id) != null
+            val inPackage = withContext(Dispatchers.IO) {
+                NovelPublicationMap(JSONObject(pub.mappingJson)).chapter(ref.id) != null
+            }
             val prepared = if (inPackage) NovelRepository.Prepared(currentAsset, null) else {
                 try {
                     novel.cachedChapter(pub.scope, pub.workId, pub.versionId, ref.id)
@@ -362,9 +373,12 @@ class NativeTextReaderActivity : ComponentActivity() {
     private suspend fun adjacent(ordinal: Int, direction: Int): NativeChapterRef? {
         warmedChapters[direction]?.takeIf { chapter?.ref?.rowOffset == ordinal }?.let { return it.content.ref }
         val pub = publication ?: return source.local(requireNotNull(asset)).getOrNull(ordinal + direction)?.ref
-        val mapping = NovelPublicationMap(JSONObject(pub.mappingJson))
-        mapping.chapters.firstOrNull { it.novelRowOffset() == ordinal + direction }?.let { return ref(it) }
-        return novel.adjacentChapter(pub, ordinal, direction)?.let(::ref)
+        return withContext(Dispatchers.IO) {
+            val mapping = NovelPublicationMap(JSONObject(pub.mappingJson))
+            val row = mapping.chapters.firstOrNull { it.novelRowOffset() == ordinal + direction }
+                ?: novel.adjacentChapter(pub, ordinal, direction)
+            row?.let(::ref)
+        }
     }
     private fun ref(json: JSONObject) = NativeChapterRef(json.getString("id"), json.optString("title"), json.getInt("ordinal"),
         "chapters/${json.getString("id")}.xhtml", json.optBoolean("readable", true), json.novelRowOffset())
@@ -489,12 +503,6 @@ class NativeTextReaderActivity : ComponentActivity() {
                 if (result == SnackbarResult.ActionPerformed && undo != null) library.dao.removeAnnotation(undo)
                 if (message == text) message = null
             }
-            var bookmarkAssets by remember { mutableStateOf(emptyList<String>()) }
-            LaunchedEffect(asset?.id) {
-                val pub = publication
-                bookmarkAssets = if (pub == null) listOfNotNull(asset?.id) else novel.dao.publications(pub.scope)
-                    .filter { it.workId == pub.workId && it.versionId == pub.versionId }.map { it.assetId }
-            }
             LaunchedEffect(publication?.scope) {
                 val scope = publication?.scope ?: return@LaunchedEffect
                 val previous = novel.textRules(scope).optInt("revision")
@@ -532,6 +540,16 @@ class NativeTextReaderActivity : ComponentActivity() {
                     reader.onReady = ready@{
                         if (acquiring) return@ready
                         busy = false; reader.isEnabled = true
+                        // A resize or initial zero-size view may have missed the first warm layout.
+                        warmedChapters[1]?.let { next ->
+                            next.rendered?.let { rendered ->
+                                lifecycleScope.launch {
+                                    try { reader.prepareChapter(rendered, true, next.asset.title) }
+                                    catch (e: CancellationException) { throw e }
+                                    catch (_: Exception) { /* A preview failure must not interrupt reading. */ }
+                                }
+                            }
+                        }
                         if (saveAfterLayout) { saveAfterLayout = false; positionChanged(reader.readingOffset, true) }
                     }
                     pendingShow?.let { (content, title, restored) -> reader.show(content, title, restored, style); pendingShow = null }
@@ -541,8 +559,12 @@ class NativeTextReaderActivity : ComponentActivity() {
                 }, modifier = Modifier.fillMaxSize().statusBarsPadding()
                     .then(if (style.fullScreen) Modifier else Modifier.navigationBarsPadding()))
                 var showLoading by remember { mutableStateOf(false) }
-                LaunchedEffect(busy) { showLoading = false; if (busy) { delay(220); showLoading = true } }
-                if (showLoading) LinearProgressIndicator(Modifier.fillMaxWidth().statusBarsPadding().align(Alignment.TopCenter))
+                val openingBook = busy && chapter == null
+                LaunchedEffect(openingBook) {
+                    showLoading = false
+                    if (openingBook) { delay(220); showLoading = true }
+                }
+                if (openingBook && showLoading) LinearProgressIndicator(Modifier.fillMaxWidth().statusBarsPadding().align(Alignment.TopCenter))
                 fatal?.let { text -> Column(Modifier.align(Alignment.Center).padding(28.dp)) { Text(text); TextButton(onClick = { finish() }) { Text("返回书架") } } }
                 if (menu) {
                     Box(Modifier.fillMaxSize().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { menu = false; applyWindow() })
@@ -551,9 +573,7 @@ class NativeTextReaderActivity : ComponentActivity() {
                         val status = when {
                             state?.conflictJson?.isNotBlank() == true -> "进度有冲突，请选择保留的位置"
                             state?.message?.isNotBlank() == true -> state?.message
-                            state?.pending == true -> "进度已保存在本机，等待同步"
-                            publication != null && state != null -> listOfNotNull("进度已同步", cacheStatus).joinToString(" · ")
-                            else -> "进度保存在本机"
+                            else -> chapter?.rulesWarning?.takeIf { it.isNotBlank() }
                         }
                         NativeReaderHeader(asset?.title.orEmpty(), chapter?.ref?.title.orEmpty(), writerError ?: status, menu && !busy,
                             onBack = { finish() }, onClose = { menu = false; applyWindow() },
@@ -635,6 +655,12 @@ class NativeTextReaderActivity : ComponentActivity() {
                             }
                             "书签" -> asset?.let {
                                 TextButton(onClick = { panel = "目录" }) { Text("返回目录") }
+                                val pub = publication
+                                val bookmarkAssets by produceState(listOf(it.id), it.id, pub) {
+                                    if (pub != null) value = withContext(Dispatchers.IO) {
+                                        novel.dao.windows(pub.scope, pub.workId, pub.versionId).map { window -> window.assetId }
+                                    }
+                                }
                                 val marks by library.dao.annotationsForAssets(bookmarkAssets).collectAsState(emptyList())
                                 NativeReaderBookmarks(marks, !busy, onOpen = { mark ->
                                     jumpTo(NativeReaderLocation(mark.assetId, mark.locatorJson))
@@ -647,7 +673,15 @@ class NativeTextReaderActivity : ComponentActivity() {
                     }
                     // Transient feedback must not resize the chapter list under the reader’s finger.
                     SnackbarHost(snackbar, Modifier.align(Alignment.TopStart).padding(start = 12.dp, end = 72.dp))
-                    if (acquiring) ReaderChapterLoading(onCancel = { navigationJob?.cancel() },
+                    var showWaiting by remember { mutableStateOf(false) }
+                    LaunchedEffect(panel, busy) {
+                        showWaiting = false
+                        if (panel == "目录" && busy) {
+                            delay(500)
+                            showWaiting = acquiring
+                        }
+                    }
+                    if (showWaiting && panel == "目录" && acquiring) ReaderChapterLoading(onCancel = { navigationJob?.cancel() },
                         modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp))
                 }
             }
