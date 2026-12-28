@@ -14,8 +14,8 @@ android {
         applicationId = "com.shadow.media"
         minSdk = 26
         targetSdk = 37
-        versionCode = 54
-        versionName = "1.1.35"
+        versionCode = 55
+        versionName = "1.1.36"
     }
 
     buildFeatures {
